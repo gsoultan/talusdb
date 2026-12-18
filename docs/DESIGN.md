@@ -568,6 +568,46 @@ rows:
   `par_iter` / `fold`; results merge in time order. `find_any` and a
   `CancelToken` stop all threads as soon as a `limit` is reached.
 
+### 8.7 Date and time filtering
+
+Time is the most common filter, so it gets the fastest path in the engine. A
+date filter never scans rows to find where a range starts.
+
+**How a time range is found, step by step**
+
+| Step | Structure | Cost |
+|---|---|---|
+| 1. Files in range | In-memory list of files sorted by `min_ts`, plus an interval tree for overlapping (late-data) files | Binary search, < 1 µs even with 100k files |
+| 2. Blocks in range | Block index in each file footer (min / max ts per block), cached in memory | Binary search |
+| 3. First row in a block | The `ts` column is sorted and stored in frames of 128; each block header keeps the first timestamp of every frame | Binary search over frame heads, then decode one 128-value frame |
+| 4. Rows in the middle | Every row between the first and last matching row is in range | No per-row time check at all |
+
+So a range query touches only the two edge frames to find its bounds. Rows in
+between are returned without comparing timestamps, and blocks fully inside the
+range skip time decoding entirely when the query does not return `ts`.
+
+**Time filter features**
+
+- **Absolute and relative ranges:** `2026-12-01..2026-12-08`, `last 15m`,
+  `today`, `yesterday`, `this week`. Relative ranges resolve once per query.
+- **Time zones:** dates in the text syntax are read in a configured or
+  per-query time zone (IANA names, DST-aware) and converted to UTC nanoseconds
+  once, at compile time. Storage is always UTC.
+- **Calendar filters:** `hour in 9..17`, `weekday in (mon..fri)`,
+  `day_of_month = 1`. These are converted into a list of UTC intervals for the
+  query's range (for example, business hours over 30 days becomes 22 intervals),
+  and each interval uses the fast path above. No per-row date math.
+- **Multiple ranges in one query:** `(t1..t2) or (t3..t4)` runs as a merged
+  interval list in one pass.
+- **Nanosecond precision**, with second / millisecond / microsecond input
+  accepted and normalized at write time.
+
+**Time histograms without decoding.** Each block stores a small count-per-minute
+array (at most 1 entry per minute the block covers, bit-packed). A histogram
+query (`| histogram 1m` or coarser) over blocks with no other filter is answered
+from these arrays alone, which is how the "logs over time" chart above a log
+viewer stays instant over months of data.
+
 ---
 
 ## 9. Read path
