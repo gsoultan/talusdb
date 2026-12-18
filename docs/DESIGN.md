@@ -15,7 +15,7 @@ results.
 
 | Goal | Target (single node, NVMe, 8 cores) | Main mechanism |
 |---|---|---|
-| Scale | 10+ billion records per database, 100 TB+ raw | Time-partitioned files, sparse indexes, O(1) retention |
+| Scale | 10+ billion records per database, 100 TB+ raw | Time-partitioned files, sparse indexes, retention by dropping whole partitions (6.4) |
 | Ingest speed | ≥ 1M records/s per core, ≥ 5M/s per node with 200-byte lines | Append-only arenas, group commit, sharded writers |
 | Zero allocation | 0 heap allocations per record on the write path and scan path in steady state | Pooled arenas, reused buffers, borrowed views |
 | Low CPU | ≤ 1 µs of CPU per ingested record, all work included (WAL, flush, compaction) | Write amplification ~1.1–2x, no per-record syscalls, hardware CRC |
@@ -249,9 +249,54 @@ open file handles and a smaller manifest at the 10+ billion record scale.
 
 ### 6.4 Retention
 
-`Options::retention = Duration` deletes partitions whose `end` is older than
-`now - retention`. Optional size cap: `max_bytes` deletes oldest partitions
-first. Both run on a background timer.
+Retention is the main way data leaves a log database, so it is designed to cost
+almost nothing at any scale.
+
+**Time-based retention.** `Options::retention(30.days())` deletes every
+partition whose window ends before `now - retention`. A background task checks
+once a minute. Deleting a partition is one manifest edit plus `unlink` of its
+files: deleting 1 billion expired records takes milliseconds and writes no
+tombstones, so it causes no compaction and no extra CPU.
+
+**Size-based retention.** `Options::max_disk(2.tb())` deletes the oldest
+partitions first until the database is under the cap. Both limits can be set;
+whichever is hit first wins. A soft limit (default 90% of the cap) starts
+deleting early so writes never stall on a full disk.
+
+**Retention classes.** Different logs usually need different lifetimes (debug
+logs 3 days, app logs 30 days, audit logs 1 year). Rows are routed to a
+**retention class** by rules on source, severity or a field:
+
+```rust
+Options::default()
+    .retention_class("debug", 3.days(),   rule().level_le(Severity::Debug))
+    .retention_class("audit", 365.days(), rule().source_prefix("audit/"))
+    .retention(30.days())                 // everything else
+```
+
+Each class has its own partitions (`<class>/p-<start>-<width>/`), so every class
+still expires by dropping whole partitions, never by rewriting files. Queries
+read all classes and merge them by time; the class is invisible to readers
+unless filtered on. The rule is evaluated once per row at write time on
+already-parsed values (severity, interned source id, field id), so it adds no
+allocation and only a few nanoseconds per record.
+
+**Downsampling before delete (optional).** A class can keep a summary after its
+rows expire: `.rollup_to("metrics", 1.minutes(), ["host", "status"])` stores
+per-minute counts grouped by the listed fields for a longer period, so
+dashboards and histograms over old time ranges still work after the raw lines
+are gone.
+
+**Manual deletion.** `db.drop_range(t0..t1)` drops the whole partitions inside the
+range at once and rewrites the (at most two) partitions at the edges without the
+deleted rows. `db.drop_class("debug")` removes a class. Deleting single records
+by field (for example, removing one user's data on request) is the one costly
+case: it rewrites only the blocks whose filters may contain the value, and runs
+as a background job.
+
+**Safety.** Readers hold a reference to the manifest version they started with,
+so a partition dropped while a query runs is unlinked only when the last reader
+using it finishes.
 
 ---
 
@@ -620,7 +665,7 @@ few dedicated threads.
 2. `talus-wal`: segments, framing, group commit, replay with torn-tail tests.
 3. Arena memtable, flush, and single-partition reads: the first end-to-end
    write → read path, plus the zero-allocation test.
-4. Manifest, partitions, retention, recovery; crash tests that kill the process
+4. Manifest, partitions, retention (time, size, classes), recovery; crash tests that kill the process
    at random points and check no acknowledged record is lost.
 5. Time-window compaction and the cold-tier codec with trained dictionaries.
 6. Field columns, filters (field, source, token), the query compiler and
