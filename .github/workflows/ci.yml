@@ -39,6 +39,8 @@ jobs:
       - run: cargo +nightly miri test -p talus-env
         env:
           PROPTEST_CASES: "8"
+          # proptest reads the working directory to store failure seeds.
+          MIRIFLAGS: -Zmiri-disable-isolation
 
   fuzz:
     name: fuzz smoke (60 s per target)
