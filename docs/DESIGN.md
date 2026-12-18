@@ -11,6 +11,41 @@ results.
 
 ---
 
+## 0. What TalusDB is for
+
+TalusDB stores and searches **log records**: the timestamped lines programs
+write as they run, such as `GET /api/orders 500 in 230ms` or
+`payment failed for user 42`. It is built for data that arrives nonstop, never
+changes once written, is searched by time and fields, and is deleted when it
+gets old.
+
+Typical uses:
+
+- **Application and server logs.** Collect logs from many services and answer
+  "every error from the API in the last hour" or "everything that happened for
+  request X".
+- **Debugging with traces.** Look up a `trace_id` or `user_id` across months of
+  logs in under a second.
+- **Monitoring and dashboards.** Counts, error rates and time histograms
+  ("500 errors per minute by host") computed straight from the logs.
+- **Security and audit trails.** Login events, access logs and audit records,
+  each kept as long as policy requires (for example, debug logs 3 days, audit
+  logs 1 year).
+- **IoT and event streams.** Device events, clickstreams and other
+  high-volume timestamped records.
+
+Two ways to run it:
+
+- **Embedded:** a Rust library inside your own program, the way apps embed
+  SQLite or RocksDB.
+- **Server (planned):** `talus-server`, built on kinetio, which applications
+  and log shippers send logs to and query over HTTP or gRPC.
+
+Not a fit for data that is updated or edited (users, orders, balances) or for
+joins across tables. Use a general database such as Postgres for those.
+
+---
+
 ## 1. Goals and targets
 
 | Goal | Target (single node, NVMe, 8 cores) | Main mechanism |
