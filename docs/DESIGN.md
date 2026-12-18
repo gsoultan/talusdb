@@ -526,9 +526,10 @@ rows:
   rows does not allocate per row or per block.
 - Summaries add an estimated 2–5% to storage with the default settings, mostly
   from token filters and `Id` fields. Each can be turned off per field.
-- Queries run on a configurable pool of reader threads. A large query is split
-  by partition and blocks are evaluated in parallel; results merge in time
-  order.
+- Queries run on the [looma](https://github.com/gsoultan/looma) pool (13.1).
+  A large query is split by partition and blocks are evaluated in parallel with
+  `par_iter` / `fold`; results merge in time order. `find_any` and a
+  `CancelToken` stop all threads as soon as a `limit` is reached.
 
 ---
 
@@ -556,7 +557,8 @@ rows:
   eviction, sharded by block id. Memory is allocated up front in slabs; entries
   are reference counted handles into the slabs, so cache hits do not allocate.
 - Readahead: sequential scans issue the next block read while the current block
-  is decoded (`posix_fadvise` or `io_uring` on Linux behind a feature flag).
+  is decoded (`posix_fadvise`, or io_uring through kinetio behind the `uring`
+  feature, 13.1).
 
 ### Reverse scans
 
@@ -648,13 +650,27 @@ talusdb/
     talus-format/     block and SST encode/decode, bit-packing, filters
     talus-wal/        segmented WAL, group commit
     talus-bench/      benchmark binary and data generators
+    talus-server/     (later) HTTP / gRPC ingest and query server on kinetio
   docs/DESIGN.md
 ```
 
 Planned dependencies (kept small on purpose): `zstd`, `lz4_flex`, `crc32c`,
 `xorf` (binary fuse filters), `memmap2`, `parking_lot`, `thiserror`; dev:
-`criterion`, `proptest`, `tempfile`. No async runtime: background work runs on a
-few dedicated threads.
+`criterion`, `proptest`, `tempfile`. No Tokio.
+
+### 13.1 kinetio and looma
+
+Two in-house crates fit TalusDB's goals because both are zero-allocation on
+their hot paths, have no dependencies, and were built for low CPU:
+
+| Crate | What it is | Where TalusDB uses it | Where it does not |
+|---|---|---|---|
+| [looma](https://github.com/gsoultan/looma) | Zero-allocation data-parallel runtime (rayon-like `par_iter`, `join`, `fold`) | **Core dependency.** Parallel query evaluation over blocks and partitions, parallel aggregations, parallel column encoding and compression during flush and compaction, radix-sort passes on large arenas. Thread budgets keep background compaction from starving queries. | `collect`, stable `par_sort` and `scope` allocate; hot paths use `for_each` / `fold` into preallocated buffers instead. |
+| [kinetio](https://github.com/gsoultan/kinetio) | Thread-per-core async runtime on io_uring (epoll / kqueue / IOCP fallbacks) | **Optional `uring` feature** in the core: WAL group commit and SST readahead submit batched `write_at` / `read_at` / `sync_data` with registered `FixedBuf`s, one `io_uring_enter` per tick. **Required by `talus-server`**, where each kinetio core owns one TalusDB shard (same shared-nothing model, so a write never crosses cores). | The core API stays synchronous and runtime-free, so TalusDB can be embedded in any program, including Tokio ones. Without the feature it uses plain `pwrite` / `pread` / `fdatasync`. |
+
+This keeps the default build small and portable, and gives the server build
+io_uring end to end (network and disk) without writing a second io_uring layer
+inside TalusDB.
 
 ---
 
@@ -682,5 +698,6 @@ few dedicated threads.
   LogQL-like or SQL-like syntax for familiarity.
 - **Default partition width:** 1 hour suits 1M–100M records/hour. Very high or
   very low volume may want auto-sizing.
-- **Platform:** Linux first (fallocate, io_uring). macOS and Windows supported
-  with the portable code path, without io_uring.
+- **Platform:** Linux first (fallocate, io_uring via kinetio). macOS and
+  Windows use the portable `pread` / `pwrite` path (or kinetio's kqueue / IOCP
+  backends in the server).
