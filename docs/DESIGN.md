@@ -1,0 +1,481 @@
+# TalusDB design
+
+TalusDB is an embedded storage engine for log data, written in Rust. It borrows
+the LSM-tree ideas behind Pebble and RocksDB, then specializes them for logs:
+records arrive in roughly time order, are never updated, are read as time
+ranges, and are deleted in bulk when they age out.
+
+Status: design draft. Nothing here is implemented yet. All performance numbers
+are **targets** to be checked by the benchmark suite (section 11), not measured
+results.
+
+---
+
+## 1. Goals and targets
+
+| Goal | Target (single node, NVMe, 8 cores) | Main mechanism |
+|---|---|---|
+| Scale | 10+ billion records per database, 100 TB+ raw | Time-partitioned files, sparse indexes, O(1) retention |
+| Ingest speed | ≥ 1M records/s per core, ≥ 5M/s per node with 200-byte lines | Append-only arenas, group commit, sharded writers |
+| Zero allocation | 0 heap allocations per record on the write path and scan path in steady state | Pooled arenas, reused buffers, borrowed views |
+| Low CPU | ≤ 1 µs of CPU per ingested record, all work included (WAL, flush, compaction) | Write amplification ~1.1–2x, no per-record syscalls, hardware CRC |
+| Low storage | 8–20x smaller than raw text on typical app logs | Columnar blocks, delta timestamps, dictionary zstd |
+| Query latency | Time-range scan of 1 hour out of 1 year: first row < 10 ms | Partition pruning, block min/max, per-block filters |
+| Durability | No acknowledged write lost on process crash; configurable on power loss | Segmented WAL with group fsync |
+
+### Non-goals (v1)
+
+- Updates or point deletes of single records. Logs are immutable; deletion is by retention or by dropping whole partitions.
+- Transactions across records, snapshots with MVCC sequence numbers per key.
+- A network server, replication, or distributed queries. TalusDB is a library; a server can wrap it later.
+- Full-text inverted indexes. v1 has per-block token filters (section 7.4), which cover "grep for an ID" queries cheaply.
+
+---
+
+## 2. Why not a general LSM
+
+A Pebble/RocksDB-style engine assumes random keys and overwrites. That costs a
+lot for logs:
+
+| General LSM | Cost for logs | TalusDB choice |
+|---|---|---|
+| Skiplist memtable, one node per key | 1 allocation and ~40 bytes overhead per record, cache misses on insert | Append-only arena, sort once at flush |
+| Leveled compaction | Write amplification 10–30x, the biggest CPU and disk cost | Time-window compaction, ~1.1–2x |
+| Row-oriented blocks with full keys | Timestamps and source names repeated in every record | Columnar blocks with delta and dictionary encoding |
+| Tombstones for deletes | Retention means writing billions of tombstones | Delete whole partition directories |
+| Bloom filter per key | Useless for range queries | Min/max per block plus source and token filters |
+
+---
+
+## 3. Data model
+
+```text
+Record {
+    ts:       u64        // nanoseconds since Unix epoch
+    source:   SourceId   // u32, interned from a string like "api-7/nginx"
+    severity: u8         // TRACE..FATAL, or 0 for unknown
+    fields:   [(KeyId, Value)]  // optional structured attributes, keys interned
+    body:     &[u8]      // the log line itself
+}
+```
+
+The engine key is `(ts, source, seq)` where `seq` is a per-shard u32 counter that
+makes duplicates distinct. Keys are never stored as byte strings; each part is a
+column.
+
+**Source interning.** Source names go through a `SourceRegistry` that maps
+string to `u32` once and stores the mapping in the manifest. Writers call
+`db.source("api-7/nginx")` once and keep the `SourceId`, so the hot path never
+hashes a string.
+
+### Public API sketch
+
+```rust
+let db = Talus::open("/var/lib/talus", Options::default())?;
+let src = db.source("api-7/nginx")?;            // once, at startup
+
+// Write path: caller-owned batch, reused forever.
+let mut batch = db.batch();                       // preallocated
+batch.push(ts, src, Severity::Info, b"GET /health 200 1ms");
+db.write(&mut batch, Durability::GroupCommit)?;  // batch is cleared, capacity kept
+
+// Read path: iterator yields borrowed rows, valid until next().
+let mut it = db.scan(Query::time(t0..t1).source(src).contains(b"req-8f3a"))?;
+while let Some(row) = it.next()? {
+    handle(row.ts, row.source, row.body);         // row.body: &[u8], no copy
+}
+```
+
+`scan` returns a lending iterator (`next(&mut self) -> Option<Row<'_>>`) so rows
+can point into decode buffers that are reused for the next block.
+
+---
+
+## 4. Architecture
+
+```text
+            write(batch)
+                 │
+      ┌──────────┴───────────┐  hash(source) % N
+      ▼                      ▼
+  ┌────────┐            ┌────────┐
+  │ Shard 0│    ...     │Shard N │   N = number of cores (configurable)
+  │  WAL   │            │  WAL   │   segmented, group commit
+  │ Arena  │            │ Arena  │   active + immutable, recycled from pool
+  └───┬────┘            └───┬────┘
+      │ flush (sort + encode columns + compress)
+      ▼
+  ┌────────────────────────────────────────────────┐
+  │ Partitions (one directory per time window)     │
+  │  2026-12-18T15/   L0 files → merged file(s)    │
+  │  2026-12-18T14/   sealed, compacted            │
+  │  ...                                           │
+  └────────────────────────────────────────────────┘
+      ▲
+      │ MANIFEST (append-only edit log + periodic snapshot)
+```
+
+### Sharding
+
+Writes are split into N shards by `source % N`. Each shard has its own WAL,
+arenas and flush thread, so writers on different cores never share a lock or a
+cache line. A shard is a single-writer structure; a batch that spans shards is
+split by a cheap counting sort into per-shard sub-batches (no allocation:
+sub-batches are views into one scratch buffer per writer).
+
+Within a partition, files from all shards sit side by side. Readers merge them
+by timestamp.
+
+---
+
+## 5. Write path
+
+### 5.1 Batches
+
+`WriteBatch` is a flat byte buffer plus a fixed-width index:
+
+```text
+index: [ts u64 | source u32 | severity u8 | body_off u32 | body_len u32 ] * n
+data:  bodies and fields, back to back
+```
+
+It grows to the largest batch seen and is then reused, so steady-state writes
+do no allocation. `push` is a bounds check and two `memcpy`s.
+
+### 5.2 Write-ahead log
+
+- One WAL per shard, split into 64 MiB segment files, **preallocated** with
+  `fallocate` and reused after their data is flushed (rename to the next
+  segment number). Reusing files avoids filesystem metadata updates on every
+  rotation, which otherwise dominates `fdatasync` cost.
+- Record framing: `[len u32][crc32c u32][batch bytes]`. CRC32C uses the
+  SSE4.2/ARMv8 CRC instructions (≈ 20+ GB/s per core), so checksumming is far
+  below 1% of the CPU budget.
+- The batch is written in its in-memory layout, so logging it is one copy into
+  the WAL buffer, then one `write` per group commit.
+- **Group commit:** concurrent writers append to the shard's WAL buffer; one of
+  them becomes leader and issues a single `write` + `fdatasync` for the whole
+  group. Thousands of records share one syscall.
+- Durability levels per write: `None` (WAL buffer only, lost on crash),
+  `Process` (written to the OS, survives a process crash), `GroupCommit`
+  (fdatasync, amortized), `Sync` (fdatasync before return).
+- Option `wal: false` for users who can replay from upstream (Kafka, files):
+  this removes the WAL write entirely and halves disk write bandwidth.
+
+### 5.3 Memtable: append-only arena
+
+Logs arrive almost in time order, so a sorted structure on insert is wasted
+work. Each shard writes into an **arena**:
+
+- A fixed-size region (default 64 MiB) taken from a `ArenaPool`. Records are
+  appended to a column-shaped layout: a `ts` array, a `source` array, a
+  `severity` array, `body_off`/`body_len` arrays, and a body byte region. Appends
+  are plain stores; no pointers, no per-record headers.
+- The arena tracks `max_ts_seen` and an `in_order` flag. If records come in
+  order (the common case) the flush skips sorting entirely.
+- When full, the arena becomes immutable, a fresh arena comes from the pool, and
+  the flush thread takes the old one. After flush the arena's memory goes back
+  to the pool. The pool is sized at startup (`shards × 3` arenas by default), so
+  arenas are never allocated or freed in steady state.
+- Reads of unflushed data scan the arena directly (it's small and recent).
+
+### 5.4 Flush
+
+1. If not `in_order`, compute a sort permutation with an LSD radix sort on
+   `(ts, source)` into a preallocated `u32` index buffer. Radix sort is
+   O(n), branch-free, and about 5–10x faster than comparison sort for u64 keys.
+2. Split rows by time partition (section 6). Late records land in their own
+   partition, not the current one.
+3. Encode columns into blocks (section 7), compress, write the SST with one
+   sequential write, `fdatasync` it, then append a manifest edit.
+4. Mark the WAL segment free.
+
+All scratch buffers used by the flush (permutation, encode buffers, compression
+output, zstd contexts) belong to the flush thread and are reused.
+
+---
+
+## 6. Time partitions and compaction
+
+### 6.1 Partitions
+
+Data is grouped into **partitions** by time window, one directory each
+(`p-<start_ts>-<width>/`). The window width is set per database (default 1 hour)
+and can grow for old data (section 6.3).
+
+Benefits for billions of records:
+
+- **Retention is O(1):** dropping 1 billion expired records is one manifest edit
+  plus `unlink` of a few files. No tombstones, no rewrite.
+- **Pruning:** a time-range query looks at the manifest and opens only
+  partitions that overlap, so the cost depends on the data in range, not the
+  data in the database.
+- **Compaction stays local:** files only merge with files in the same window.
+
+### 6.2 Time-window compaction
+
+Inside the **active** partition, each flush adds an L0 file. Because flushes
+come from N shards in time order, files overlap only slightly. Compaction is:
+
+- While a partition is active: when it has more than `k` files (default 8),
+  merge them into one sorted file. This is an N-way merge of already-sorted
+  inputs, done block by block with fixed buffers.
+- When the window closes (wall clock passes `end + late_grace`, default 5
+  minutes): do a final merge into 1 file per partition (or several files if over
+  the max file size, default 1 GiB), and **re-compress with the cold-tier codec**
+  (section 7.3).
+
+Each record is written about **twice** (flush, final merge), or once if the
+partition has a single flush. Compare 10–30x for leveled compaction. This is
+where most of the CPU and disk savings come from.
+
+Late records (older than the active window) go to their partition as a small
+extra file; that partition gets a small re-merge if it collects more than `k`
+files. Severe out-of-order data is the one case where write amplification
+rises, and the metrics expose it.
+
+### 6.3 Tiering and rollup of old partitions
+
+Optional, off by default: after `rollup_after` (for example 7 days), merge
+adjacent hourly partitions into a daily one. Fewer, larger files mean fewer
+open file handles and a smaller manifest at the 10+ billion record scale.
+
+### 6.4 Retention
+
+`Options::retention = Duration` deletes partitions whose `end` is older than
+`now - retention`. Optional size cap: `max_bytes` deletes oldest partitions
+first. Both run on a background timer.
+
+---
+
+## 7. SST file format (columnar)
+
+### 7.1 Layout
+
+```text
+┌─────────────────────────────────────────────┐
+│ Block 0  (column chunks for ~8–64K rows)    │
+│ Block 1                                     │
+│ ...                                         │
+├─────────────────────────────────────────────┤
+│ Filter section (per-block source + token filters) │
+├─────────────────────────────────────────────┤
+│ Block index: per block {min_ts, max_ts,     │
+│   row_count, offset, len, severity_mask}    │
+├─────────────────────────────────────────────┤
+│ Dictionaries (zstd dict id, field key dict) │
+├─────────────────────────────────────────────┤
+│ Footer: format version, section offsets,    │
+│   file min/max ts, row count, crc32c        │
+└─────────────────────────────────────────────┘
+```
+
+A block covers a target of 1 MiB of uncompressed body data or 64K rows,
+whichever comes first. Large blocks compress better; the block index and filters
+keep reads selective.
+
+### 7.2 Column encodings
+
+| Column | Encoding | Typical cost |
+|---|---|---|
+| `ts` | Delta-of-delta, then bit-packed in frames of 128 (FastPFor-style) | < 1 byte/row for steady streams |
+| `source` | Run-length, then bit-packed dictionary index | ~0 bytes/row after a sort by (ts, source) |
+| `severity` | Run-length on 3 bits | ~0 bytes/row |
+| `seq` | Delta, bit-packed | < 0.5 byte/row |
+| field keys | Interned `KeyId`, bit-packed | small |
+| field values | Per-key column: ints delta+bitpack, strings dictionary if low cardinality, else into body stream | varies |
+| `body` | Length column (bit-packed) + concatenated bytes, then compressed (7.3) | dominates file size |
+
+All bit-packing and unpacking use fixed 128-value frames so the inner loops
+auto-vectorize (SSE/AVX2/NEON) without unsafe intrinsics; an explicit SIMD path
+can come later behind a feature flag.
+
+### 7.3 Compression
+
+| Tier | When | Codec | Why |
+|---|---|---|---|
+| Hot | Flush of active partition | LZ4, or zstd level 1 | Flush must keep up with ingest; ~GB/s per core |
+| Cold | Final merge of closed partition | zstd level 3–9 with a **trained dictionary** | Log lines from one source repeat heavily; a dictionary trained on a sample typically adds 1.5–3x over plain zstd on short lines |
+
+Dictionaries: during the final merge of a partition, sample bodies (up to
+~1 MiB per source group), train a 64–112 KiB zstd dictionary, store it in the
+file's dictionary section and reuse it for every block. The dictionary is reused
+from the previous partition when its ratio is still good, so training is rare.
+
+zstd compression and decompression contexts are created once per thread and
+reused (`zstd::bulk::Compressor` / `Decompressor` with preallocated output), so
+compression does no allocation.
+
+Expected storage (to be checked by benchmark): typical JSON or nginx-style lines
+of ~200 bytes reduce to ~10–25 bytes each including metadata. 10 billion such
+records: ~2 TB raw → ~100–250 GB on disk.
+
+### 7.4 Filters
+
+Per block:
+
+- **Source filter**: if the block has ≤ 64 distinct sources, a sorted list of
+  ids; otherwise a binary fuse (xor) filter. Tells a source-filtered query to
+  skip the block without decompressing it.
+- **Token filter** (optional, on by default for the cold tier): body text is
+  split on non-alphanumeric bytes; tokens of 4+ bytes are hashed into a binary
+  fuse filter (~9 bits per distinct token). A query like `contains("req-8f3a")`
+  checks the filter of each block in range and decompresses only matching
+  blocks. Cost is ~1–3% of compressed size on typical logs.
+- **Severity mask**: one byte per block in the index (bit per level present).
+
+Binary fuse filters are smaller and faster than Bloom filters at the same false
+positive rate (~0.4% at 9 bits/key), and they are built once per immutable block,
+which fits their static nature.
+
+---
+
+## 8. Read path
+
+1. **Partition pruning** using the in-memory manifest (sorted by start time;
+   binary search).
+2. **File pruning** with each file's footer min/max ts (cached in memory).
+3. **Block pruning** using the block index (min/max ts, severity mask) and
+   filters.
+4. **Decode only needed columns.** A query that returns only `ts` and `body`
+   never decodes field columns. Filters on `severity` or `source` run on the
+   encoded columns before the body is decompressed.
+5. **Merge** across files and the live arenas with a loser-tree k-way merge on
+   `(ts, source, seq)`. If files don't overlap in time (the common case after
+   compaction), the merge degrades to concatenation with no comparisons.
+
+### I/O
+
+- Files are immutable, so reads use `pread` into a per-iterator buffer, or
+  `mmap` (configurable). `mmap` gives true zero-copy for uncompressed columns;
+  `pread` gives predictable memory use under very large data sets. Default:
+  `pread` with a block cache.
+- **Block cache**: a fixed-capacity cache of decompressed blocks, CLOCK-Pro
+  eviction, sharded by block id. Memory is allocated up front in slabs; entries
+  are reference counted handles into the slabs, so cache hits do not allocate.
+- Readahead: sequential scans issue the next block read while the current block
+  is decoded (`posix_fadvise` or `io_uring` on Linux behind a feature flag).
+
+### Reverse scans
+
+"Latest N records" is the most common log query, so the iterator supports
+`reverse()` natively: blocks are visited from the end, and each block decodes
+to buffers that are walked backward. No full-range read is needed.
+
+---
+
+## 9. Zero allocation: what it means and how it is enforced
+
+"Zero allocation" here means: **after warm-up, writing a batch and scanning
+records perform no heap allocations.** Startup, opening files, compaction
+planning, and manifest updates may allocate, because they happen rarely and are
+not per record.
+
+How:
+
+| Area | Technique |
+|---|---|
+| Write batch | Caller-owned `WriteBatch`, cleared and reused |
+| WAL | Fixed ring buffer per shard; preallocated segments |
+| Memtable | Arenas from a fixed-size pool; columns are pre-sized arrays |
+| Flush and compaction | Per-thread scratch buffers sized to the largest block, reused; zstd contexts reused |
+| Sorting | Radix sort into a preallocated permutation buffer |
+| Scan | Lending iterator; decode buffers per iterator reused for every block; rows are borrowed `&[u8]` |
+| Block cache | Slab-allocated at open; handles are indices, not `Box`es |
+| Strings | Sources and field keys interned once to `u32` |
+| Errors | Error enum is `Copy`-friendly in hot paths; no `String` formatting unless an error is returned |
+
+Enforcement:
+
+- A test-only global allocator (`#[global_allocator]` wrapper that counts
+  allocations per thread) is used in a test suite that writes 1M records and
+  scans them, asserting **0 allocations** after warm-up. CI fails on any
+  regression.
+- `#![deny(clippy::...)]` lints on hot-path modules for `to_vec`, `clone` of
+  buffers, and `format!`.
+
+---
+
+## 10. Manifest and recovery
+
+- `MANIFEST-<n>`: an append-only log of edits (`AddFile`, `RemoveFile`,
+  `AddPartition`, `DropPartition`, `RegisterSource`, `WalSegmentFlushed`),
+  each framed with length + crc32c. When it passes 64 MiB, a full snapshot is
+  written to a new manifest and `CURRENT` is atomically renamed to point at it.
+- A compaction writes new files first, then one manifest edit that adds the new
+  files and removes the old ones, then deletes old files. A crash at any point
+  leaves either the old or the new state, and orphan files are deleted at open.
+- Recovery: read `CURRENT` → manifest → in-memory state; then replay each
+  shard's WAL segments after the last flushed position into fresh arenas. A torn
+  tail record (bad crc) ends replay for that segment.
+
+Scale note: with hourly partitions, 1 year is ~8,760 partitions and a few tens of
+thousands of files. The in-memory manifest is a few MB, and open time is
+dominated by reading it, well under a second.
+
+---
+
+## 11. Benchmarks and how the targets are checked
+
+A `talus-bench` binary and `criterion` micro-benchmarks:
+
+| Benchmark | Measures |
+|---|---|
+| `ingest` | records/s and CPU-µs per record, with 1, 4, N writer threads; in-order and 5% out-of-order data |
+| `ingest-10b` | 10 billion synthetic records end to end: total bytes written (write amplification), final disk size, peak RSS |
+| `scan-range` | time to first row and rows/s for 1-hour ranges at random points in a 1-year data set |
+| `scan-latest` | latency of "last 100 records for source X" |
+| `grep` | `contains(token)` over 1 day with token filters on and off |
+| `compression` | bytes/record on real corpora (nginx, JSON app logs, syslog, k8s) |
+| `alloc` | allocation count per record (must be 0) |
+
+Data sets: synthetic generators with realistic templates plus public log
+corpora (for example the Loghub collection) for compression numbers.
+
+---
+
+## 12. Crates and project layout
+
+```text
+talusdb/
+  Cargo.toml          (workspace)
+  crates/
+    talus/            public API: Talus, Options, WriteBatch, Query, Iter
+    talus-format/     block and SST encode/decode, bit-packing, filters
+    talus-wal/        segmented WAL, group commit
+    talus-bench/      benchmark binary and data generators
+  docs/DESIGN.md
+```
+
+Planned dependencies (kept small on purpose): `zstd`, `lz4_flex`, `crc32c`,
+`xorf` (binary fuse filters), `memmap2`, `parking_lot`, `thiserror`; dev:
+`criterion`, `proptest`, `tempfile`. No async runtime: background work runs on a
+few dedicated threads.
+
+---
+
+## 13. Build order
+
+1. `talus-format`: column encoders, block writer/reader, SST footer, with
+   property tests (encode → decode round trip).
+2. `talus-wal`: segments, framing, group commit, replay with torn-tail tests.
+3. Arena memtable, flush, and single-partition reads: the first end-to-end
+   write → read path, plus the zero-allocation test.
+4. Manifest, partitions, retention, recovery; crash tests that kill the process
+   at random points and check no acknowledged record is lost.
+5. Time-window compaction and the cold-tier codec with trained dictionaries.
+6. Filters (source, token), reverse scans, block cache.
+7. Benchmarks at the 1B and 10B record scale; tune block size, arena size,
+   compression levels.
+
+---
+
+## 14. Open questions
+
+- **Structured fields:** store JSON fields as separate columns (better
+  compression and filtering, more complex), or keep them in the body for v1?
+  Proposal: body only in v1, with columns for a configured list of fields.
+- **Default partition width:** 1 hour suits 1M–100M records/hour. Very high or
+  very low volume may want auto-sizing.
+- **Platform:** Linux first (fallocate, io_uring). macOS and Windows supported
+  with the portable code path, without io_uring.
