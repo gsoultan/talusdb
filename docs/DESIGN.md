@@ -6,7 +6,7 @@ records arrive in roughly time order, are never updated, are read as time
 ranges, and are deleted in bulk when they age out.
 
 Status: design draft. Nothing here is implemented yet. All performance numbers
-are **targets** to be checked by the benchmark suite (section 11), not measured
+are **targets** to be checked by the benchmark suite (section 12), not measured
 results.
 
 ---
@@ -20,7 +20,7 @@ results.
 | Zero allocation | 0 heap allocations per record on the write path and scan path in steady state | Pooled arenas, reused buffers, borrowed views |
 | Low CPU | ≤ 1 µs of CPU per ingested record, all work included (WAL, flush, compaction) | Write amplification ~1.1–2x, no per-record syscalls, hardware CRC |
 | Low storage | 8–20x smaller than raw text on typical app logs | Columnar blocks, delta timestamps, dictionary zstd |
-| Query latency | Time-range scan of 1 hour out of 1 year: first row < 10 ms | Partition pruning, block min/max, per-block filters |
+| Query latency | Time-range scan of 1 hour out of 1 year: first row < 10 ms. Field filter or trace-id lookup over 1 year: < 1 s | Partition pruning, field columns, block min/max and filters (section 8) |
 | Durability | No acknowledged write lost on process crash; configurable on power loss | Segmented WAL with group fsync |
 
 ### Non-goals (v1)
@@ -28,7 +28,7 @@ results.
 - Updates or point deletes of single records. Logs are immutable; deletion is by retention or by dropping whole partitions.
 - Transactions across records, snapshots with MVCC sequence numbers per key.
 - A network server, replication, or distributed queries. TalusDB is a library; a server can wrap it later.
-- Full-text inverted indexes. v1 has per-block token filters (section 7.4), which cover "grep for an ID" queries cheaply.
+- A full inverted index over every word. Per-block token and field filters (sections 7.4 and 8) cover field search and "grep for an ID" queries at a fraction of the write and storage cost.
 
 ---
 
@@ -54,7 +54,7 @@ Record {
     ts:       u64        // nanoseconds since Unix epoch
     source:   SourceId   // u32, interned from a string like "api-7/nginx"
     severity: u8         // TRACE..FATAL, or 0 for unknown
-    fields:   [(KeyId, Value)]  // optional structured attributes, keys interned
+    fields:   [(KeyId, Value)]  // structured attributes, stored as columns (section 8)
     body:     &[u8]      // the log line itself
 }
 ```
@@ -76,11 +76,18 @@ let src = db.source("api-7/nginx")?;            // once, at startup
 
 // Write path: caller-owned batch, reused forever.
 let mut batch = db.batch();                       // preallocated
-batch.push(ts, src, Severity::Info, b"GET /health 200 1ms");
+batch.push(ts, src, Severity::Info, b"GET /health 200 1ms")
+     .field(status_key, 200)
+     .field(host_key, "api-1");
 db.write(&mut batch, Durability::GroupCommit)?;  // batch is cleared, capacity kept
 
 // Read path: iterator yields borrowed rows, valid until next().
-let mut it = db.scan(Query::time(t0..t1).source(src).contains(b"req-8f3a"))?;
+let mut it = db.scan(
+    Query::time(t0..t1)
+        .filter(f("status").ge(500).and(body().contains("timeout")))
+        .newest_first()
+        .limit(100),
+)?;
 while let Some(row) = it.next()? {
     handle(row.ts, row.source, row.body);         // row.body: &[u8], no copy
 }
@@ -283,7 +290,7 @@ keep reads selective.
 | `severity` | Run-length on 3 bits | ~0 bytes/row |
 | `seq` | Delta, bit-packed | < 0.5 byte/row |
 | field keys | Interned `KeyId`, bit-packed | small |
-| field values | Per-key column: ints delta+bitpack, strings dictionary if low cardinality, else into body stream | varies |
+| field values | One column per key and type; see 8.1 | varies |
 | `body` | Length column (bit-packed) + concatenated bytes, then compressed (7.3) | dominates file size |
 
 All bit-packing and unpacking use fixed 128-value frames so the inner loops
@@ -330,7 +337,157 @@ which fits their static nature.
 
 ---
 
-## 8. Read path
+## 8. Search and filtering
+
+Every query has a **time range** (open-ended is allowed) plus an optional
+**filter** on fields, severity, source and text, an optional **projection**, a
+**sort order** (newest or oldest first), a **limit**, and optionally an
+**aggregation**. The engine pushes as much of the filter as possible down into
+the pruning steps so that most data is skipped without being read.
+
+### 8.1 Fields are columns
+
+Structured fields (`status`, `host`, `user_id`, `trace_id`, `latency_ms`, …) are
+stored as **columns**, not inside the body. This is what makes field search fast
+and cheap:
+
+- **Schemaless.** A writer adds fields with `batch.field(key, value)`. Field
+  keys are interned to a `KeyId` (u32) once. A block stores one column per key
+  that appears in it, plus a presence bitmap when not every row has the key, so
+  sparse fields cost almost nothing.
+- **Typed values.** `Value` is one of `I64`, `U64`, `F64`, `Bool`, `Str`, `Bytes`.
+  A key that receives several types gets one column per type, so `status=500`
+  and `status="500"` both work.
+- **Optional JSON parsing.** `Options::parse_json_body = true` extracts the
+  top-level (and dotted nested, `http.status`) fields of JSON log lines at write
+  time with a non-allocating parser, removing them from the stored body. Plain
+  text lines keep the body as is.
+
+Per-column encodings (extends 7.2):
+
+| Value kind | Encoding | Per-block metadata used for pruning |
+|---|---|---|
+| Integers, floats, timestamps | Delta or frame-of-reference, bit-packed | min / max |
+| Low-cardinality strings (≤ 4,096 distinct per block: `host`, `env`, `method`) | Block dictionary + bit-packed ids | the dictionary itself (exact set of values) |
+| High-cardinality strings (`trace_id`, `user_id`, `ip`) | Length + bytes, zstd | binary fuse filter of values; min / max for prefix and range |
+| Bool | Bitmap | count of true / false |
+
+### 8.2 Indexes, from coarse to fine
+
+There is no global B-tree or inverted index to maintain (that would cost CPU,
+write amplification and storage on every insert). Instead each level of the
+storage carries small summaries that let a query skip data:
+
+| Level | Summary | Skips when… |
+|---|---|---|
+| Partition (manifest, in memory) | time window; per field: min / max, and a fuse filter of values for fields marked `id` | the window misses the time range, or an exact `trace_id = X` lookup misses the filter |
+| File (footer, cached) | same as partition, per file | same, per file |
+| Block (index + filter section) | min / max ts, severity mask, source set, per-field dictionary or min / max or fuse filter, token filter | any filter term is impossible in the block |
+| Row | the encoded columns | evaluated in vector form (8.4) |
+
+Fields can be tuned with `Options::fields`:
+
+```rust
+Options::default()
+    .field("trace_id", FieldIndex::Id)      // fuse filter at block, file and partition level
+    .field("latency_ms", FieldIndex::MinMax) // the default for numbers
+    .field("message", FieldIndex::Tokens)   // token filter for text search
+```
+
+Unlisted fields get the default for their type (`MinMax` for numbers,
+dictionary or `Id` chosen automatically for strings by cardinality).
+
+The `Id` filters are what make "find every log line for this trace across a
+year of data" fast: the query checks ~9,000 in-memory partition filters and
+opens only the few partitions that can contain the id. Cost: about 9–10 bits per
+distinct value per level.
+
+### 8.3 Filter language
+
+Supported filter terms:
+
+| Term | Example | Index used |
+|---|---|---|
+| Equals / not equals | `status = 500`, `env != "dev"` | dictionary, fuse filter, min / max |
+| In a set | `host in ("a", "b")` | dictionary, fuse filter |
+| Range | `latency_ms >= 250`, `status in 500..599` | min / max |
+| Exists / missing | `exists(user_id)` | column presence per block |
+| Prefix | `path ^= "/api/v2"` | min / max on string, dictionary |
+| Contains token | `body ~ "timeout"`, `message ~ "req-8f3a"` | token filter |
+| Substring / regex | `body =~ "conn.*refused"` | none (scan), but runs after every other term has cut the rows down; literal parts of the regex are pulled out and checked against the token filter first |
+| Severity, source | `level >= warn`, `source = "api-7/nginx"` | severity mask, source set |
+| Combinators | `and`, `or`, `not`, parentheses | each branch pruned on its own |
+
+Two ways to write a query.
+
+Rust builder (typed, no parsing):
+
+```rust
+let q = Query::time(now - 1.hours()..now)
+    .filter(f("status").ge(500).and(f("host").is_in(["api-1", "api-2"])))
+    .filter(body().contains("timeout"))
+    .select(["ts", "host", "status", "body"])
+    .newest_first()
+    .limit(100);
+```
+
+Text syntax (for a CLI or server; compiled to the same plan):
+
+```text
+range=1h  level>=warn  status>=500  host in (api-1, api-2)  "timeout"
+| sort -ts | limit 100
+```
+
+Bare words and quoted strings are token searches on the body. `| count`,
+`| count by host`, `| histogram 1m` and `| top 10 path` add an aggregation.
+
+### 8.4 Query execution
+
+1. **Compile.** The filter is normalized (`not` pushed down, constant terms
+   folded) and each term is bound to its field id and index kind. String
+   literals are converted to dictionary ids once per block, so the row loop
+   compares integers, not strings.
+2. **Prune** partitions → files → blocks using the table in 8.2. For `or`, a
+   block is kept if any branch might match.
+3. **Order terms by cost.** Cheap, selective terms run first (severity, source,
+   dictionary equality, integer ranges); the body is decompressed last and only
+   for blocks with at least one surviving row; regex runs last of all.
+4. **Vectorized evaluation.** Each term turns an encoded column into a bitmap of
+   matching rows (128 rows per loop step, auto-vectorized). Bitmaps are combined
+   with `and` / `or`. A block where the bitmap becomes empty stops right there.
+5. **Late materialization.** Only the projected columns of matching rows are
+   decoded. A query that returns `ts` and `status` never touches the body.
+6. **Limit and order.** With `newest_first().limit(n)`, blocks are visited from
+   the newest, and the query stops as soon as `n` rows are found, so "last 100
+   errors" reads a handful of blocks however large the database is.
+
+### 8.5 Aggregations
+
+Log search mostly asks "how many" and "over time". These run without returning
+rows:
+
+- `count`, `count by <field>`, `histogram <interval>` (counts per time bucket,
+  for the chart above a log viewer), `top N <field>`, and `min / max / avg / p50
+  / p99` of numeric fields.
+- When no row-level filter applies to a block, counts come straight from block
+  metadata (row count, dictionary counts, severity counts) without decoding.
+- Group-by uses dictionary ids as keys inside a block and a fixed-capacity hash
+  table across blocks, allocated once per query.
+
+### 8.6 Cost and zero allocation
+
+- Query compilation allocates once (the plan). Evaluation reuses per-query
+  bitmaps, decode buffers and the aggregation table, so scanning millions of
+  rows does not allocate per row or per block.
+- Summaries add an estimated 2–5% to storage with the default settings, mostly
+  from token filters and `Id` fields. Each can be turned off per field.
+- Queries run on a configurable pool of reader threads. A large query is split
+  by partition and blocks are evaluated in parallel; results merge in time
+  order.
+
+---
+
+## 9. Read path
 
 1. **Partition pruning** using the in-memory manifest (sorted by start time;
    binary search).
@@ -364,7 +521,7 @@ to buffers that are walked backward. No full-range read is needed.
 
 ---
 
-## 9. Zero allocation: what it means and how it is enforced
+## 10. Zero allocation: what it means and how it is enforced
 
 "Zero allocation" here means: **after warm-up, writing a batch and scanning
 records perform no heap allocations.** Startup, opening files, compaction
@@ -396,7 +553,7 @@ Enforcement:
 
 ---
 
-## 10. Manifest and recovery
+## 11. Manifest and recovery
 
 - `MANIFEST-<n>`: an append-only log of edits (`AddFile`, `RemoveFile`,
   `AddPartition`, `DropPartition`, `RegisterSource`, `WalSegmentFlushed`),
@@ -415,7 +572,7 @@ dominated by reading it, well under a second.
 
 ---
 
-## 11. Benchmarks and how the targets are checked
+## 12. Benchmarks and how the targets are checked
 
 A `talus-bench` binary and `criterion` micro-benchmarks:
 
@@ -426,6 +583,8 @@ A `talus-bench` binary and `criterion` micro-benchmarks:
 | `scan-range` | time to first row and rows/s for 1-hour ranges at random points in a 1-year data set |
 | `scan-latest` | latency of "last 100 records for source X" |
 | `grep` | `contains(token)` over 1 day with token filters on and off |
+| `field-filter` | `status >= 500 and host = X` over 1 day and 30 days; trace-id lookup over 1 year |
+| `aggregate` | `count by host` and `histogram 1m` over 1 day |
 | `compression` | bytes/record on real corpora (nginx, JSON app logs, syslog, k8s) |
 | `alloc` | allocation count per record (must be 0) |
 
@@ -434,7 +593,7 @@ corpora (for example the Loghub collection) for compression numbers.
 
 ---
 
-## 12. Crates and project layout
+## 13. Crates and project layout
 
 ```text
 talusdb/
@@ -454,7 +613,7 @@ few dedicated threads.
 
 ---
 
-## 13. Build order
+## 14. Build order
 
 1. `talus-format`: column encoders, block writer/reader, SST footer, with
    property tests (encode → decode round trip).
@@ -464,17 +623,18 @@ few dedicated threads.
 4. Manifest, partitions, retention, recovery; crash tests that kill the process
    at random points and check no acknowledged record is lost.
 5. Time-window compaction and the cold-tier codec with trained dictionaries.
-6. Filters (source, token), reverse scans, block cache.
-7. Benchmarks at the 1B and 10B record scale; tune block size, arena size,
+6. Field columns, filters (field, source, token), the query compiler and
+   vectorized evaluation, reverse scans, block cache.
+7. Aggregations (count, count by, histogram, top N) and the text query syntax.
+8. Benchmarks at the 1B and 10B record scale; tune block size, arena size,
    compression levels.
 
 ---
 
-## 14. Open questions
+## 15. Open questions
 
-- **Structured fields:** store JSON fields as separate columns (better
-  compression and filtering, more complex), or keep them in the body for v1?
-  Proposal: body only in v1, with columns for a configured list of fields.
+- **Text query syntax:** the syntax in 8.3 is a proposal. Alternatives are a
+  LogQL-like or SQL-like syntax for familiarity.
 - **Default partition width:** 1 hour suits 1M–100M records/hour. Very high or
   very low volume may want auto-sizing.
 - **Platform:** Linux first (fallocate, io_uring). macOS and Windows supported
