@@ -6,7 +6,7 @@ records arrive in roughly time order, are never updated, are read as time
 ranges, and are deleted in bulk when they age out.
 
 Status: design draft. Nothing here is implemented yet. All performance numbers
-are **targets** to be checked by the benchmark suite (section 13), not measured
+are **targets** to be checked by the benchmark suite (section 14), not measured
 results.
 
 ---
@@ -57,6 +57,7 @@ joins across tables. Use a general database such as Postgres for those.
 | Low storage | 8–20x smaller than raw text on typical app logs | Columnar blocks, delta timestamps, dictionary zstd |
 | Query latency | Time-range scan of 1 hour out of 1 year: first row < 10 ms. Field filter or trace-id lookup over 1 year: < 1 s | Partition pruning, field columns, block min/max and filters (section 8) |
 | Durability | No acknowledged write lost on process crash; configurable on power loss | Segmented WAL with group fsync |
+| Latency | Writes in microseconds, new logs searchable instantly, p99.9 close to p50 | Section 12 |
 | Reliability | No panics, no hangs, bounded memory, errors instead of crashes; no global lock | Section 11 |
 
 ### Non-goals (v1)
@@ -562,7 +563,7 @@ rows:
   rows does not allocate per row or per block.
 - Summaries add an estimated 2–5% to storage with the default settings, mostly
   from token filters and `Id` fields. Each can be turned off per field.
-- Queries run on the [looma](https://github.com/gsoultan/looma) pool (14.1).
+- Queries run on the [looma](https://github.com/gsoultan/looma) pool (15.1).
   A large query is split by partition and blocks are evaluated in parallel with
   `par_iter` / `fold`; results merge in time order. `find_any` and a
   `CancelToken` stop all threads as soon as a `limit` is reached.
@@ -594,7 +595,7 @@ rows:
   are reference counted handles into the slabs, so cache hits do not allocate.
 - Readahead: sequential scans issue the next block read while the current block
   is decoded (`posix_fadvise`, or io_uring through kinetio behind the `uring`
-  feature, 14.1).
+  feature, 15.1).
 
 ### Reverse scans
 
@@ -737,7 +738,66 @@ with explicit limits instead of growing memory until the process dies:
 
 ---
 
-## 12. Manifest and recovery
+## 12. Latency: as close to zero as hardware allows
+
+Nothing has literally zero latency: an NVMe flush takes tens of microseconds
+and light needs time to cross a network. "Zero latency" in TalusDB means three
+concrete things: writes return in microseconds, new logs are searchable the
+moment they are written, and the **worst case** stays close to the typical case
+(no pauses, no spikes, no stalls).
+
+### 12.1 Targets
+
+| Operation | p50 target | p99.9 target |
+|---|---|---|
+| `write` at `Durability::None` / `Process` (batch of 1,000) | < 5 µs | < 50 µs |
+| `write` at `GroupCommit` on NVMe | < 50 µs | < 1 ms |
+| Time from `write` returning to the row being visible in search (freshness) | 0 (same call) | 0 |
+| "Last 100 errors for service X" | < 1 ms | < 10 ms |
+| Field filter over 1 hour | < 10 ms | < 50 ms |
+| Trace-id lookup over 1 year | < 100 ms | < 1 s |
+
+As with all numbers here, these are targets for the benchmark suite (section 14).
+
+### 12.2 Zero freshness delay
+
+Many log systems batch data for seconds before it can be searched (Elasticsearch
+refresh interval, Loki chunk flush). In TalusDB a record is searchable as soon
+as `write` returns: the arena (5.3) is append-only, readers see rows up to a
+published row count stored with release ordering, so a reader never waits for
+a writer and never sees a half-written row. No refresh interval exists.
+
+### 12.3 Removing latency spikes
+
+Tail latency comes from a few known causes. Each one is designed out:
+
+| Cause of spikes | How TalusDB avoids it |
+|---|---|
+| Garbage collection pauses | Rust has no GC |
+| Allocator locks and page faults on `malloc` | Zero allocation on hot paths (section 10) |
+| Page faults on first touch of new memory | Arenas and caches are pre-faulted at open (`MAP_POPULATE` / touching each page); optional `mlock` and huge pages so they are never swapped or split |
+| Compaction stealing CPU and disk from writes (the classic RocksDB "write stall") | Time-window compaction writes ~2x (6.2); compaction runs on its own looma thread budget at low I/O priority (`ioprio` idle/best-effort) and is rate-limited; flush always wins over compaction |
+| Flush blocking writers | Writers switch to a fresh pre-allocated arena in one pointer swap; flush runs on another thread |
+| fsync stalls | Group commit with adaptive batching; WAL segments preallocated so fsync touches no filesystem metadata; WAL on its own device optionally |
+| Lock convoys | No global lock; single-writer shards; readers use RCU manifest snapshots (11.5) |
+| False sharing between cores | Per-core data is cache-line padded (`#[repr(align(128))]`) |
+| OS scheduler moving threads | Shard and kinetio threads pinned to cores; background threads pinned to separate cores when configured |
+| Large queries starving small ones | looma thread budgets per query; `limit` queries stop early; each query has a deadline |
+| Reading cold data from disk | Block cache, readahead, and the newest data (the most queried) kept in memory and in the page cache |
+| Retention and deletion | Deleting files is O(1) and done off the write path |
+
+### 12.4 Measuring it honestly
+
+- Latency benchmarks record every operation into an HdrHistogram and report
+  p50 / p99 / p99.9 / p99.99 / max, not averages.
+- Open-loop load (fixed arrival rate) is used so results are not hidden by
+  coordinated omission.
+- The soak test (11.6) fails if p99.9 grows over 24 hours or any single stall
+  exceeds the configured limit.
+
+---
+
+## 13. Manifest and recovery
 
 - `MANIFEST-<n>`: an append-only log of edits (`AddFile`, `RemoveFile`,
   `AddPartition`, `DropPartition`, `RegisterSource`, `WalSegmentFlushed`),
@@ -756,7 +816,7 @@ dominated by reading it, well under a second.
 
 ---
 
-## 13. Benchmarks and how the targets are checked
+## 14. Benchmarks and how the targets are checked
 
 A `talus-bench` binary and `criterion` micro-benchmarks:
 
@@ -771,13 +831,14 @@ A `talus-bench` binary and `criterion` micro-benchmarks:
 | `aggregate` | `count by host` and `histogram 1m` over 1 day |
 | `compression` | bytes/record on real corpora (nginx, JSON app logs, syslog, k8s) |
 | `alloc` | allocation count per record (must be 0) |
+| `latency` | p50 / p99.9 / max of writes and queries under open-loop load, with compaction and retention running |
 
 Data sets: synthetic generators with realistic templates plus public log
 corpora (for example the Loghub collection) for compression numbers.
 
 ---
 
-## 14. Crates and project layout
+## 15. Crates and project layout
 
 ```text
 talusdb/
@@ -795,7 +856,7 @@ Planned dependencies (kept small on purpose): `zstd`, `lz4_flex`, `crc32c`,
 `xorf` (binary fuse filters), `memmap2`, `parking_lot`, `thiserror`; dev:
 `criterion`, `proptest`, `tempfile`. No Tokio.
 
-### 14.1 kinetio and looma
+### 15.1 kinetio and looma
 
 Two in-house crates fit TalusDB's goals because both are zero-allocation on
 their hot paths, have no dependencies, and were built for low CPU:
@@ -811,7 +872,7 @@ inside TalusDB.
 
 ---
 
-## 15. Build order
+## 16. Build order
 
 0. Test foundations first: the `Env` trait and simulated I/O, no-panic lints,
    allocation-counting allocator, fuzz targets set up in CI.
@@ -831,7 +892,7 @@ inside TalusDB.
 
 ---
 
-## 16. Open questions
+## 17. Open questions
 
 - **Text query syntax:** the syntax in 8.3 is a proposal. Alternatives are a
   LogQL-like or SQL-like syntax for familiarity.
