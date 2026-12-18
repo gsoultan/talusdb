@@ -36,7 +36,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - run: cargo miri test -p talus-env
+      - run: cargo +nightly miri test -p talus-env
         env:
           PROPTEST_CASES: "8"
 
@@ -51,5 +51,5 @@ jobs:
         working-directory: fuzz
         run: |
           for t in block_decode file_open block_round_trip; do
-            cargo fuzz run "$t" -- -max_total_time=60 -rss_limit_mb=2048
+            cargo +nightly fuzz run "$t" -- -max_total_time=60 -rss_limit_mb=2048
           done
