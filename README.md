@@ -24,8 +24,10 @@ Typical uses:
 - **Security and audit trails.** Login events, access logs and audit records,
   each kept as long as policy requires (for example, debug logs 3 days, audit
   logs 1 year).
-- **IoT and event streams.** Device events, clickstreams and other
-  high-volume timestamped records.
+- **SIEM.** Security events with tamper evidence, real-time detection rules
+  and fast indicator lookups.
+- **IoT and metrics.** Device events and sensor readings, numeric time series,
+  edge-to-cloud sync.
 
 Two ways to run it:
 

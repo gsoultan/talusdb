@@ -6,7 +6,7 @@ records arrive in roughly time order, are never updated, are read as time
 ranges, and are deleted in bulk when they age out.
 
 Status: design draft. Nothing here is implemented yet. All performance numbers
-are **targets** to be checked by the benchmark suite (section 14), not measured
+are **targets** to be checked by the benchmark suite (section 15), not measured
 results.
 
 ---
@@ -31,8 +31,10 @@ Typical uses:
 - **Security and audit trails.** Login events, access logs and audit records,
   each kept as long as policy requires (for example, debug logs 3 days, audit
   logs 1 year).
-- **IoT and event streams.** Device events, clickstreams and other
-  high-volume timestamped records.
+- **SIEM.** Security events with tamper evidence, real-time detection rules
+  and fast indicator lookups (section 13.3).
+- **IoT and metrics.** Device events and sensor readings, numeric time series,
+  edge-to-cloud sync (sections 13.2 and 13.4).
 
 Two ways to run it:
 
@@ -563,7 +565,7 @@ rows:
   rows does not allocate per row or per block.
 - Summaries add an estimated 2–5% to storage with the default settings, mostly
   from token filters and `Id` fields. Each can be turned off per field.
-- Queries run on the [looma](https://github.com/gsoultan/looma) pool (15.1).
+- Queries run on the [looma](https://github.com/gsoultan/looma) pool (16.1).
   A large query is split by partition and blocks are evaluated in parallel with
   `par_iter` / `fold`; results merge in time order. `find_any` and a
   `CancelToken` stop all threads as soon as a `limit` is reached.
@@ -635,7 +637,7 @@ viewer stays instant over months of data.
   are reference counted handles into the slabs, so cache hits do not allocate.
 - Readahead: sequential scans issue the next block read while the current block
   is decoded (`posix_fadvise`, or io_uring through kinetio behind the `uring`
-  feature, 15.1).
+  feature, 16.1).
 
 ### Reverse scans
 
@@ -797,7 +799,7 @@ moment they are written, and the **worst case** stays close to the typical case
 | Field filter over 1 hour | < 10 ms | < 50 ms |
 | Trace-id lookup over 1 year | < 100 ms | < 1 s |
 
-As with all numbers here, these are targets for the benchmark suite (section 14).
+As with all numbers here, these are targets for the benchmark suite (section 15).
 
 ### 12.2 Zero freshness delay
 
@@ -837,7 +839,60 @@ Tail latency comes from a few known causes. Each one is designed out:
 
 ---
 
-## 13. Manifest and recovery
+## 13. Use cases and extensions: metrics, SIEM, IoT
+
+The core engine (sections 3–12) is a time-series store for log events. Three
+neighbouring use cases need only a few additions on top of it. They share
+building blocks, so they are designed together and built after the core
+(section 17).
+
+### 13.1 Shared building blocks
+
+| Extension | Used by | Design |
+|---|---|---|
+| **Numeric series type** | Metrics, IoT | A record kind with `(ts, series_id, f64 or i64)` and no body. Floats use Gorilla XOR encoding, integers delta-of-delta + bit-packing; regular intervals cost ~1–2 bytes per point. Series are identified by an interned `series_id` (metric name + sorted labels). Query functions: `rate`, `avg / min / max / sum over <window>`, `last`, downsampling. |
+| **High-cardinality entity index** | SIEM (users, hosts, IPs), IoT (devices) | Interned ids scale to tens of millions using a sharded on-disk registry (key → u32/u64) with an in-memory hash for hot ids. A per-file fuse filter of entity ids (like `Id` fields, 8.2) makes "all data for device X / user Y" open only the files that contain it. |
+| **Latest-value table** | IoT, metrics, SIEM (asset state) | An in-memory map `entity → (ts, row pointer, selected fields)` updated on write with a fixed-size open-addressing table (no allocation per update). Persisted at flush. "Current state of all devices" is one table scan, no data scan. |
+| **Standing queries (rules)** | SIEM detections, IoT alerts, metric alerts | Compiled filters evaluated against each write batch as it lands in the arena, using the same vectorized evaluator (8.4). Windowed counters (`count > N in 5m by key`) are fixed-size ring buffers per key. Matches go to a callback or an alert stream. No re-scanning of stored data. |
+| **Late and offline data** | IoT, SIEM (agents that reconnect) | Every record keeps event time (`ts`) and arrival time. Data older than the active window is written as separate "late" files and merged lazily, so a device uploading a day of backlog never forces rewrites of existing files. |
+| **IP and CIDR types** | SIEM, IoT networking | IPv4/IPv6 stored as fixed-width integers with min / max per block; `src_ip in 10.0.0.0/8` is a range check. Large indicator lists (millions of IPs, hashes, domains) are compiled into one fuse filter plus a sorted array, checked per block before per row. |
+
+### 13.2 Metrics
+
+- Logs and metrics in one engine: a metric can come from outside (Prometheus
+  remote-write style in the server) or from log rollups (6.4).
+- Storage target: ~1–2 bytes per sample for regular series.
+- Retention classes apply: for example raw samples 15 days, 1-minute rollups 1
+  year.
+
+### 13.3 SIEM
+
+| Need | Design |
+|---|---|
+| Tamper evidence | Each block stores the hash (BLAKE3) of the previous block in the same file; each file footer stores its root hash; the manifest records file hashes in a hash chain and is signed (Ed25519) at each snapshot. `db.verify()` proves no record was changed, removed or reordered. Hashes can be exported to an external notary. |
+| Write-once mode | `Options::worm(true)` refuses `drop_range`, `drop_class` and field deletes until retention expires; retention is the only path that removes data, and each removal is recorded in the manifest chain. |
+| Encryption at rest | Per-file data keys (AES-256-GCM or ChaCha20-Poly1305) wrapped by a master key from a pluggable key provider; blocks are encrypted after compression; key rotation re-wraps keys without rewriting data. |
+| Detections | Standing queries (13.1), including sequence rules: `A then B by user within 10m` compiles to a small per-key state machine with fixed memory and timeouts. |
+| Threat-intel matching | Indicator lists via the IP/CIDR and fuse-filter design (13.1), applied at ingest (tag matching events) and at query time (search history for new indicators). |
+| Schemas | Field-name mapping profiles for ECS and OCSF at write time, so existing shippers and detection content work. |
+| Access control, tenancy, search audit | In `talus-server`: tenants map to separate databases or retention classes; every query is itself logged to an audit class. |
+
+### 13.4 IoT
+
+| Need | Design |
+|---|---|
+| Sensor readings | Numeric series type (13.1) |
+| Millions of devices | Entity index and latest-value table (13.1) |
+| Offline devices and backlog | Event time vs arrival time, late files (13.1) |
+| Edge devices with little RAM | `Options::small()`: one shard, 1–4 MiB arenas, small block cache, no looma pool (single thread). Target: < 32 MiB RSS. |
+| Flash wear | Low write amplification (~2x), large sequential writes, WAL segment reuse, optional "no WAL" mode when the device can re-send |
+| Power cuts | WAL checksums and torn-tail recovery (section 14) |
+| Edge-to-cloud sync | Files are immutable, so a gateway uploads finished files as-is and the cloud database **adopts** them with one manifest edit (after checksum and hash verification). No decode / re-encode, minimal bandwidth because files are already compressed. |
+| CPU targets | ARMv8 (NEON, CRC32 instructions) and x86-64 are both first-class |
+
+---
+
+## 14. Manifest and recovery
 
 - `MANIFEST-<n>`: an append-only log of edits (`AddFile`, `RemoveFile`,
   `AddPartition`, `DropPartition`, `RegisterSource`, `WalSegmentFlushed`),
@@ -856,7 +911,7 @@ dominated by reading it, well under a second.
 
 ---
 
-## 14. Benchmarks and how the targets are checked
+## 15. Benchmarks and how the targets are checked
 
 A `talus-bench` binary and `criterion` micro-benchmarks:
 
@@ -878,7 +933,7 @@ corpora (for example the Loghub collection) for compression numbers.
 
 ---
 
-## 15. Crates and project layout
+## 16. Crates and project layout
 
 ```text
 talusdb/
@@ -896,7 +951,7 @@ Planned dependencies (kept small on purpose): `zstd`, `lz4_flex`, `crc32c`,
 `xorf` (binary fuse filters), `memmap2`, `parking_lot`, `thiserror`; dev:
 `criterion`, `proptest`, `tempfile`. No Tokio.
 
-### 15.1 kinetio and looma
+### 16.1 kinetio and looma
 
 Two in-house crates fit TalusDB's goals because both are zero-allocation on
 their hot paths, have no dependencies, and were built for low CPU:
@@ -912,7 +967,7 @@ inside TalusDB.
 
 ---
 
-## 16. Build order
+## 17. Build order
 
 0. Test foundations first: the `Env` trait and simulated I/O, no-panic lints,
    allocation-counting allocator, fuzz targets set up in CI.
@@ -927,12 +982,15 @@ inside TalusDB.
 6. Field columns, filters (field, source, token), the query compiler and
    vectorized evaluation, reverse scans, block cache.
 7. Aggregations (count, count by, histogram, top N) and the text query syntax.
-8. Benchmarks at the 1B and 10B record scale; tune block size, arena size,
+8. Extensions (section 13): numeric series, entity index and latest-value
+   table, standing queries, then SIEM (hash chain, WORM, encryption) and IoT
+   (small mode, file adoption for sync).
+9. Benchmarks at the 1B and 10B record scale; tune block size, arena size,
    compression levels.
 
 ---
 
-## 17. Open questions
+## 18. Open questions
 
 - **Text query syntax:** the syntax in 8.3 is a proposal. Alternatives are a
   LogQL-like or SQL-like syntax for familiarity.
