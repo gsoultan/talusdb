@@ -6,7 +6,7 @@ records arrive in roughly time order, are never updated, are read as time
 ranges, and are deleted in bulk when they age out.
 
 Status: design draft. Nothing here is implemented yet. All performance numbers
-are **targets** to be checked by the benchmark suite (section 12), not measured
+are **targets** to be checked by the benchmark suite (section 13), not measured
 results.
 
 ---
@@ -57,6 +57,7 @@ joins across tables. Use a general database such as Postgres for those.
 | Low storage | 8–20x smaller than raw text on typical app logs | Columnar blocks, delta timestamps, dictionary zstd |
 | Query latency | Time-range scan of 1 hour out of 1 year: first row < 10 ms. Field filter or trace-id lookup over 1 year: < 1 s | Partition pruning, field columns, block min/max and filters (section 8) |
 | Durability | No acknowledged write lost on process crash; configurable on power loss | Segmented WAL with group fsync |
+| Reliability | No panics, no hangs, bounded memory, errors instead of crashes; no global lock | Section 11 |
 
 ### Non-goals (v1)
 
@@ -561,7 +562,7 @@ rows:
   rows does not allocate per row or per block.
 - Summaries add an estimated 2–5% to storage with the default settings, mostly
   from token filters and `Id` fields. Each can be turned off per field.
-- Queries run on the [looma](https://github.com/gsoultan/looma) pool (13.1).
+- Queries run on the [looma](https://github.com/gsoultan/looma) pool (14.1).
   A large query is split by partition and blocks are evaluated in parallel with
   `par_iter` / `fold`; results merge in time order. `find_any` and a
   `CancelToken` stop all threads as soon as a `limit` is reached.
@@ -593,7 +594,7 @@ rows:
   are reference counted handles into the slabs, so cache hits do not allocate.
 - Readahead: sequential scans issue the next block read while the current block
   is decoded (`posix_fadvise`, or io_uring through kinetio behind the `uring`
-  feature, 13.1).
+  feature, 14.1).
 
 ### Reverse scans
 
@@ -635,7 +636,108 @@ Enforcement:
 
 ---
 
-## 11. Manifest and recovery
+## 11. Reliability: no panics, no hangs, no data loss, no bottlenecks
+
+Speed is worthless if the database crashes, loses data or freezes under load.
+These rules apply to every crate, from the first commit.
+
+### 11.1 What is promised, precisely
+
+No software can promise that a disk never fails or never fills up. TalusDB
+promises how it behaves when that happens:
+
+| Promise | Meaning |
+|---|---|
+| **No panics** | No code path in the library panics, whatever the input, file contents or OS errors. Every failure is a returned `Error`. |
+| **No crashes take data** | A write acknowledged at `Process` durability survives a process crash; at `GroupCommit` / `Sync` it also survives power loss. Verified by crash tests, not assumed. |
+| **No corruption is served** | Every WAL record, block, filter, index and manifest edit has a CRC32C. A bad checksum is reported as `Error::Corruption` with the file and offset; it is never decoded into wrong rows. |
+| **No hangs** | Every wait is bounded or cancellable. Writers see backpressure (11.4), never an unbounded block. Queries take a deadline and a cancel token. |
+| **No bottleneck** | No global lock on the write or read path. Each shard is single-writer and shared-nothing; readers never take a lock to read files (11.5). |
+| **Errors are recoverable** | Disk full, I/O errors and corrupt files put the database into a clear, documented state (11.3) instead of an undefined one. |
+
+### 11.2 No panics, enforced by the compiler and CI
+
+- Crate-level lints, failing the build: `clippy::unwrap_used`,
+  `clippy::expect_used`, `clippy::panic`, `clippy::indexing_slicing`,
+  `clippy::arithmetic_side_effects` (in decoders), `clippy::unreachable`,
+  `clippy::todo`. Slices are read with `get()` and checked arithmetic; decoders
+  validate every length and offset against the buffer before using it.
+- `unsafe` is allowed only in a small `talus-sys` module (I/O, SIMD), each block
+  with a `// SAFETY:` comment, and tested under Miri.
+- A release-mode link check (in the style of the `no-panic` crate) on the
+  decoders and write path proves that no panic code is linked into them.
+- Fuzzing: `cargo-fuzz` targets for the block decoder, SST footer, WAL replay,
+  manifest replay and the query parser run in CI on every PR (short) and nightly
+  (long). Any panic or wrong result found by fuzzing becomes a regression test.
+
+### 11.3 Failure handling
+
+| Failure | Behaviour |
+|---|---|
+| Disk full | A reserve file (default 256 MiB) is kept preallocated. On `ENOSPC`, TalusDB deletes the reserve so the current flush and manifest edit can finish, applies size retention if set, then rejects new writes with `Error::DiskFull` until space returns. Reads keep working. |
+| I/O error on write or fsync | The shard stops accepting writes and returns `Error::Io`. After an fsync error, data is never assumed durable (the "fsyncgate" lesson): the shard reopens and replays from its WAL. |
+| Corrupt SST block | The query returns `Error::Corruption` for that block, or skips it when `Options::skip_corrupt_blocks` is on, and the file is listed in `db.health()`. A background scrubber re-verifies checksums at a low I/O rate. |
+| Torn WAL tail after power loss | Replay stops at the last valid record of that segment, which is exactly what was durable. |
+| Corrupt manifest edit | Recovery uses the last good snapshot plus the valid prefix of edits, then lists files not referenced by it. |
+| Background thread failure | Flush or compaction errors are retried with backoff and reported via `db.health()` and an `on_error` callback; they never kill the process. |
+
+### 11.4 Heavy traffic and backpressure
+
+Ingest can always burst faster than disks can sustain. TalusDB handles that
+with explicit limits instead of growing memory until the process dies:
+
+- Each shard has a fixed number of arenas (default 3). If all are full because
+  flush is behind, the writer gets backpressure according to
+  `Options::on_overload`:
+  - `Block { max_wait }` (default 100 ms): wait for a free arena, then return
+    `Error::Overloaded`. Never waits forever.
+  - `Reject`: return `Error::Overloaded` at once, so a server can answer 429/503.
+  - `Shed { min_severity }`: drop records below a severity (for example DEBUG)
+    and count them in metrics, keeping errors flowing.
+- Compaction is rate-limited and yields to flushes, so background work never
+  starves ingest. Because time-window compaction writes each record about twice
+  (6.2), it needs little bandwidth to keep up.
+- Memory use is fixed at open: arenas + block cache + per-thread scratch. Under
+  any load, RSS stays within `Options::memory_budget`.
+
+### 11.5 No bottlenecks
+
+| Shared thing | How contention is avoided |
+|---|---|
+| Write path | Shard per core, single writer per shard, no shared lock; batches split by source without locking |
+| WAL fsync | Group commit per shard: one fsync per group, not per write |
+| Manifest | Readers load an immutable `Arc` snapshot with one atomic load (RCU style); only the background thread writes new versions |
+| Block cache | Sharded by block id; CLOCK eviction needs no lock on hit |
+| Counters and metrics | Per-thread, cache-line padded, summed on read |
+| Query threads | looma pool with thread budgets, so one heavy query cannot take every core |
+
+### 11.6 Testing to find bugs before users do
+
+"No bugs" is a goal reached by testing, so the test suite is part of the design:
+
+1. **Unit and property tests** (`proptest`): every encoder round-trips; every
+   query matches a simple reference implementation (a `Vec<Record>` filtered
+   in memory) on random data and random queries.
+2. **Deterministic simulation testing.** All I/O, time and thread scheduling go
+   through a `Env` trait. In tests, a simulated `Env` runs the whole database
+   in one thread from a random seed, injecting I/O errors, torn writes, full
+   disks, slow fsyncs and crashes at any point, then checks that recovery keeps
+   every acknowledged write and nothing else. Any failing seed replays exactly.
+   Millions of simulated hours run nightly.
+3. **Real crash tests.** A harness kills the process with `SIGKILL` at random
+   moments during heavy ingest and compaction, and runs on a VM with
+   power-cut simulation (`dm-flakey` / `dm-log-writes`), checking durability.
+4. **Concurrency checks** with `loom` for the group commit, arena hand-off and
+   manifest snapshot code; ThreadSanitizer and Miri in CI.
+5. **Fuzzing** as in 11.2.
+6. **Soak tests**: 24-hour ingest at peak rate with queries and retention
+   running, checking flat memory, no latency creep and no stalls longer than
+   the configured limits.
+7. **Allocation test** from section 10.
+
+---
+
+## 12. Manifest and recovery
 
 - `MANIFEST-<n>`: an append-only log of edits (`AddFile`, `RemoveFile`,
   `AddPartition`, `DropPartition`, `RegisterSource`, `WalSegmentFlushed`),
@@ -654,7 +756,7 @@ dominated by reading it, well under a second.
 
 ---
 
-## 12. Benchmarks and how the targets are checked
+## 13. Benchmarks and how the targets are checked
 
 A `talus-bench` binary and `criterion` micro-benchmarks:
 
@@ -675,7 +777,7 @@ corpora (for example the Loghub collection) for compression numbers.
 
 ---
 
-## 13. Crates and project layout
+## 14. Crates and project layout
 
 ```text
 talusdb/
@@ -693,7 +795,7 @@ Planned dependencies (kept small on purpose): `zstd`, `lz4_flex`, `crc32c`,
 `xorf` (binary fuse filters), `memmap2`, `parking_lot`, `thiserror`; dev:
 `criterion`, `proptest`, `tempfile`. No Tokio.
 
-### 13.1 kinetio and looma
+### 14.1 kinetio and looma
 
 Two in-house crates fit TalusDB's goals because both are zero-allocation on
 their hot paths, have no dependencies, and were built for low CPU:
@@ -709,8 +811,10 @@ inside TalusDB.
 
 ---
 
-## 14. Build order
+## 15. Build order
 
+0. Test foundations first: the `Env` trait and simulated I/O, no-panic lints,
+   allocation-counting allocator, fuzz targets set up in CI.
 1. `talus-format`: column encoders, block writer/reader, SST footer, with
    property tests (encode → decode round trip).
 2. `talus-wal`: segments, framing, group commit, replay with torn-tail tests.
@@ -727,7 +831,7 @@ inside TalusDB.
 
 ---
 
-## 15. Open questions
+## 16. Open questions
 
 - **Text query syntax:** the syntax in 8.3 is a proposal. Alternatives are a
   LogQL-like or SQL-like syntax for familiarity.
