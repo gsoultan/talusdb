@@ -1,0 +1,25 @@
+[package]
+name = "talus-format"
+description = "On-disk encodings for TalusDB: column encoders, blocks and files. No I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+crc32c.workspace = true
+lz4.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+criterion.workspace = true
+talus-testkit.workspace = true
+
+[[bench]]
+name = "format"
+harness = false
+
+[lints]
+workspace = true
