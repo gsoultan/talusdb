@@ -38,6 +38,7 @@
 
 mod arena;
 mod batch;
+mod compact;
 mod datafile;
 mod db;
 mod error;

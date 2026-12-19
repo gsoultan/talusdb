@@ -357,3 +357,81 @@ fn batch_larger_than_a_log_segment_is_rejected() {
     b.push(1, b"s", 0, &[b'x'; 9000]).unwrap();
     assert_eq!(db.write(&b), Err(Error::BatchTooLarge));
 }
+
+fn compacting(shards: usize, target: u64) -> Options {
+    Options { compaction_target_bytes: target, compaction_max_small_files: 4, ..small(shards) }
+}
+
+#[test]
+fn compaction_keeps_every_row_and_shrinks_storage() {
+    let env = SimEnv::new(20);
+    let o = Options { compaction_target_bytes: 0, ..small(3) };
+    let rows = gen_rows(20, 6000);
+    let db = Talus::open_with(env.clone(), &dir(), o).unwrap();
+    // Several writer threads, so files come from different shards and use
+    // different local source ids.
+    let db = Arc::new(db);
+    std::thread::scope(|s| {
+        for part in rows.chunks(2000) {
+            let db = Arc::clone(&db);
+            s.spawn(move || write_all(&db, part, 50));
+        }
+    });
+    db.flush().unwrap();
+    let before = db.stats();
+    drop(db);
+
+    let o = compacting(3, 60_000);
+    let db = Talus::open_with(env.clone(), &dir(), o).unwrap();
+    let n = db.compact().unwrap();
+    let after = db.stats();
+    assert!(n > 0 && after.files < before.files, "{before:?} {after:?}");
+    assert!(after.file_bytes < before.file_bytes, "zstd should be smaller: {before:?} {after:?}");
+    let got = collect(&db, &Query::all());
+    assert_time_order(&got);
+    assert_eq!(sorted(got), sorted(rows.clone()));
+    let want: Vec<Rec> = rows.iter().filter(|r| r.1 == b"svc-4").cloned().collect();
+    assert_eq!(sorted(collect(&db, &Query::all().source(b"svc-4"))), sorted(want));
+    db.close().unwrap();
+    let db = Talus::open_with(env, &dir(), o).unwrap();
+    assert_eq!(db.stats().files, after.files);
+    assert_eq!(sorted(collect(&db, &Query::all())), sorted(rows));
+}
+
+#[test]
+fn background_compaction_runs_after_flushes() {
+    let env = SimEnv::new(21);
+    let db = Talus::open_with(env, &dir(), compacting(1, 40_000)).unwrap();
+    let rows = gen_rows(21, 5000);
+    write_all(&db, &rows, 100);
+    db.flush().unwrap();
+    for _ in 0..500 {
+        if db.stats().compactions > 0 {
+            assert_eq!(sorted(collect(&db, &Query::all())), sorted(rows));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("background compaction did not run: {:?}", db.stats());
+}
+
+#[test]
+fn compaction_and_retention_never_resurrect_rows() {
+    let env = SimEnv::new(22);
+    let o = compacting(2, 50_000);
+    let db = Talus::open_with(env.clone(), &dir(), o).unwrap();
+    for k in 0..6 {
+        write_at(&db, 1000 + k * 400, 400);
+        write_at(&db, 100_000 + k * 400, 400);
+        db.flush().unwrap();
+    }
+    db.compact().unwrap();
+    db.drop_before(50_000).unwrap();
+    let left = count(&db);
+    db.close().unwrap();
+    for _ in 0..3 {
+        let db = Talus::open_with(env.clone(), &dir(), o).unwrap();
+        db.compact().unwrap();
+        assert_eq!(count(&db), left);
+    }
+}

@@ -25,6 +25,9 @@ fn opts() -> Options {
         buffer_bytes: 1 << 20,
         block_rows: 256,
         wal: WalOptions { segment_size: 256 << 10, recycle: 1, buffer_capacity: 64 << 10 },
+        // Background compaction runs while the child is killed.
+        compaction_target_bytes: 300 << 10,
+        compaction_max_small_files: 4,
         ..Options::default()
     }
 }

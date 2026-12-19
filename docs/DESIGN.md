@@ -1054,9 +1054,11 @@ the results and scripts published in the repository so anyone can rerun them.
 
 | Group | Systems | How they run in the harness |
 |---|---|---|
-| Embedded LSM engines | RocksDB (`rust-rocksdb`), Pebble (small Go driver), Badger (Go), fjall (Rust) | Library calls in-process, same thread counts |
-| Log / analytics databases | ClickHouse (MergeTree), Grafana Loki, VictoriaLogs, Elasticsearch / OpenSearch, Quickwit | Docker on the same host, bulk ingest API, same CPU and memory limits |
-| Metrics / time-series databases | Prometheus (TSDB), VictoriaMetrics, InfluxDB 3 | Docker on the same host, remote-write ingest; compared once the numeric series type (13.1) exists |
+| Embedded LSM engines | RocksDB (`rust-rocksdb`), Speedb (RocksDB fork), Pebble (small Go driver), Badger (Go), fjall (Rust) | Library calls in-process, same thread counts |
+| Embedded B-tree engines | LMDB (`heed`), redb (Rust) | Library calls in-process, same thread counts; one writer, since both allow a single write transaction at a time |
+| Log / analytics databases | ClickHouse (MergeTree), Grafana Loki, VictoriaLogs, OpenObserve, Elasticsearch / OpenSearch, Quickwit | Docker on the same host, bulk ingest API, same CPU and memory limits |
+| Time-series / observability databases | QuestDB, GreptimeDB | Docker on the same host, ILP / bulk ingest of the same log rows; compared on logs now and on numeric series later |
+| Metrics / time-series databases | Prometheus (TSDB), VictoriaMetrics, InfluxDB 3 | Docker on the same host, remote-write ingest; compared once the numeric series type (13.1) exists. Prometheus stores only numeric samples, so it is compared on the metrics workload, not on log lines |
 
 **Fairness rules**
 
@@ -1155,6 +1157,17 @@ inside TalusDB.
    drops at range edges (with compaction, step 5), the disk-full reserve.
 5. Time-window compaction, the cold-tier codec with trained dictionaries, and
    log templates (7.5).
+   Done in 5a: background compaction merges small flush files, oldest first,
+   into large zstd files; when files pile up faster than they fill a target
+   file, it merges only files of similar size, so each row is rewritten a
+   bounded number of times. The output and the removal of its inputs are one
+   manifest record, so a crash leaves either the inputs or the output live,
+   never both or neither. Writes never wait on compaction (a test checks the
+   slowest write during a 2 s compaction stays under a quarter of it).
+   In 5b: log templates, a column per template variable, cold blocks sorted by
+   source and template (scans still return rows in time order), and an
+   encoding chosen per column at compaction. Trained zstd dictionaries and
+   partial-file drops at range edges follow.
 6. Field columns, filters (field, source, token), the query compiler and
    vectorized evaluation, reverse scans, block cache.
 7. Aggregations (count, count by, histogram, top N) and the text query syntax.
