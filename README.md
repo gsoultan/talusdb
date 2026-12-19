@@ -39,20 +39,45 @@ Two ways to run it:
 Not a fit for data that is updated or edited (users, orders, balances) or for
 joins across tables. Use a general database such as Postgres for those.
 
-Status: design phase. See [docs/DESIGN.md](docs/DESIGN.md).
+Status: early. Writes, crash recovery and time-range scans work end to end
+(build step 3 of [docs/DESIGN.md](docs/DESIGN.md)); compaction, retention,
+field filters and queries come next. First race against RocksDB and Pebble,
+on 10 million log rows: 1.8 to 6x faster ingest with 2 to 5x less CPU, 41%
+less disk, and 1.9 to 5x faster time-range scans. Details and caveats in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+```rust
+use talus::{Query, Talus, WriteBatch};
+
+let db = Talus::open("/var/lib/myapp/logs")?;
+let mut batch = WriteBatch::new();
+batch.push(ts_nanos, b"web-1", 3, b"GET /health 200")?;
+db.write(&batch)?;
+
+let mut scanner = db.scanner();
+db.scan(&Query::range(start, end).source(b"web-1"), &mut scanner, |row| {
+    println!("{} {}", row.ts, String::from_utf8_lossy(row.body));
+    true // keep going
+})?;
+```
 
 ## Building and testing
 
 ```sh
 cargo test --workspace                     # unit, property and zero-allocation tests
 cargo clippy --workspace --all-targets     # includes the no-panic lints
+cargo bench -p talus --bench ingest         # end-to-end ingest and scan throughput
 cargo bench -p talus-format --bench format # block encode/decode/seek throughput
 cargo bench -p talus-wal --bench wal       # write-ahead log throughput (TALUS_BENCH_DIR picks the disk)
 cd fuzz && cargo +nightly fuzz run block_decode   # fuzzing (needs cargo-fuzz)
 ```
 
+Head-to-head against RocksDB and Pebble: see `bench/race` and
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
 Crates so far:
 
+- `talus`: the engine (sharded writes, background flush, recovery, scans)
 - `talus-format`: column encoders, blocks and data files (no I/O)
 - `talus-wal`: segmented write-ahead log with group commit and crash-safe replay
 - `talus-env`: file/clock layer with a simulated environment for crash and fault tests

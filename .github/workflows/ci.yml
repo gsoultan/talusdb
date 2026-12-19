@@ -26,7 +26,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - name: Zero-allocation test (release)
-        run: cargo test --release -p talus-format --test zero_alloc
+        run: |
+          cargo test --release -p talus-format --test zero_alloc
+          cargo test --release -p talus --test zero_alloc
 
   miri:
     name: miri (talus-env, talus-format unit tests)
