@@ -62,7 +62,7 @@ fn kill_child() {
         db.write_with(&b, Durability::Synced).unwrap();
         writeln!(out.lock(), "A {}", id - 1).unwrap();
         out.lock().flush().unwrap();
-        if round % 40 == 0 {
+        if round.is_multiple_of(40) {
             let cutoff = ts_of(id.saturating_sub(2000));
             writeln!(out.lock(), "D {cutoff}").unwrap();
             out.lock().flush().unwrap();

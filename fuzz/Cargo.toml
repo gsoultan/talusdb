@@ -41,3 +41,10 @@ path = "fuzz_targets/template_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pattern_match"
+path = "fuzz_targets/pattern_match.rs"
+test = false
+doc = false
+bench = false

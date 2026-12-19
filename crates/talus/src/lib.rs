@@ -36,6 +36,7 @@
 
 #![forbid(unsafe_code)]
 
+mod agg;
 mod arena;
 mod batch;
 mod compact;
@@ -45,6 +46,7 @@ mod error;
 mod manifest;
 mod scan;
 
+pub use agg::{AggStats, Aggregate, Aggregator, Bucket, GroupBy, Key, MAX_BUCKETS};
 pub use batch::{MAX_BODY, MAX_SOURCE, WriteBatch};
 pub use db::{DropStats, Options, Stats, Talus};
 pub use error::{Error, Result};

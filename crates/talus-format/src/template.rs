@@ -150,19 +150,223 @@ fn tokenize(
     true
 }
 
+/// Whether two templates have the same text, whatever the kinds of their
+/// variables.
+fn same_shape(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| x == y || (is_placeholder(x) && is_placeholder(y)))
+}
+
+/// Kinds of the variables of `tmpl`, in order, into `out`.
+fn slot_kinds(tmpl: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.extend(tmpl.iter().copied().filter(|&b| is_placeholder(b)));
+}
+
+/// A message pattern for aggregations, such as `"GET /api {} {}ms"`.
+///
+/// The pattern is split into words and numbers the same way log lines are
+/// split into templates. A line matches when it has the same text with the
+/// same count of numbers. In the pattern:
+///
+/// - `{}` marks the number to measure (at most one);
+/// - `{*}` matches any value;
+/// - any other number must be equal (`200` matches `200` and `0200`, not
+///   `201`). Hex runs longer than 16 characters match any value.
+///
+/// Compile once with [`Pattern::compile`] and reuse: matching does not
+/// allocate after warm-up.
+#[derive(Debug, Default)]
+pub struct Pattern {
+    /// The text last compiled, if that succeeded.
+    text: Vec<u8>,
+    compiled: bool,
+    /// Longest literal piece of the template: a line without it cannot
+    /// match, which is cheaper to rule out than splitting the line.
+    needle: Option<memchr::memmem::Finder<'static>>,
+    tmpl: Vec<u8>,
+    measure: Option<usize>,
+    /// (slot, kind, value) a matching line must have.
+    checks: Vec<(usize, u8, u64)>,
+    line: Vec<u8>,
+    row_tmpl: Vec<u8>,
+    vals: Vec<u64>,
+    widths: Vec<u8>,
+    strs: Vec<u8>,
+    kinds: Vec<u8>,
+}
+
+impl Pattern {
+    /// Creates an empty pattern (compile one before use).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Compiles `pattern`. Fails with a message for a pattern with more than
+    /// one `{}`, a `{}` or `{*}` glued to digits or letters a-f (which would
+    /// make one longer number), or no template (control bytes 0x11-0x13 or
+    /// more than 255 numbers).
+    pub fn compile(&mut self, pattern: &str) -> core::result::Result<(), &'static str> {
+        if self.compiled && self.text == pattern.as_bytes() {
+            return Ok(());
+        }
+        self.compiled = false;
+        self.text.clear();
+        self.text.extend_from_slice(pattern.as_bytes());
+        self.needle = None;
+        self.measure = None;
+        self.checks.clear();
+        self.line.clear();
+        // Marker positions in `line`: (byte offset, is `{}`).
+        let mut markers: [(usize, bool); 64] = [(0, false); 64];
+        let mut nm = 0usize;
+        let mut rest = pattern.as_bytes();
+        loop {
+            let at = rest.windows(2).position(|w| w == b"{}");
+            let star = rest.windows(3).position(|w| w == b"{*}");
+            let (i, len, measure) = match (at, star) {
+                (Some(a), Some(s)) if s < a => (s, 3, false),
+                (Some(a), _) => (a, 2, true),
+                (None, Some(s)) => (s, 3, false),
+                (None, None) => break,
+            };
+            let (head, tail) = rest.split_at(i);
+            self.line.extend_from_slice(head);
+            let slot = markers.get_mut(nm).ok_or("too many {} or {*} in the pattern")?;
+            *slot = (self.line.len(), measure);
+            nm += 1;
+            self.line.push(b'1');
+            rest = tail.get(len..).unwrap_or_default();
+        }
+        self.line.extend_from_slice(rest);
+        let mut kinds = core::mem::take(&mut self.kinds);
+        let mut is_marker = [false; MAX_SLOTS + 1];
+        for &(off, measure) in markers.get(..nm).unwrap_or_default() {
+            let slot = prefix_slots(self.line.get(..off).unwrap_or_default());
+            if let Some(m) = is_marker.get_mut(slot) {
+                *m = true;
+            }
+            if measure {
+                if self.measure.is_some() {
+                    return Err("pattern has more than one {}");
+                }
+                self.measure = Some(slot);
+            }
+        }
+        let line = core::mem::take(&mut self.line);
+        let ok = template_of(&line, &mut self.tmpl, &mut self.vals, &mut self.widths, &mut self.strs);
+        self.line = line;
+        if !ok {
+            return Err("pattern has no template");
+        }
+        slot_kinds(&self.tmpl, &mut kinds);
+        for &(off, _) in markers.get(..nm).unwrap_or_default() {
+            // Each marker must be its own number: a plain "1".
+            let slot = prefix_slots(self.line.get(..off).unwrap_or_default());
+            let good = kinds.get(slot) == Some(&PH_DEC)
+                && self.vals.get(slot) == Some(&1)
+                && self.widths.get(slot) == Some(&0);
+            if !good {
+                return Err("{} and {*} must be separate numbers in the pattern");
+            }
+        }
+        for (slot, (&kind, &v)) in kinds.iter().zip(&self.vals).enumerate() {
+            if kind != PH_STR && !is_marker.get(slot).copied().unwrap_or(true) {
+                self.checks.push((slot, kind, v));
+            }
+        }
+        self.kinds = kinds;
+        let longest =
+            self.tmpl.split(|&b| is_placeholder(b)).max_by_key(|piece| piece.len()).unwrap_or_default();
+        if longest.len() >= 3 {
+            self.needle = Some(memchr::memmem::Finder::new(longest).into_owned());
+        }
+        self.compiled = true;
+        Ok(())
+    }
+
+    /// Whether the pattern measures a number (has a `{}`).
+    pub fn measures(&self) -> bool {
+        self.measure.is_some()
+    }
+
+    /// If `line` matches: `Some` of the measured number (`None` inside when
+    /// the pattern has no `{}`).
+    pub fn match_line(&mut self, line: &[u8]) -> Option<Option<u64>> {
+        if self.needle.as_ref().is_some_and(|n| n.find(line).is_none()) {
+            return None;
+        }
+        if !template_of(line, &mut self.row_tmpl, &mut self.vals, &mut self.widths, &mut self.strs)
+            || !same_shape(&self.row_tmpl, &self.tmpl)
+        {
+            return None;
+        }
+        slot_kinds(&self.row_tmpl, &mut self.kinds);
+        let (kinds, vals) = (&self.kinds, &self.vals);
+        let ok = self
+            .checks
+            .iter()
+            .all(|&(slot, kind, v)| kinds.get(slot) == Some(&kind) && vals.get(slot) == Some(&v));
+        if !ok {
+            return None;
+        }
+        match self.measure {
+            None => Some(None),
+            Some(slot) if kinds.get(slot) == Some(&PH_DEC) => vals.get(slot).map(|&v| Some(v)),
+            Some(_) => None,
+        }
+    }
+}
+
+/// Number of variables in `text` (a prefix of a line).
+fn prefix_slots(text: &[u8]) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < text.len() {
+        let start = i;
+        let mut digits = false;
+        while let Some(&c) = text.get(i) {
+            match class(c) {
+                DIGIT => digits = true,
+                HEX_LETTER => {}
+                _ => break,
+            }
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+        } else if digits {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Splits `line` into its template and variables (see [`Pattern`]); string
+/// variables get their length. `false` if the line has no template.
+fn template_of(
+    line: &[u8],
+    tmpl: &mut Vec<u8>,
+    vals: &mut Vec<u64>,
+    widths: &mut Vec<u8>,
+    strs: &mut Vec<u8>,
+) -> bool {
+    vals.clear();
+    widths.clear();
+    strs.clear();
+    tokenize(line, tmpl, vals, widths, strs)
+}
+
 /// A fast hash of template bytes, 8 bytes at a time.
 #[inline]
 fn hash(bytes: &[u8]) -> u64 {
     const K: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut h = bytes.len() as u64;
-    let mut chunks = bytes.chunks_exact(8);
-    for c in &mut chunks {
-        let mut a = [0u8; 8];
-        a.copy_from_slice(c);
-        h = (h ^ u64::from_le_bytes(a)).wrapping_mul(K).rotate_left(29);
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    for c in chunks {
+        h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(K).rotate_left(29);
     }
     let mut a = [0u8; 8];
-    for (d, s) in a.iter_mut().zip(chunks.remainder()) {
+    for (d, s) in a.iter_mut().zip(rest) {
         *d = *s;
     }
     h = (h ^ u64::from_le_bytes(a)).wrapping_mul(K);
@@ -477,6 +681,8 @@ pub struct TemplateDecoder {
     widths: Vec<u8>,
     tmp: Vec<u64>,
     seen: Vec<usize>,
+    pick: Vec<bool>,
+    kinds: Vec<u8>,
     ops: Vec<Op>,
     /// Short literals, each padded to 16 bytes (see `pad_literal`).
     lits: Vec<u8>,
@@ -490,21 +696,10 @@ impl TemplateDecoder {
         Self::default()
     }
 
-    /// Decodes a column of `rows` rows into `offs` (start offset of each row,
-    /// plus the end) and `body`. Only rows for which `keep(row)` is true are
-    /// rebuilt; the others read as empty. Rebuilding is most of the cost, so
-    /// a filtered scan pays only for the rows it returns.
-    pub fn decode(
-        &mut self,
-        col: &[u8],
-        rows: usize,
-        codecs: &mut Codecs,
-        offs: &mut Vec<u64>,
-        body: &mut Vec<u8>,
-        keep: impl Fn(usize) -> bool,
-    ) -> Result<()> {
-        offs.clear();
-        body.clear();
+    /// Decompresses the payload and decodes every column except the rebuilt
+    /// lines. Returns the template count, where template text starts in the
+    /// payload, and where raw rows start.
+    fn parse(&mut self, col: &[u8], rows: usize, codecs: &mut Codecs) -> Result<(usize, usize, usize)> {
         let mut c = Cursor::new(col);
         let tag = c.u8()?;
         let raw = c.varint_len(MAX_RAW_BYTES)?;
@@ -592,6 +787,98 @@ impl TemplateDecoder {
         if !c.is_empty() {
             return Err(Error::Corrupt("trailing bytes in template payload"));
         }
+
+        Ok((nt, tstart, raw_start))
+    }
+
+    /// Calls `f(row, measured)` for each row matching `pat` (see
+    /// [`Pattern::match_line`]), reading variable columns without rebuilding
+    /// lines. Raw rows never match.
+    pub fn matches(
+        &mut self,
+        col: &[u8],
+        rows: usize,
+        codecs: &mut Codecs,
+        pat: &Pattern,
+        mut f: impl FnMut(usize, Option<u64>),
+    ) -> Result<()> {
+        let (nt, tstart, _) = self.parse(col, rows, codecs)?;
+        let p = self.payload.as_slice();
+        // Per template: whether its shape and kinds fit the pattern.
+        self.seen.clear();
+        self.seen.resize(nt, 0);
+        self.pick.clear();
+        self.pick.resize(nt, false);
+        let mut any = false;
+        let mut at = tstart;
+        for (t, &len) in self.tlens.iter().enumerate() {
+            let len = len as usize;
+            let tmpl = p.get(at..at + len).ok_or(Error::Corrupt("template bytes"))?;
+            at += len;
+            if !same_shape(tmpl, &pat.tmpl) {
+                continue;
+            }
+            slot_kinds(tmpl, &mut self.kinds);
+            let kinds = &self.kinds;
+            let fits = pat.checks.iter().all(|&(slot, kind, _)| kinds.get(slot) == Some(&kind))
+                && pat.measure.is_none_or(|slot| kinds.get(slot) == Some(&PH_DEC));
+            if let (true, Some(x)) = (fits, self.pick.get_mut(t)) {
+                *x = true;
+                any = true;
+            }
+        }
+        if !any {
+            return Ok(());
+        }
+        for (i, &id) in self.ids.iter().enumerate() {
+            let id = id as usize;
+            if !self.pick.get(id).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(k) = self.seen.get_mut(id) else { return Err(Error::Corrupt("template id")) };
+            let row = *k;
+            *k += 1;
+            let first = self.slot0.get(id).copied().ok_or(Error::Corrupt("slot"))?;
+            let value = |slot: usize| -> Result<u64> {
+                let base = self.slot_base.get(first + slot).copied().ok_or(Error::Corrupt("slot"))?;
+                self.vals.get(base + row).copied().ok_or(Error::Corrupt("slot value"))
+            };
+            let mut ok = true;
+            for &(slot, _, v) in &pat.checks {
+                if value(slot)? != v {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let m = match pat.measure {
+                Some(slot) => Some(value(slot)?),
+                None => None,
+            };
+            f(i, m);
+        }
+        Ok(())
+    }
+
+    /// Decodes a column of `rows` rows into `offs` (start offset of each row,
+    /// plus the end) and `body`. Only rows for which `keep(row)` is true are
+    /// rebuilt; the others read as empty. Rebuilding is most of the cost, so
+    /// a filtered scan pays only for the rows it returns.
+    pub fn decode(
+        &mut self,
+        col: &[u8],
+        rows: usize,
+        codecs: &mut Codecs,
+        offs: &mut Vec<u64>,
+        body: &mut Vec<u8>,
+        keep: impl Fn(usize) -> bool,
+    ) -> Result<()> {
+        offs.clear();
+        body.clear();
+        let (nt, tstart, raw_start) = self.parse(col, rows, codecs)?;
+        let p = self.payload.as_slice();
 
         // Compile each template once into literal pieces and slots, so
         // rebuilding a row is a few copies, never a byte-by-byte scan.

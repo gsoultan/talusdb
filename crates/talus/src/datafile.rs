@@ -88,6 +88,11 @@ impl<E: Env> DataFile<E> {
         first..last.max(first)
     }
 
+    /// Index summary of block `i`.
+    pub fn block_meta(&self, i: usize) -> Option<talus_format::BlockMeta> {
+        self.entries.get(i).map(|e| e.meta)
+    }
+
     /// Number of blocks.
     pub fn blocks(&self) -> usize {
         self.entries.len()

@@ -891,10 +891,10 @@ impl<E: Env> Inner<E> {
             let next = {
                 let mut g = lock(&shard.state);
                 loop {
-                    if g.error.is_none() {
-                        if let Some(a) = g.pending.front() {
-                            break Some(Arc::clone(a));
-                        }
+                    if g.error.is_none()
+                        && let Some(a) = g.pending.front()
+                    {
+                        break Some(Arc::clone(a));
                     }
                     if g.stop {
                         break None;

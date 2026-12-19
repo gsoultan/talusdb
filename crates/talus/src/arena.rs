@@ -21,14 +21,11 @@ pub(crate) struct SourceDict {
 fn hash(b: &[u8]) -> u64 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
     let mut h = b.len() as u64;
-    let mut chunks = b.chunks_exact(8);
-    for c in &mut chunks {
-        let mut a = [0u8; 8];
-        a.copy_from_slice(c);
-        h = (h.rotate_left(5) ^ u64::from_le_bytes(a)).wrapping_mul(K);
+    let (chunks, rest) = b.as_chunks::<8>();
+    for c in chunks {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(K);
     }
     let mut a = [0u8; 8];
-    let rest = chunks.remainder();
     if let Some(dst) = a.get_mut(..rest.len()) {
         dst.copy_from_slice(rest);
     }
