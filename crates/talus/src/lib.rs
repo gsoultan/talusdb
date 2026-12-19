@@ -45,7 +45,7 @@ mod manifest;
 mod scan;
 
 pub use batch::{MAX_BODY, MAX_SOURCE, WriteBatch};
-pub use db::{Options, Stats, Talus};
+pub use db::{DropStats, Options, Stats, Talus};
 pub use error::{Error, Result};
 pub use scan::{Query, Row, ScanStats, Scanner};
 pub use talus_env::{Env, Faults, RealEnv, SimEnv};

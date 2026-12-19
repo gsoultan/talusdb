@@ -135,6 +135,22 @@ impl<E: Env> Wal<E> {
         env.create_dir_all(dir)?;
         let (segs, free) = scan_dir(&env, dir)?;
         let last = segs.last().copied().unwrap_or(0);
+        if let Some(&newest) = segs.last() {
+            // A crash or I/O error while a segment was being created can
+            // leave it with a bad header. Records are only written after a
+            // segment's header is synced, so such a segment holds nothing:
+            // remove it, or once a newer segment exists replay would have to
+            // treat it as corruption.
+            let path = dir.join(format::segment_name(newest));
+            let f = env.open(&path, OpenMode::Read)?;
+            let mut h = [0u8; HEADER_LEN];
+            let ok = f.read_exact_at(&mut h, 0).is_ok() && format::check_header(&h, newest).is_ok();
+            drop(f);
+            if !ok {
+                env.remove(&path)?;
+                env.sync_dir(dir)?;
+            }
+        }
         let next_free_id = free.last().map_or(0, |n| n + 1);
         let dir = dir.to_path_buf();
         let file = Self::create_segment(&env, &dir, &opts, last + 1, None)?;
