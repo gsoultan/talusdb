@@ -19,7 +19,7 @@ pub enum Error {
     Corrupt(&'static str),
     /// A value is over a limit (for example a source name over 64 KiB).
     TooLarge(&'static str),
-    /// A batch is larger than one in-memory buffer can hold.
+    /// A batch is larger than one in-memory buffer or log segment can hold.
     BatchTooLarge,
     /// An [`crate::Options`] value is out of range.
     InvalidOptions(&'static str),
@@ -35,7 +35,7 @@ impl fmt::Display for Error {
             Error::Format(e) => write!(f, "data file: {e}"),
             Error::Corrupt(what) => write!(f, "corrupt data: {what}"),
             Error::TooLarge(what) => write!(f, "value too large: {what}"),
-            Error::BatchTooLarge => f.write_str("batch is larger than an in-memory buffer"),
+            Error::BatchTooLarge => f.write_str("batch is larger than an in-memory buffer or log segment"),
             Error::InvalidOptions(what) => write!(f, "invalid option: {what}"),
             Error::Closed => f.write_str("database is closed"),
         }

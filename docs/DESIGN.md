@@ -1149,6 +1149,10 @@ inside TalusDB.
    write → read path, plus the zero-allocation test.
 4. Manifest, partitions, retention (time, size, classes), recovery; crash tests that kill the process
    at random points and check no acknowledged record is lost.
+   Done: manifest with removals and replay points, retention by age and by
+   size, `drop_before`, `SIGKILL` crash tests. Moved to later steps:
+   retention classes and rollups (with field rules, step 6), partial-file
+   drops at range edges (with compaction, step 5), the disk-full reserve.
 5. Time-window compaction, the cold-tier codec with trained dictionaries, and
    log templates (7.5).
 6. Field columns, filters (field, source, token), the query compiler and

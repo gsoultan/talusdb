@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use talus_env::{Env, File, OpenMode, RealEnv};
 use talus_format::Codec;
@@ -40,8 +41,18 @@ pub struct Options {
     /// write survives a process crash; call [`Talus::sync`] or use
     /// [`Durability::Synced`] to survive power loss.
     pub durability: Durability,
-    /// Write-ahead log settings.
+    /// Write-ahead log settings. A batch must fit in one log segment.
+    /// Default: 16 MiB segments, 1 kept for reuse per shard.
     pub wal: talus_wal::Options,
+    /// Delete data files whose newest row is older than this (by the row
+    /// timestamps, against the clock). Default: keep forever.
+    pub retention: Option<Duration>,
+    /// Keep data files under this many bytes: when they pass 90% of it, the
+    /// oldest files are deleted until they are under 90% again. Default: no
+    /// limit.
+    pub max_disk_bytes: Option<u64>,
+    /// How often retention runs in the background. Default 60 s.
+    pub retention_interval: Duration,
 }
 
 impl Default for Options {
@@ -55,7 +66,10 @@ impl Default for Options {
             block_rows: 16 << 10,
             codec: Codec::Lz4,
             durability: Durability::Written,
-            wal: talus_wal::Options::default(),
+            wal: talus_wal::Options { segment_size: 16 << 20, recycle: 1, buffer_capacity: 1 << 20 },
+            retention: None,
+            max_disk_bytes: None,
+            retention_interval: Duration::from_secs(60),
         }
     }
 }
@@ -73,6 +87,12 @@ impl Options {
         }
         if !(1..=talus_format::block::MAX_ROWS).contains(&self.block_rows) {
             return Err(Error::InvalidOptions("block_rows must be 1..=1 Mi"));
+        }
+        if self.wal.segment_size < 4 << 10 {
+            return Err(Error::InvalidOptions("wal.segment_size must be at least 4 KiB"));
+        }
+        if self.retention_interval.is_zero() {
+            return Err(Error::InvalidOptions("retention_interval must be above zero"));
         }
         if self.max_pending_flushes == 0 {
             return Err(Error::InvalidOptions("max_pending_flushes must be at least 1"));
@@ -92,6 +112,21 @@ pub struct Stats {
     pub memory_rows: u64,
     /// Data files written since open.
     pub flushes: u64,
+    /// Bytes of live data files.
+    pub file_bytes: u64,
+    /// Data files deleted since open (retention and drops).
+    pub removed_files: u64,
+}
+
+/// What a retention pass or drop deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DropStats {
+    /// Data files deleted.
+    pub files: u64,
+    /// Rows in them.
+    pub rows: u64,
+    /// Bytes they took on disk.
+    pub bytes: u64,
 }
 
 pub(crate) struct ShardState<E: Env> {
@@ -121,6 +156,11 @@ pub(crate) struct Inner<E: Env> {
     manifest: Wal<E>,
     next_file: AtomicU64,
     flushes: AtomicU64,
+    removed: AtomicU64,
+    /// Serializes file deletion (background retention and user drops).
+    drop_lock: Mutex<()>,
+    /// Retention thread wake-up and stop flag.
+    retention: (Mutex<bool>, Condvar),
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -187,9 +227,7 @@ impl<E: Env + Clone> Talus<E> {
         state.shards = Some(shards as u32);
         let mwal_opts = talus_wal::Options { segment_size: 4 << 20, recycle: 0, buffer_capacity: 4 << 10 };
         let mwal = Wal::open(env.clone(), &manifest_dir, mwal_opts)?;
-        for r in state.snapshot() {
-            manifest::append(&mwal, r)?;
-        }
+        manifest::append_all(&mwal, &state.snapshot())?;
         mwal.release_before(mwal.current_segment())?;
 
         // 2. Data files: drop leftovers of interrupted flushes, open the rest.
@@ -212,10 +250,10 @@ impl<E: Env + Clone> Talus<E> {
             if !env.exists(&path) {
                 return Err(Error::Corrupt("data file listed in the manifest is missing"));
             }
-            let f = DataFile::open(&env, &path)?;
+            let f = DataFile::open(&env, &path, no)?;
             per_shard.get_mut(shard as usize).ok_or(Error::Corrupt("file shard"))?.push(Arc::new(f));
         }
-        let next_file = state.files.keys().next_back().map_or(1, |n| n + 1);
+        let next_file = state.next_file.max(state.files.keys().next_back().map_or(1, |n| n + 1)).max(1);
 
         // 3. Shards.
         let mut shard_list = Vec::with_capacity(shards);
@@ -248,6 +286,9 @@ impl<E: Env + Clone> Talus<E> {
             manifest: mwal,
             next_file: AtomicU64::new(next_file),
             flushes: AtomicU64::new(0),
+            removed: AtomicU64::new(0),
+            drop_lock: Mutex::new(()),
+            retention: (Mutex::new(false), Condvar::new()),
         });
 
         // 4. Replay each shard's log into memory, flushing inline when full.
@@ -282,6 +323,14 @@ impl<E: Env + Clone> Talus<E> {
                 .map_err(Error::from)?;
             threads.push(t);
         }
+        if db.inner.opts.retention.is_some() || db.inner.opts.max_disk_bytes.is_some() {
+            let inner = Arc::clone(&db.inner);
+            let t = std::thread::Builder::new()
+                .name("talus-retention".into())
+                .spawn(move || inner.retention_loop())
+                .map_err(Error::from)?;
+            threads.push(t);
+        }
         db.threads = threads;
         Ok(db)
     }
@@ -302,6 +351,11 @@ impl<E: Env> Talus<E> {
             return Ok(());
         }
         let inner = &*self.inner;
+        let max_record =
+            inner.opts.wal.segment_size.saturating_sub((talus_wal::HEADER_LEN + RECORD_HEADER_LEN) as u64);
+        if batch.size() as u64 > max_record {
+            return Err(Error::BatchTooLarge);
+        }
         let shard = inner.shards.get(thread_slot() % inner.shards.len()).ok_or(Error::Corrupt("shard"))?;
         {
             let mut g = lock(&shard.state);
@@ -362,11 +416,16 @@ impl<E: Env> Talus<E> {
 
     /// Counters.
     pub fn stats(&self) -> Stats {
-        let mut st = Stats { flushes: self.inner.flushes.load(Ordering::Relaxed), ..Stats::default() };
+        let mut st = Stats {
+            flushes: self.inner.flushes.load(Ordering::Relaxed),
+            removed_files: self.inner.removed.load(Ordering::Relaxed),
+            ..Stats::default()
+        };
         for shard in &self.inner.shards {
             let g = lock(&shard.state);
             st.files += g.files.len() as u64;
             st.file_rows += g.files.iter().map(|f| f.meta.rows).sum::<u64>();
+            st.file_bytes += g.files.iter().map(|f| f.bytes).sum::<u64>();
             st.memory_rows += g.active.len() as u64 + g.pending.iter().map(|a| a.len() as u64).sum::<u64>();
         }
         st
@@ -381,7 +440,22 @@ impl<E: Env> Talus<E> {
         res
     }
 
+    /// Deletes every data file whose rows are all older than `ts`. Rows
+    /// older than `ts` that share a file with newer rows, or are still in
+    /// memory, stay until a later drop or retention pass covers them.
+    pub fn drop_before(&self, ts: u64) -> Result<DropStats> {
+        self.inner.remove_files(|files| files.iter().filter(|f| f.max_ts < ts).map(|f| f.no).collect())
+    }
+
+    /// Applies [`Options::retention`] and [`Options::max_disk_bytes`] now.
+    /// The background thread does this every [`Options::retention_interval`].
+    pub fn apply_retention(&self) -> Result<DropStats> {
+        self.inner.apply_retention()
+    }
+
     fn shutdown(&mut self) {
+        *lock(&self.inner.retention.0) = true;
+        self.inner.retention.1.notify_all();
         for shard in &self.inner.shards {
             lock(&shard.state).stop = true;
             shard.work.notify_all();
@@ -404,7 +478,117 @@ impl<E: Env> Drop for Talus<E> {
     }
 }
 
+/// Summary of a live file, for choosing what to delete.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileInfo {
+    no: u64,
+    max_ts: u64,
+    bytes: u64,
+}
+
 impl<E: Env> Inner<E> {
+    fn retention_loop(&self) {
+        let (m, cv) = &self.retention;
+        let mut stop = lock(m);
+        while !*stop {
+            let (g, _) =
+                cv.wait_timeout(stop, self.opts.retention_interval).unwrap_or_else(PoisonError::into_inner);
+            stop = g;
+            if *stop {
+                break;
+            }
+            drop(stop);
+            // Errors here leave files in place; the next pass retries, and
+            // a manifest failure also stops writes through the shards.
+            let _ = self.apply_retention();
+            stop = lock(m);
+        }
+    }
+
+    fn apply_retention(&self) -> Result<DropStats> {
+        let cutoff = self.opts.retention.map(|age| {
+            let age = u64::try_from(age.as_nanos()).unwrap_or(u64::MAX);
+            self.env.now_nanos().saturating_sub(age)
+        });
+        let cap = self.opts.max_disk_bytes;
+        if cutoff.is_none() && cap.is_none() {
+            return Ok(DropStats::default());
+        }
+        self.remove_files(|files| {
+            let mut out: Vec<u64> = Vec::new();
+            if let Some(c) = cutoff {
+                out.extend(files.iter().filter(|f| f.max_ts < c).map(|f| f.no));
+            }
+            if let Some(cap) = cap {
+                let soft = cap / 10 * 9;
+                let mut total: u64 = files.iter().filter(|f| !out.contains(&f.no)).map(|f| f.bytes).sum();
+                if total > soft {
+                    let mut rest: Vec<&FileInfo> = files.iter().filter(|f| !out.contains(&f.no)).collect();
+                    rest.sort_unstable_by_key(|f| (f.max_ts, f.no));
+                    for f in rest {
+                        if total <= soft {
+                            break;
+                        }
+                        total = total.saturating_sub(f.bytes);
+                        out.push(f.no);
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    /// Deletes the files `pick` chooses: manifest first (so a crash never
+    /// brings them back), then out of the readers' view, then from disk.
+    /// Scans already running keep their open handles and finish normally.
+    fn remove_files(&self, pick: impl FnOnce(&[FileInfo]) -> Vec<u64>) -> Result<DropStats> {
+        let _guard = lock(&self.drop_lock);
+        let mut infos = Vec::new();
+        for shard in &self.shards {
+            let g = lock(&shard.state);
+            infos.extend(g.files.iter().map(|f| FileInfo {
+                no: f.no,
+                max_ts: f.meta.max_ts,
+                bytes: f.bytes,
+            }));
+        }
+        let mut chosen = pick(&infos);
+        chosen.sort_unstable();
+        chosen.dedup();
+        let mut st = DropStats::default();
+        if chosen.is_empty() {
+            return Ok(st);
+        }
+        let records: Vec<Record> = chosen.iter().map(|&no| Record::RemoveFile { no }).collect();
+        let logged = manifest::append_all(&self.manifest, &records);
+        // Hide the files even if logging failed: a failed (unsynced) record
+        // may still be durable, so the drop may or may not survive a crash,
+        // but readers never see a file that might already be deleted.
+        for shard in &self.shards {
+            let mut g = lock(&shard.state);
+            g.files.retain(|f| {
+                let gone = chosen.binary_search(&f.no).is_ok();
+                if gone {
+                    st.files += 1;
+                    st.rows += f.meta.rows;
+                    st.bytes += f.bytes;
+                }
+                !gone
+            });
+        }
+        logged?;
+        for &no in &chosen {
+            match self.env.remove(&self.data_dir.join(datafile::file_name(no))) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.env.sync_dir(&self.data_dir)?;
+        self.removed.fetch_add(st.files, Ordering::Relaxed);
+        Ok(st)
+    }
+
     fn check(g: &ShardState<E>) -> Result<()> {
         if let Some(e) = g.error {
             return Err(e);
@@ -556,7 +740,7 @@ impl<E: Env> Inner<E> {
         self.env.sync_dir(&self.data_dir)?;
         let replay_from = arena.end();
         manifest::append(&self.manifest, Record::AddFile { no, shard: shard.id, replay_from })?;
-        let file = DataFile::open(&self.env, &path)?;
+        let file = DataFile::open(&self.env, &path, no)?;
         self.flushes.fetch_add(1, Ordering::Relaxed);
         // Log segments wholly before the flushed rows are no longer needed. A
         // failure here only leaves extra segments behind, which the next

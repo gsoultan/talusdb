@@ -93,10 +93,12 @@ interned sources, with the same LZ4 codec as RocksDB. The zstd tier
 - **No indexes yet on either side.** The source query scans the time range
   and filters in all three engines. TalusDB's planned filters (8.x) should
   make it much faster; a key-value store would need a second index.
-- **Write-ahead log space.** TalusDB preallocates 64 MiB log segments and
-  keeps up to 4 released segments per shard for reuse, so its directory was
-  610 to 814 MB in total against 271 MB of data. This is a fixed reserve, not
-  per row, but it should be smaller by default (follow-up).
+- **Write-ahead log space.** In this run TalusDB preallocated 64 MiB log
+  segments and kept up to 4 released ones per shard, so its directory was 610
+  to 814 MB against 271 MB of data. Step 4 cut the default to 16 MiB segments
+  with 1 kept per shard: a rerun on the same data gave 342 to 392 MB in total,
+  with ingest at 5.1 to 5.3 M rows/s (1 writer) and 11.5 to 12.1 M rows/s (4
+  writers), no slower than above.
 - **Small machine, short runs.** 4 vCPU and 10 M rows. The 1 B and 10 B row
   runs come with step 9.
 - **Pebble compression.** Pebble has no LZ4; it used its default.
