@@ -1,0 +1,36 @@
+[package]
+name = "talus-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+talus-format = { path = "../crates/talus-format" }
+
+# Kept out of the main workspace: needs nightly and cargo-fuzz.
+[workspace]
+
+[[bin]]
+name = "block_decode"
+path = "fuzz_targets/block_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "file_open"
+path = "fuzz_targets/file_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "block_round_trip"
+path = "fuzz_targets/block_round_trip.rs"
+test = false
+doc = false
+bench = false

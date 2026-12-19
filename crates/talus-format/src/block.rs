@@ -1,0 +1,438 @@
+//! Blocks: a group of rows stored column by column.
+//!
+//! ```text
+//! magic "TBK1" | version u8 | rows u32 | min_ts u64 | max_ts u64 | columns u8
+//! columns: (id u8 | len u32 | bytes)*
+//! crc32c u32 over everything above
+//! ```
+//!
+//! Unknown column ids are skipped, so later versions can add columns that
+//! older readers ignore.
+
+use crate::bytescol::{self, Codec, Codecs};
+use crate::cursor::Cursor;
+use crate::error::{Error, Result};
+use crate::intcol;
+use crate::tscol::{self, TsScratch};
+
+const MAGIC: [u8; 4] = *b"TBK1";
+const VERSION: u8 = 1;
+const HEADER_LEN: usize = 4 + 1 + 4 + 8 + 8 + 1;
+
+/// Most rows one block may hold.
+pub const MAX_ROWS: usize = 1 << 20;
+
+/// Column id: timestamps.
+pub const COL_TS: u8 = 1;
+/// Column id: source ids.
+pub const COL_SOURCE: u8 = 2;
+/// Column id: severity.
+pub const COL_SEVERITY: u8 = 3;
+/// Column id: log bodies.
+pub const COL_BODY: u8 = 4;
+
+/// Which columns [`DecodedBlock::decode`] should decode (bit set of
+/// `1 << COL_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Columns(u8);
+
+impl Columns {
+    /// Every column.
+    pub const ALL: Columns = Columns(0xff);
+    /// Timestamps only.
+    pub const TS: Columns = Columns(1 << COL_TS);
+
+    /// Adds a column id to the set.
+    pub const fn with(self, col: u8) -> Columns {
+        Columns(self.0 | (1 << col))
+    }
+
+    fn has(self, col: u8) -> bool {
+        col < 8 && self.0 & (1 << col) != 0
+    }
+}
+
+/// Summary of a block, also stored in the file index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlockMeta {
+    /// Row count.
+    pub rows: u32,
+    /// Smallest timestamp.
+    pub min_ts: u64,
+    /// Largest timestamp.
+    pub max_ts: u64,
+}
+
+/// One row borrowed from a [`DecodedBlock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Row<'a> {
+    /// Nanoseconds since the Unix epoch.
+    pub ts: u64,
+    /// Interned source id.
+    pub source: u32,
+    /// Severity level.
+    pub severity: u8,
+    /// Log line bytes.
+    pub body: &'a [u8],
+}
+
+/// Accumulates rows and encodes them as a block. Reuse one builder: `finish`
+/// clears it and keeps its memory.
+#[derive(Debug, Default)]
+pub struct BlockBuilder {
+    ts: Vec<u64>,
+    source: Vec<u64>,
+    severity: Vec<u64>,
+    lens: Vec<u64>,
+    body: Vec<u8>,
+    scratch: Vec<u64>,
+}
+
+impl BlockBuilder {
+    /// Creates an empty builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Rows added so far.
+    pub fn rows(&self) -> usize {
+        self.ts.len()
+    }
+
+    /// Uncompressed body bytes added so far.
+    pub fn body_bytes(&self) -> usize {
+        self.body.len()
+    }
+
+    /// Adds a row. Rows must be added in non-decreasing timestamp order.
+    #[inline]
+    pub fn push(&mut self, ts: u64, source: u32, severity: u8, body: &[u8]) -> Result<()> {
+        if self.ts.len() >= MAX_ROWS {
+            return Err(Error::TooLarge("rows per block"));
+        }
+        if self.body.len() + body.len() > bytescol::MAX_RAW_BYTES {
+            return Err(Error::TooLarge("body bytes per block"));
+        }
+        if self.ts.last().is_some_and(|&last| ts < last) {
+            return Err(Error::Unsorted);
+        }
+        self.ts.push(ts);
+        self.source.push(u64::from(source));
+        self.severity.push(u64::from(severity));
+        self.lens.push(body.len() as u64);
+        self.body.extend_from_slice(body);
+        Ok(())
+    }
+
+    /// Encodes the rows into `out` (appending) and clears the builder.
+    pub fn finish(&mut self, codec: Codec, codecs: &mut Codecs, out: &mut Vec<u8>) -> Result<BlockMeta> {
+        let start = out.len();
+        let meta = BlockMeta {
+            rows: self.ts.len() as u32,
+            min_ts: self.ts.first().copied().unwrap_or(0),
+            max_ts: self.ts.last().copied().unwrap_or(0),
+        };
+        out.extend_from_slice(&MAGIC);
+        out.push(VERSION);
+        out.extend_from_slice(&meta.rows.to_le_bytes());
+        out.extend_from_slice(&meta.min_ts.to_le_bytes());
+        out.extend_from_slice(&meta.max_ts.to_le_bytes());
+        out.push(4);
+
+        let col = |out: &mut Vec<u8>, id: u8| -> usize {
+            out.push(id);
+            out.extend_from_slice(&[0; 4]);
+            out.len()
+        };
+        let patch = |out: &mut Vec<u8>, at: usize| -> Result<()> {
+            let len = u32::try_from(out.len() - at).map_err(|_| Error::TooLarge("column"))?;
+            out.get_mut(at - 4..at)
+                .ok_or(Error::Corrupt("column header"))?
+                .copy_from_slice(&len.to_le_bytes());
+            Ok(())
+        };
+
+        let at = col(out, COL_TS);
+        tscol::encode(&self.ts, &mut self.scratch, out);
+        patch(out, at)?;
+        let at = col(out, COL_SOURCE);
+        intcol::encode(&self.source, out);
+        patch(out, at)?;
+        let at = col(out, COL_SEVERITY);
+        intcol::encode(&self.severity, out);
+        patch(out, at)?;
+        let at = col(out, COL_BODY);
+        bytescol::encode(&self.lens, &self.body, codec, codecs, out)?;
+        patch(out, at)?;
+
+        let crc = crc32c::crc32c(out.get(start..).unwrap_or(&[]));
+        out.extend_from_slice(&crc.to_le_bytes());
+
+        self.ts.clear();
+        self.source.clear();
+        self.severity.clear();
+        self.lens.clear();
+        self.body.clear();
+        Ok(meta)
+    }
+}
+
+/// Column slices of a verified block.
+#[derive(Debug, Default, Clone, Copy)]
+struct Parts<'a> {
+    meta: BlockMeta,
+    ts: &'a [u8],
+    source: &'a [u8],
+    severity: &'a [u8],
+    body: &'a [u8],
+}
+
+/// Reads a block's header without verifying its checksum.
+pub fn read_meta(block: &[u8]) -> Result<BlockMeta> {
+    let mut c = Cursor::new(block);
+    if c.array::<4>()? != MAGIC {
+        return Err(Error::Corrupt("bad block magic"));
+    }
+    let v = c.u8()?;
+    if v != VERSION {
+        return Err(Error::UnsupportedVersion(v));
+    }
+    let rows = c.u32()?;
+    if rows as usize > MAX_ROWS {
+        return Err(Error::Corrupt("row count above limit"));
+    }
+    let meta = BlockMeta { rows, min_ts: c.u64()?, max_ts: c.u64()? };
+    if meta.min_ts > meta.max_ts {
+        return Err(Error::Corrupt("min_ts above max_ts"));
+    }
+    Ok(meta)
+}
+
+fn parts(block: &[u8]) -> Result<Parts<'_>> {
+    let body_len = block.len().checked_sub(4).ok_or(Error::Corrupt("block too short"))?;
+    let (data, crc) = block.split_at(body_len);
+    let mut crc_bytes = [0u8; 4];
+    crc_bytes.copy_from_slice(crc);
+    if crc32c::crc32c(data) != u32::from_le_bytes(crc_bytes) {
+        return Err(Error::Checksum);
+    }
+    let meta = read_meta(data)?;
+    let mut c = Cursor::new(data.get(HEADER_LEN - 1..).ok_or(Error::Corrupt("block header"))?);
+    let ncols = c.u8()?;
+    let mut p = Parts { meta, ..Parts::default() };
+    let mut seen = 0u8;
+    for _ in 0..ncols {
+        let id = c.u8()?;
+        let len = c.u32()? as usize;
+        let bytes = c.bytes(len)?;
+        match id {
+            COL_TS => p.ts = bytes,
+            COL_SOURCE => p.source = bytes,
+            COL_SEVERITY => p.severity = bytes,
+            COL_BODY => p.body = bytes,
+            _ => continue,
+        }
+        seen |= 1 << id;
+    }
+    let required = (1 << COL_TS) | (1 << COL_SOURCE) | (1 << COL_SEVERITY) | (1 << COL_BODY);
+    if seen != required {
+        return Err(Error::Corrupt("block is missing a column"));
+    }
+    if !c.is_empty() {
+        return Err(Error::Corrupt("trailing bytes in block"));
+    }
+    Ok(p)
+}
+
+/// Index of the first row with timestamp `>= target` (or the row count).
+/// Decodes only frame heads and one frame of the timestamp column.
+pub fn seek(block: &[u8], target: u64, scratch: &mut TsScratch) -> Result<usize> {
+    let p = parts(block)?;
+    if target <= p.meta.min_ts {
+        return Ok(0);
+    }
+    if target > p.meta.max_ts {
+        return Ok(p.meta.rows as usize);
+    }
+    tscol::seek(p.ts, p.meta.rows as usize, target, scratch)
+}
+
+/// A decoded block. Reuse one per reader: `decode` keeps buffer capacity, so
+/// decoding block after block does not allocate after warm-up.
+#[derive(Debug, Default)]
+pub struct DecodedBlock {
+    meta: BlockMeta,
+    cols: Option<Columns>,
+    ts: Vec<u64>,
+    source: Vec<u64>,
+    severity: Vec<u64>,
+    offs: Vec<u64>,
+    body: Vec<u8>,
+    scratch: TsScratch,
+}
+
+impl DecodedBlock {
+    /// Creates an empty decoded block.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Verifies and decodes `block`, only the columns in `cols`.
+    pub fn decode(&mut self, block: &[u8], cols: Columns, codecs: &mut Codecs) -> Result<()> {
+        self.cols = None;
+        let p = parts(block)?;
+        let n = p.meta.rows as usize;
+        self.meta = p.meta;
+        self.ts.clear();
+        self.source.clear();
+        self.severity.clear();
+        self.offs.clear();
+        self.body.clear();
+        if cols.has(COL_TS) {
+            tscol::decode(p.ts, n, &mut self.scratch, &mut self.ts)?;
+        }
+        if cols.has(COL_SOURCE) {
+            intcol::decode(&mut Cursor::new(p.source), n, &mut self.source)?;
+            if self.source.iter().any(|&s| s > u64::from(u32::MAX)) {
+                return Err(Error::Corrupt("source id above u32"));
+            }
+        }
+        if cols.has(COL_SEVERITY) {
+            intcol::decode(&mut Cursor::new(p.severity), n, &mut self.severity)?;
+            if self.severity.iter().any(|&s| s > u64::from(u8::MAX)) {
+                return Err(Error::Corrupt("severity above u8"));
+            }
+        }
+        if cols.has(COL_BODY) {
+            bytescol::decode(&mut Cursor::new(p.body), n, codecs, &mut self.offs, &mut self.body)?;
+            // Turn lengths into start offsets, plus one end offset.
+            let mut off = 0u64;
+            for v in self.offs.iter_mut() {
+                let len = *v;
+                *v = off;
+                off += len;
+            }
+            self.offs.push(off);
+        }
+        self.cols = Some(cols);
+        Ok(())
+    }
+
+    /// Header of the decoded block.
+    pub fn meta(&self) -> BlockMeta {
+        self.meta
+    }
+
+    /// Number of rows.
+    pub fn rows(&self) -> usize {
+        if self.cols.is_some() { self.meta.rows as usize } else { 0 }
+    }
+
+    /// Decoded timestamps (empty if not requested).
+    pub fn timestamps(&self) -> &[u64] {
+        &self.ts
+    }
+
+    /// Body of row `i`, if bodies were decoded.
+    pub fn body(&self, i: usize) -> Option<&[u8]> {
+        let start = *self.offs.get(i)? as usize;
+        let end = *self.offs.get(i + 1)? as usize;
+        self.body.get(start..end)
+    }
+
+    /// Row `i`. Columns that were not decoded read as zero / empty.
+    pub fn row(&self, i: usize) -> Option<Row<'_>> {
+        if i >= self.rows() {
+            return None;
+        }
+        Some(Row {
+            ts: self.ts.get(i).copied().unwrap_or(0),
+            source: self.source.get(i).copied().unwrap_or(0) as u32,
+            severity: self.severity.get(i).copied().unwrap_or(0) as u8,
+            body: self.body(i).unwrap_or(&[]),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn build(rows: &[(u64, u32, u8, Vec<u8>)], codec: Codec) -> Vec<u8> {
+        let mut b = BlockBuilder::new();
+        for (ts, s, sev, body) in rows {
+            b.push(*ts, *s, *sev, body).unwrap();
+        }
+        let mut out = Vec::new();
+        b.finish(codec, &mut Codecs::new(), &mut out).unwrap();
+        assert_eq!(b.rows(), 0);
+        out
+    }
+
+    fn arb_rows() -> impl Strategy<Value = Vec<(u64, u32, u8, Vec<u8>)>> {
+        proptest::collection::vec(
+            (0u64..1_000_000, 0u32..50, 0u8..6, proptest::collection::vec(any::<u8>(), 0..40)),
+            0..700,
+        )
+        .prop_map(|mut v| {
+            v.sort_by_key(|r| r.0);
+            v
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn round_trip(rows in arb_rows()) {
+            for codec in [Codec::Lz4, Codec::Zstd(3)] {
+                let block = build(&rows, codec);
+                let mut d = DecodedBlock::new();
+                d.decode(&block, Columns::ALL, &mut Codecs::new()).unwrap();
+                prop_assert_eq!(d.rows(), rows.len());
+                for (i, (ts, s, sev, body)) in rows.iter().enumerate() {
+                    let r = d.row(i).unwrap();
+                    prop_assert_eq!((r.ts, r.source, r.severity, r.body), (*ts, *s, *sev, body.as_slice()));
+                }
+            }
+        }
+
+        #[test]
+        fn seek_matches_linear(rows in arb_rows(), target in 0u64..1_100_000) {
+            let block = build(&rows, Codec::Lz4);
+            let want = rows.partition_point(|r| r.0 < target);
+            prop_assert_eq!(seek(&block, target, &mut TsScratch::new()).unwrap(), want);
+        }
+
+        #[test]
+        fn any_flipped_byte_is_detected(rows in arb_rows(), pos: usize, bit in 0u8..8) {
+            let mut block = build(&rows, Codec::Lz4);
+            let i = pos % block.len();
+            block[i] ^= 1 << bit;
+            let mut d = DecodedBlock::new();
+            prop_assert!(d.decode(&block, Columns::ALL, &mut Codecs::new()).is_err());
+        }
+
+        #[test]
+        fn garbage_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..500)) {
+            let mut d = DecodedBlock::new();
+            let _ = d.decode(&bytes, Columns::ALL, &mut Codecs::new());
+            let _ = seek(&bytes, 5, &mut TsScratch::new());
+        }
+    }
+
+    #[test]
+    fn rejects_unsorted_rows() {
+        let mut b = BlockBuilder::new();
+        b.push(10, 0, 0, b"a").unwrap();
+        assert_eq!(b.push(9, 0, 0, b"b"), Err(Error::Unsorted));
+    }
+
+    #[test]
+    fn projection_decodes_only_requested_columns() {
+        let block = build(&[(1, 2, 3, b"hello".to_vec()), (5, 2, 3, b"world".to_vec())], Codec::Lz4);
+        let mut d = DecodedBlock::new();
+        d.decode(&block, Columns::TS, &mut Codecs::new()).unwrap();
+        assert_eq!(d.timestamps(), &[1, 5]);
+        assert_eq!(d.row(1).unwrap().body, b"");
+    }
+}
