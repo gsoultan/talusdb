@@ -372,6 +372,9 @@ using it finishes.
 ├─────────────────────────────────────────────┤
 │ Dictionaries (zstd dict id, field key dict) │
 ├─────────────────────────────────────────────┤
+│ Name tables: source / field / template ids  │
+│   → names, plus origin (node id, file seq)  │
+├─────────────────────────────────────────────┤
 │ Footer: format version, section offsets,    │
 │   file min/max ts, row count, crc32c        │
 └─────────────────────────────────────────────┘
@@ -380,6 +383,13 @@ using it finishes.
 A block covers a target of 1 MiB of uncompressed body data or 64K rows,
 whichever comes first. Large blocks compress better; the block index and filters
 keep reads selective.
+
+**Self-describing files.** Source, field-key and template ids are interned per
+database, so a file also stores the name of every id it uses and the node and
+sequence number that wrote it. A hub collecting files from many nodes adopts a
+file as is: it builds a file-id → hub-id map once per file (kept in the
+manifest) and applies it when reading, with no decode or re-encode. The same
+tables let `db.verify()` and offline tools read a file without the manifest.
 
 ### 7.2 Column encodings
 

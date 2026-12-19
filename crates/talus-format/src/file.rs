@@ -1,16 +1,21 @@
 //! Data files (`.tsst`): blocks in time order, a block index and a footer.
 //!
 //! ```text
-//! block 0 | block 1 | ... | index (32 bytes per block) | footer (64 bytes)
+//! block 0 | ... | block n | tables | index (32 bytes per block) | footer (64 bytes)
 //!
 //! index entry: offset u64 | len u32 | rows u32 | min_ts u64 | max_ts u64
 //! footer:      magic "TSST" | version u8 | pad 3 | index_offset u64
 //!              | blocks u32 | pad 4 | rows u64 | min_ts u64 | max_ts u64
-//!              | index_crc u32 | reserved 8 | footer_crc u32
+//!              | index_crc u32 | tables_len u32 | tables_crc u32 | footer_crc u32
 //! ```
 //!
 //! Blocks are sorted by time and do not overlap, so a time range maps to a
 //! contiguous run of blocks found by binary search.
+//!
+//! The tables section ([`crate::tables`]) makes each file self-describing:
+//! it names every source, field and template id the file uses and records
+//! the node and sequence number it came from, so a hub can adopt files from
+//! many nodes without re-encoding them.
 
 use core::ops::Range;
 use std::io::Write;
@@ -18,9 +23,10 @@ use std::io::Write;
 use crate::block::{self, BlockMeta};
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
+use crate::tables::{self, FileTables, Tables};
 
 const MAGIC: [u8; 4] = *b"TSST";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const ENTRY_LEN: usize = 32;
 /// Size of the file footer.
 pub const FOOTER_LEN: usize = 64;
@@ -91,21 +97,34 @@ impl<W: Write> FileWriter<W> {
         Ok(())
     }
 
-    /// Writes the index and footer and returns the writer and file summary.
-    pub fn finish(mut self) -> Result<(W, FileMeta)> {
+    /// Writes empty name tables, the index and the footer. See
+    /// [`FileWriter::finish_with`].
+    pub fn finish(self) -> Result<(W, FileMeta)> {
+        self.finish_with(&FileTables::default())
+    }
+
+    /// Writes the name tables, the index and the footer, and returns the
+    /// writer and file summary.
+    pub fn finish_with(mut self, t: &FileTables<'_>) -> Result<(W, FileMeta)> {
+        let mut tb = Vec::new();
+        tables::encode(t, &mut tb)?;
+        let tables_len = u32::try_from(tb.len()).map_err(|_| Error::TooLarge("tables"))?;
+        self.w.write_all(&tb)?;
+        let index_at = self.offset + u64::from(tables_len);
         self.w.write_all(&self.index)?;
         let mut f = Vec::with_capacity(FOOTER_LEN);
         f.extend_from_slice(&MAGIC);
         f.push(VERSION);
         f.extend_from_slice(&[0; 3]);
-        f.extend_from_slice(&self.offset.to_le_bytes());
+        f.extend_from_slice(&index_at.to_le_bytes());
         f.extend_from_slice(&self.meta.blocks.to_le_bytes());
         f.extend_from_slice(&[0; 4]);
         f.extend_from_slice(&self.meta.rows.to_le_bytes());
         f.extend_from_slice(&self.meta.min_ts.to_le_bytes());
         f.extend_from_slice(&self.meta.max_ts.to_le_bytes());
         f.extend_from_slice(&crc32c::crc32c(&self.index).to_le_bytes());
-        f.extend_from_slice(&[0; 8]);
+        f.extend_from_slice(&tables_len.to_le_bytes());
+        f.extend_from_slice(&crc32c::crc32c(&tb).to_le_bytes());
         let crc = crc32c::crc32c(&f);
         f.extend_from_slice(&crc.to_le_bytes());
         self.w.write_all(&f)?;
@@ -120,6 +139,7 @@ impl<W: Write> FileWriter<W> {
 pub struct FileReader<'a> {
     data: &'a [u8],
     index: &'a [u8],
+    tables: Tables<'a>,
     meta: FileMeta,
 }
 
@@ -149,6 +169,8 @@ impl<'a> FileReader<'a> {
         c.bytes(4)?;
         let meta = FileMeta { blocks, rows: c.u64()?, min_ts: c.u64()?, max_ts: c.u64()? };
         let index_crc = c.u32()?;
+        let tables_len = c.u32()? as usize;
+        let tables_crc = c.u32()?;
         let index_len = (blocks as usize).checked_mul(ENTRY_LEN).ok_or(Error::Corrupt("index size"))?;
         if index_at.checked_add(index_len) != Some(footer_at) {
             return Err(Error::Corrupt("index does not end at footer"));
@@ -157,13 +179,19 @@ impl<'a> FileReader<'a> {
         if crc32c::crc32c(index) != index_crc {
             return Err(Error::Checksum);
         }
-        let r = Self { data, index, meta };
+        let tables_at = index_at.checked_sub(tables_len).ok_or(Error::Corrupt("tables offset"))?;
+        let tb = data.get(tables_at..index_at).ok_or(Error::Corrupt("tables"))?;
+        if crc32c::crc32c(tb) != tables_crc {
+            return Err(Error::Checksum);
+        }
+        let tables = tables::decode(tb)?;
+        let r = Self { data, index, tables, meta };
         // Validate every entry once so later lookups cannot go out of bounds.
         let mut prev_max = 0u64;
         for i in 0..blocks as usize {
             let e = r.entry(i)?;
             let end = e.offset.checked_add(u64::from(e.len)).ok_or(Error::Corrupt("block range"))?;
-            if end > index_at as u64 || e.meta.min_ts > e.meta.max_ts || e.meta.min_ts < prev_max {
+            if end > tables_at as u64 || e.meta.min_ts > e.meta.max_ts || e.meta.min_ts < prev_max {
                 return Err(Error::Corrupt("bad index entry"));
             }
             prev_max = e.meta.max_ts;
@@ -174,6 +202,11 @@ impl<'a> FileReader<'a> {
     /// File summary.
     pub fn meta(&self) -> FileMeta {
         self.meta
+    }
+
+    /// Name tables and origin of the file.
+    pub fn tables(&self) -> &Tables<'a> {
+        &self.tables
     }
 
     /// Index entry of block `i`.
@@ -255,6 +288,34 @@ mod tests {
             })
     }
 
+    #[test]
+    fn tables_are_stored_and_checked() {
+        let sources: &[(u32, &[u8])] = &[(0, b"api"), (5, b"db")];
+        let mut codecs = Codecs::new();
+        let mut b = BlockBuilder::new();
+        b.push(10, 5, 3, b"hello").unwrap();
+        let mut buf = Vec::new();
+        b.finish(Codec::Lz4, &mut codecs, &mut buf).unwrap();
+        let mut w = FileWriter::new(Vec::new());
+        w.add_block(&buf).unwrap();
+        let t = FileTables { node: b"edge-7", file_seq: 12, sources, ..FileTables::default() };
+        let (file, _) = w.finish_with(&t).unwrap();
+        let r = FileReader::open(&file).unwrap();
+        assert_eq!(r.tables().node, b"edge-7");
+        assert_eq!(r.tables().file_seq, 12);
+        assert_eq!(r.tables().sources.get(5), Some(&b"db"[..]));
+
+        // Remap at read time: file id 5 ("db") is id 2 in the hub database.
+        let mut remap = Vec::new();
+        crate::tables::build_remap(&r.tables().sources, &mut remap, |n| Ok(if n == b"db" { 2 } else { 1 }))
+            .unwrap();
+        let mut d = DecodedBlock::new();
+        d.decode(r.block(0).unwrap(), Columns::ALL, &mut codecs).unwrap();
+        d.remap_sources(&remap).unwrap();
+        assert_eq!(d.row(0).unwrap().source, 2);
+        assert!(d.remap_sources(&[]).is_err());
+    }
+
     proptest! {
         #[test]
         fn round_trip_and_range(input in arb(), start in 0u64..110_000, len in 0u64..50_000) {
@@ -287,12 +348,14 @@ mod tests {
         }
 
         #[test]
-        fn any_flipped_byte_in_footer_or_index_is_detected(input in arb(), pos: usize, bit in 0u8..8) {
+        fn any_flipped_byte_in_tables_index_or_footer_is_detected(input in arb(), pos: usize, bit in 0u8..8) {
             let (rows, per_block) = input;
             let mut file = write_file(&rows, per_block);
             let r = FileReader::open(&file).unwrap();
             let index_len = r.meta().blocks as usize * ENTRY_LEN;
-            let tail = index_len + FOOTER_LEN;
+            let mut tb = Vec::new();
+            tables::encode(&FileTables::default(), &mut tb).unwrap();
+            let tail = tb.len() + index_len + FOOTER_LEN;
             let i = file.len() - tail + pos % tail;
             file[i] ^= 1 << bit;
             prop_assert!(FileReader::open(&file).is_err());

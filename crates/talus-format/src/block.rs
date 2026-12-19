@@ -318,6 +318,19 @@ impl DecodedBlock {
         Ok(())
     }
 
+    /// Replaces each source id with `remap[id]` (see
+    /// [`crate::tables::build_remap`]). Used when reading a file adopted from
+    /// another node. Fails if an id is missing from the map.
+    pub fn remap_sources(&mut self, remap: &[u32]) -> Result<()> {
+        for s in self.source.iter_mut() {
+            match remap.get(*s as usize) {
+                Some(&to) if to != crate::tables::UNMAPPED => *s = u64::from(to),
+                _ => return Err(Error::Corrupt("source id not in the file's table")),
+            }
+        }
+        Ok(())
+    }
+
     /// Header of the decoded block.
     pub fn meta(&self) -> BlockMeta {
         self.meta
