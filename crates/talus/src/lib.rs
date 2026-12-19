@@ -1,0 +1,53 @@
+//! TalusDB: an embedded, append-only database for logs and time series.
+//!
+//! ```no_run
+//! use talus::{Query, Talus, WriteBatch};
+//!
+//! # fn main() -> talus::Result<()> {
+//! let db = Talus::open("/var/lib/myapp/logs")?;
+//! let mut batch = WriteBatch::new();
+//! batch.push(1_766_000_000_000_000_000, b"web-1", 3, b"GET /health 200")?;
+//! db.write(&batch)?;
+//!
+//! let mut scanner = db.scanner();
+//! db.scan(&Query::all().source(b"web-1"), &mut scanner, |row| {
+//!     println!("{} {}", row.ts, String::from_utf8_lossy(row.body));
+//!     true
+//! })?;
+//! db.close()
+//! # }
+//! ```
+//!
+//! # How a write works (DESIGN.md 5)
+//!
+//! Each writing thread is mapped to a shard. Under the shard's lock the batch
+//! is appended to the shard's write-ahead log buffer and copied into the
+//! shard's in-memory buffer, where scans see it at once; then, outside the
+//! lock, the log is written or synced as [`Options::durability`] says, shared
+//! with other writers of the shard (group commit). A full buffer is handed to
+//! the shard's flusher thread, which sorts it by time, writes a data file,
+//! records it in the manifest and recycles the buffer and old log segments.
+//!
+//! # Recovery
+//!
+//! On open the manifest says which data files are live and, per shard, where
+//! in the log rows not yet in data files begin. Those log records are
+//! replayed into memory. Data files left by an interrupted flush are deleted.
+
+#![forbid(unsafe_code)]
+
+mod arena;
+mod batch;
+mod datafile;
+mod db;
+mod error;
+mod manifest;
+mod scan;
+
+pub use batch::{MAX_BODY, MAX_SOURCE, WriteBatch};
+pub use db::{Options, Stats, Talus};
+pub use error::{Error, Result};
+pub use scan::{Query, Row, ScanStats, Scanner};
+pub use talus_env::{Env, Faults, RealEnv, SimEnv};
+pub use talus_format::Codec;
+pub use talus_wal::{Durability, Options as WalOptions};

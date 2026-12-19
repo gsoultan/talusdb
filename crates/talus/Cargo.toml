@@ -1,0 +1,24 @@
+[package]
+name = "talus"
+description = "TalusDB: an embedded, append-only log and time-series database."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+talus-env.workspace = true
+talus-format.workspace = true
+talus-wal.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+talus-testkit.workspace = true
+
+[[bench]]
+name = "ingest"
+harness = false
+
+[lints]
+workspace = true
