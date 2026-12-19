@@ -133,68 +133,115 @@ impl<W: Write> FileWriter<W> {
     }
 }
 
-/// Reads a file held in memory (a buffer or a memory map). Opening verifies
-/// the footer and index checksums; blocks are verified when decoded.
+/// Reads a file held in memory (a buffer or a memory map), or just its tail
+/// (see [`FileReader::open_tail`]). Opening verifies the footer, index and
+/// name table checksums; blocks are verified when decoded.
 #[derive(Debug, Clone, Copy)]
 pub struct FileReader<'a> {
     data: &'a [u8],
+    /// File offset of `data[0]`.
+    base: u64,
     index: &'a [u8],
     tables: Tables<'a>,
     meta: FileMeta,
 }
 
+struct Footer {
+    index_at: u64,
+    meta: FileMeta,
+    index_crc: u32,
+    tables_len: u32,
+    tables_crc: u32,
+}
+
+fn parse_footer(footer: &[u8]) -> Result<Footer> {
+    if footer.len() != FOOTER_LEN {
+        return Err(Error::Corrupt("file shorter than footer"));
+    }
+    let (body, crc) = footer.split_at(FOOTER_LEN - 4);
+    let mut crc_bytes = [0u8; 4];
+    crc_bytes.copy_from_slice(crc);
+    if crc32c::crc32c(body) != u32::from_le_bytes(crc_bytes) {
+        return Err(Error::Checksum);
+    }
+    let mut c = Cursor::new(body);
+    if c.array::<4>()? != MAGIC {
+        return Err(Error::Corrupt("bad file magic"));
+    }
+    let v = c.u8()?;
+    if v != VERSION {
+        return Err(Error::UnsupportedVersion(v));
+    }
+    c.bytes(3)?;
+    let index_at = c.u64()?;
+    let blocks = c.u32()?;
+    c.bytes(4)?;
+    let meta = FileMeta { blocks, rows: c.u64()?, min_ts: c.u64()?, max_ts: c.u64()? };
+    Ok(Footer { index_at, meta, index_crc: c.u32()?, tables_len: c.u32()?, tables_crc: c.u32()? })
+}
+
+/// Given the last [`FOOTER_LEN`] bytes of a file, returns how many bytes at
+/// the end of the file [`FileReader::open_tail`] needs (name tables, index
+/// and footer). Verifies the footer checksum.
+pub fn tail_len(footer: &[u8]) -> Result<u64> {
+    let f = parse_footer(footer)?;
+    let index_len = u64::from(f.meta.blocks) * ENTRY_LEN as u64;
+    Ok(u64::from(f.tables_len) + index_len + FOOTER_LEN as u64)
+}
+
 impl<'a> FileReader<'a> {
-    /// Opens a file from its bytes.
+    /// Opens a file from all of its bytes.
     pub fn open(data: &'a [u8]) -> Result<Self> {
+        Self::open_tail(data, 0)
+    }
+
+    /// Opens a file from a suffix of it: `tail` holds the file's bytes from
+    /// offset `base` to the end, and must include at least the name tables,
+    /// index and footer (see [`tail_len`]). Block bytes outside `tail` are
+    /// read by the caller using [`FileReader::entry`] offsets;
+    /// [`FileReader::block`] only serves blocks inside `tail`.
+    pub fn open_tail(tail: &'a [u8], base: u64) -> Result<Self> {
+        let data = tail;
         let footer_at =
             data.len().checked_sub(FOOTER_LEN).ok_or(Error::Corrupt("file shorter than footer"))?;
-        let footer = data.get(footer_at..).ok_or(Error::Corrupt("footer"))?;
-        let (body, crc) = footer.split_at(FOOTER_LEN - 4);
-        let mut crc_bytes = [0u8; 4];
-        crc_bytes.copy_from_slice(crc);
-        if crc32c::crc32c(body) != u32::from_le_bytes(crc_bytes) {
-            return Err(Error::Checksum);
-        }
-        let mut c = Cursor::new(body);
-        if c.array::<4>()? != MAGIC {
-            return Err(Error::Corrupt("bad file magic"));
-        }
-        let v = c.u8()?;
-        if v != VERSION {
-            return Err(Error::UnsupportedVersion(v));
-        }
-        c.bytes(3)?;
-        let index_at = usize::try_from(c.u64()?).map_err(|_| Error::Corrupt("index offset"))?;
-        let blocks = c.u32()?;
-        c.bytes(4)?;
-        let meta = FileMeta { blocks, rows: c.u64()?, min_ts: c.u64()?, max_ts: c.u64()? };
-        let index_crc = c.u32()?;
-        let tables_len = c.u32()? as usize;
-        let tables_crc = c.u32()?;
+        let f = parse_footer(data.get(footer_at..).ok_or(Error::Corrupt("footer"))?)?;
+        let meta = f.meta;
+        let blocks = meta.blocks;
+        let index_at = f
+            .index_at
+            .checked_sub(base)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or(Error::Corrupt("index offset"))?;
         let index_len = (blocks as usize).checked_mul(ENTRY_LEN).ok_or(Error::Corrupt("index size"))?;
         if index_at.checked_add(index_len) != Some(footer_at) {
             return Err(Error::Corrupt("index does not end at footer"));
         }
         let index = data.get(index_at..footer_at).ok_or(Error::Corrupt("index"))?;
-        if crc32c::crc32c(index) != index_crc {
+        if crc32c::crc32c(index) != f.index_crc {
             return Err(Error::Checksum);
         }
-        let tables_at = index_at.checked_sub(tables_len).ok_or(Error::Corrupt("tables offset"))?;
+        let tables_at = index_at.checked_sub(f.tables_len as usize).ok_or(Error::Corrupt("tables offset"))?;
         let tb = data.get(tables_at..index_at).ok_or(Error::Corrupt("tables"))?;
-        if crc32c::crc32c(tb) != tables_crc {
+        if crc32c::crc32c(tb) != f.tables_crc {
             return Err(Error::Checksum);
         }
         let tables = tables::decode(tb)?;
-        let r = Self { data, index, tables, meta };
+        let r = Self { data, base, index, tables, meta };
         // Validate every entry once so later lookups cannot go out of bounds.
+        let tables_abs = base + tables_at as u64;
         let mut prev_max = 0u64;
+        let mut rows = 0u64;
         for i in 0..blocks as usize {
             let e = r.entry(i)?;
             let end = e.offset.checked_add(u64::from(e.len)).ok_or(Error::Corrupt("block range"))?;
-            if end > tables_at as u64 || e.meta.min_ts > e.meta.max_ts || e.meta.min_ts < prev_max {
+            if end > tables_abs || e.meta.min_ts > e.meta.max_ts || e.meta.min_ts < prev_max {
                 return Err(Error::Corrupt("bad index entry"));
             }
             prev_max = e.meta.max_ts;
+            rows += u64::from(e.meta.rows);
+        }
+        if rows != meta.rows {
+            return Err(Error::Corrupt("row count"));
         }
         Ok(r)
     }
@@ -223,8 +270,8 @@ impl<'a> FileReader<'a> {
     /// Bytes of block `i`.
     pub fn block(&self, i: usize) -> Result<&'a [u8]> {
         let e = self.entry(i)?;
-        let start = e.offset as usize;
-        self.data.get(start..start + e.len as usize).ok_or(Error::Corrupt("block outside file"))
+        let start = e.offset.checked_sub(self.base).ok_or(Error::Corrupt("block outside data"))? as usize;
+        self.data.get(start..start + e.len as usize).ok_or(Error::Corrupt("block outside data"))
     }
 
     fn lower_bound(&self, pred: impl Fn(&IndexEntry) -> bool) -> usize {
@@ -345,6 +392,29 @@ mod tests {
                 found += d.timestamps().iter().filter(|&&t| t >= start && t < end).count();
             }
             prop_assert_eq!(found, rows.iter().filter(|r| r.0 >= start && r.0 < end).count());
+        }
+
+        #[test]
+        fn tail_open_matches_full_open(input in arb()) {
+            let (rows, per_block) = input;
+            let data = write_file(&rows, per_block);
+            let full = FileReader::open(&data).unwrap();
+            let need = tail_len(&data[data.len() - FOOTER_LEN..]).unwrap() as usize;
+            prop_assert!(need <= data.len());
+            let base = data.len() - need;
+            let tail = FileReader::open_tail(&data[base..], base as u64).unwrap();
+            prop_assert_eq!(full.meta(), tail.meta());
+            for i in 0..full.meta().blocks as usize {
+                let e = tail.entry(i).unwrap();
+                prop_assert_eq!(full.entry(i).unwrap(), e);
+                let start = e.offset as usize;
+                prop_assert_eq!(full.block(i).unwrap(), &data[start..start + e.len as usize]);
+                prop_assert!(tail.block(i).is_err());
+            }
+            // A shorter tail than needed is rejected, never mis-read.
+            if need > FOOTER_LEN {
+                prop_assert!(FileReader::open_tail(&data[base + 1..], base as u64 + 1).is_err());
+            }
         }
 
         #[test]
