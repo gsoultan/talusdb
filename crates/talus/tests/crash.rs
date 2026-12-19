@@ -54,6 +54,11 @@ fn run(seed: u64) {
         // Background compaction runs alongside everything else.
         o.compaction_target_bytes = 10_000 + rng.below(40_000);
         o.compaction_max_small_files = 2 + rng.below(6) as usize;
+        o.templates_after = match rng.below(3) {
+            0 => None,
+            1 => Some(std::time::Duration::ZERO),
+            _ => Some(std::time::Duration::from_nanos(rng.below(2_000_000_000))),
+        };
     }
     // Every row ever attempted (id -> (ts, source)), and the ids that must survive.
     let mut attempted: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();

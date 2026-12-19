@@ -164,11 +164,13 @@ pub(crate) fn merge<E: Env, W: Write>(
     files: &[Arc<DataFile<E>>],
     w: W,
     codec: Codec,
+    templates: bool,
     block_rows: usize,
     file_seq: u64,
     scratch: &mut CompactScratch,
 ) -> Result<FileMeta> {
     let CompactScratch { inputs, heap, dict, builder, block, codecs, .. } = scratch;
+    builder.set_templates(templates);
     dict.clear();
     heap.clear();
     while inputs.len() < files.len() {
@@ -185,6 +187,7 @@ pub(crate) fn merge<E: Env, W: Write>(
         }
     }
     let mut fw = FileWriter::new(w);
+    fw.set_cold(templates);
     while let Some(Reverse((_, i))) = heap.pop() {
         let (Some(inp), Some(file)) = (inputs.get_mut(i), files.get(i)) else {
             return Err(Error::Corrupt("compaction input"));

@@ -4,10 +4,13 @@
 //! block 0 | ... | block n | tables | index (32 bytes per block) | footer (64 bytes)
 //!
 //! index entry: offset u64 | len u32 | rows u32 | min_ts u64 | max_ts u64
-//! footer:      magic "TSST" | version u8 | pad 3 | index_offset u64
+//! footer:      magic "TSST" | version u8 | flags u8 | pad 2 | index_offset u64
 //!              | blocks u32 | pad 4 | rows u64 | min_ts u64 | max_ts u64
 //!              | index_crc u32 | tables_len u32 | tables_crc u32 | footer_crc u32
 //! ```
+//!
+//! Flags: bit 0 is set on files written for the cold tier (log templates
+//! allowed). Older files have no flags.
 //!
 //! Blocks are sorted by time and do not overlap, so a time range maps to a
 //! contiguous run of blocks found by binary search.
@@ -42,7 +45,11 @@ pub struct FileMeta {
     pub min_ts: u64,
     /// Largest timestamp.
     pub max_ts: u64,
+    /// Written for the cold tier: bodies may be stored as log templates.
+    pub cold: bool,
 }
+
+const FLAG_COLD: u8 = 1;
 
 /// One block index entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +75,11 @@ impl<W: Write> FileWriter<W> {
     /// Starts a file at the beginning of `w`.
     pub fn new(w: W) -> Self {
         Self { w, offset: 0, index: Vec::new(), meta: FileMeta::default() }
+    }
+
+    /// Marks the file as written for the cold tier (see [`FileMeta::cold`]).
+    pub fn set_cold(&mut self, cold: bool) {
+        self.meta.cold = cold;
     }
 
     /// Appends an encoded block. Blocks must be in time order and must not
@@ -115,7 +127,8 @@ impl<W: Write> FileWriter<W> {
         let mut f = Vec::with_capacity(FOOTER_LEN);
         f.extend_from_slice(&MAGIC);
         f.push(VERSION);
-        f.extend_from_slice(&[0; 3]);
+        f.push(if self.meta.cold { FLAG_COLD } else { 0 });
+        f.extend_from_slice(&[0; 2]);
         f.extend_from_slice(&index_at.to_le_bytes());
         f.extend_from_slice(&self.meta.blocks.to_le_bytes());
         f.extend_from_slice(&[0; 4]);
@@ -172,11 +185,13 @@ fn parse_footer(footer: &[u8]) -> Result<Footer> {
     if v != VERSION {
         return Err(Error::UnsupportedVersion(v));
     }
-    c.bytes(3)?;
+    let flags = c.u8()?;
+    c.bytes(2)?;
     let index_at = c.u64()?;
     let blocks = c.u32()?;
     c.bytes(4)?;
-    let meta = FileMeta { blocks, rows: c.u64()?, min_ts: c.u64()?, max_ts: c.u64()? };
+    let cold = flags & FLAG_COLD != 0;
+    let meta = FileMeta { blocks, rows: c.u64()?, min_ts: c.u64()?, max_ts: c.u64()?, cold };
     Ok(Footer { index_at, meta, index_crc: c.u32()?, tables_len: c.u32()?, tables_crc: c.u32()? })
 }
 

@@ -54,7 +54,7 @@ impl Codecs {
         Self::default()
     }
 
-    fn compress<'a>(&'a mut self, codec: Codec, data: &'a [u8]) -> Result<&'a [u8]> {
+    pub(crate) fn compress<'a>(&'a mut self, codec: Codec, data: &'a [u8]) -> Result<&'a [u8]> {
         match codec {
             Codec::None => Ok(data),
             Codec::Lz4 => {
@@ -82,7 +82,13 @@ impl Codecs {
         }
     }
 
-    fn decompress(&mut self, tag: u8, src: &[u8], raw_len: usize, out: &mut Vec<u8>) -> Result<()> {
+    pub(crate) fn decompress(
+        &mut self,
+        tag: u8,
+        src: &[u8],
+        raw_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         out.clear();
         match tag {
             0 => {

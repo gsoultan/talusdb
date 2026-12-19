@@ -454,21 +454,35 @@ Most log lines are a fixed template with a few changing values:
 TalusDB stores the body of each row as a **template id plus its variables**
 (the approach of Uber/YScope's CLP), instead of raw text.
 
-**Extraction (at write time).** A streaming template miner in the style of
-Drain, with a fixed-depth prefix tree keyed on token count and leading tokens,
-matches each line to a template in O(tokens). Tokens that look like numbers,
-hex ids, UUIDs, IPs, timestamps or paths become variables; the rest is the
-template text. The tree and template table use preallocated arenas, so
-matching does not allocate. New templates are added to a per-database template
-dictionary stored in the manifest.
+**Extraction (as built in step 5b).** Each line is split into literal text
+and variables: maximal runs of `[0-9a-f]` that contain a digit. Decimal runs
+of up to 19 digits and hex runs of up to 16 characters are stored as
+integers, with a width column for leading zeros (`06`), so `12:06` and
+`12:15` share a template; longer runs are stored as bytes. Splitting runs at
+other characters means `130ms`, `10.0.3.7` and `v1` all keep their text in
+the template and their numbers in columns. Each block has its own template
+table (most blocks have tens of templates), found with an open-addressing
+hash table that is reused, so encoding does not allocate after warm-up.
+Word-level variables (Drain-style clustering of templates that differ in one
+word) are a later step; they matter for logs whose variable parts are names.
 
 **Storage.** A block stores, instead of the raw body column:
 
-- `template_id` column (dictionary-encoded, bit-packed: usually 1–2 bytes/row,
-  often less after run-length),
-- numeric variables as integer columns (delta + bit-packing),
-- other variables (ids, IPs, paths) as dictionary or string columns,
-- lines that match no template (or exceed limits) as raw text, zstd as before.
+- the template table and a `template_id` column (bit-packed),
+- **one column per (template, slot)**: the values of `latency=<num>` sit
+  together, not mixed with ids and addresses (the μSlope layout); each
+  integer column is stored as is or as deltas, whichever is smaller, picked
+  per column, then frame-of-reference bit-packed or run-length encoded,
+- lines that contain the placeholder bytes, or have more than 255 variables,
+  as raw text,
+- all of it compressed with the block codec (zstd in the cold tier).
+
+When a block's lines share too few templates (more than half the rows would
+need their own template), it is stored as a plain body column instead.
+
+**Scans.** Rebuilding a line costs more than decompressing it, so a scan
+first decodes timestamps and sources, then rebuilds only the rows it returns
+(time range and source filter applied first).
 
 Reconstruction is exact: `template + variables` gives back the original bytes,
 checked by property tests on every encoder change. If a line can't be
@@ -484,14 +498,18 @@ dictionary (thousands of entries, not billions of rows):
   dictionaries and filters.
 - Only rows that need both are reconstructed.
 
-**When it runs.** Template encoding happens during the final merge (cold tier),
-so the hot ingest path stays as cheap as possible; the hot tier keeps raw
-bodies with LZ4. Templates can also be applied at flush with
-`Options::templates_at_flush(true)` for maximum storage savings.
+**When it runs.** Never on the write path. Flushes write LZ4 files;
+compaction merges them into zstd files; once a file's newest row is older
+than `Options::templates_after` (default 1 day), compaction rewrites it once
+with templates and marks it cold in its footer. Recent data, which most
+queries read, keeps the fastest scans; older data, which is most of the
+disk, gets the smallest encoding. `templates_after: Some(0)` templates
+everything at compaction; `None` never does.
 
-**Expected effect** (to be measured on the Loghub corpora in the benchmark
-suite): a further 2–3x smaller than zstd with dictionaries on typical
-application logs, and text searches that mostly never decompress the body.
+**Measured effect** (docs/BENCHMARKS.md): 1.42x smaller than zstd alone over
+the 16 Loghub samples (up to 2.6x on Spark, about 1x on Mac and Proxifier,
+whose variables are words), and 11.0 against 19.6 bytes per row on the race
+data set.
 
 ---
 
@@ -1164,10 +1182,15 @@ inside TalusDB.
    manifest record, so a crash leaves either the inputs or the output live,
    never both or neither. Writes never wait on compaction (a test checks the
    slowest write during a 2 s compaction stays under a quarter of it).
-   In 5b: log templates, a column per template variable, cold blocks sorted by
-   source and template (scans still return rows in time order), and an
-   encoding chosen per column at compaction. Trained zstd dictionaries and
-   partial-file drops at range edges follow.
+   Done in 5b: log templates with one column per template variable and an
+   encoding picked per column (7.5), only for data older than a day; scans
+   rebuild only the rows they return. Rows stay in time order inside cold
+   blocks: grouping the variable columns by template already puts similar
+   values together. Sorting rows by source too waits for real multi-source
+   data to measure it on (step 9): the race data's sources are random, and
+   each Loghub sample has one source. Trained
+   zstd dictionaries, word-level template variables and partial-file drops
+   at range edges follow.
 5c. Fast aggregations, right after templates: filter by time range, source,
    severity and template; group by any of those plus a time window
    (`histogram 1m`); `count`, and `sum / min / max / avg` over numeric
