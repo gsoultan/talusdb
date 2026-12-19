@@ -40,8 +40,9 @@ Two ways to run it:
 
 - **Embedded:** a Rust library inside your own program, the way apps embed
   SQLite or RocksDB.
-- **Server (planned):** `talus-server`, built on kinetio, which applications
-  and log shippers send logs to and query over HTTP or gRPC.
+- **Server (planned, optional):** `talusdb-server`, built on kinetio. Engines
+  embedded in applications can stream their data to it in the background
+  (section 13.5), and log shippers can send to it directly.
 
 Not a fit for data that is updated or edited (users, orders, balances) or for
 joins across tables. Use a general database such as Postgres for those.
@@ -962,6 +963,32 @@ building blocks, so they are designed together and built after the core
 | Power cuts | WAL checksums and torn-tail recovery (section 14) |
 | Edge-to-cloud sync | Files are immutable, so a gateway uploads finished files as-is and the cloud database **adopts** them with one manifest edit (after checksum and hash verification). No decode / re-encode, minimal bandwidth because files are already compressed. |
 | CPU targets | ARMv8 (NEON, CRC32 instructions) and x86-64 are both first-class |
+
+### 13.5 Optional streaming to a TalusDB server
+
+TalusDB is an embedded engine first. An application appends logs to its local
+database and can stop there. If a server (`talusdb-server`, a hub that
+collects many nodes) is configured, the engine also streams its data there in
+the background. The server is optional: with no server configured, none of
+this code runs and nothing changes on the write path.
+
+```rust
+let db = Talus::open("/var/lib/talus", Options::default()
+    .ship_to(Ship::server("https://hub:7700").node_id("web-3").token(..)))?;
+db.write(&mut batch, Durability::GroupCommit)?;   // same call as without a server
+```
+
+How it works:
+
+| Part | Design |
+|---|---|
+| Live stream | A shipper thread tails the WAL (`talus_wal::replay` from its last acknowledged position, then waits for new frames) and sends frames as they are, so the hub appends them without parsing. Delay: about 1–5 s. |
+| File sync | When a data file is finished, a file-finished hook queues it; the shipper uploads it unchanged. The hub adopts it using the file's own name tables and origin (7.1). |
+| Checkpoints | The hub acknowledges per node `(last WAL position, last file sequence)`. The engine stores the acknowledged checkpoint in its manifest, so a restart or reconnect resumes exactly where it stopped and nothing is sent twice. |
+| Offline | Shipping never blocks writes. While the server is unreachable, WAL segments and files not yet acknowledged are kept (released only when both flushed locally **and** acknowledged), up to `Ship::max_backlog` bytes. Past that, the configured policy applies: keep writing and drop the oldest unshipped data (default), or apply backpressure. |
+| Transport | A `Shipper` trait in the engine; the network implementation lives in a separate `talus-ship` crate (kinetio, TLS, the native protocol), so the core engine keeps no network or async dependencies. |
+| Cost | One background thread, sequential reads of data that is usually still in the page cache, no extra encoding. Zero allocation per record still holds on the write path. |
+
 
 ---
 
