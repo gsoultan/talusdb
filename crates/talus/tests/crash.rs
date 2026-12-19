@@ -50,6 +50,11 @@ fn run(seed: u64) {
     if rng.below(3) == 0 {
         o.max_disk_bytes = Some(20_000 + rng.below(60_000));
     }
+    if rng.below(3) != 0 {
+        // Background compaction runs alongside everything else.
+        o.compaction_target_bytes = 10_000 + rng.below(40_000);
+        o.compaction_max_small_files = 2 + rng.below(6) as usize;
+    }
     // Every row ever attempted (id -> (ts, source)), and the ids that must survive.
     let mut attempted: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();
     let mut must: BTreeSet<u64> = BTreeSet::new();
@@ -76,7 +81,7 @@ fn run(seed: u64) {
         }
         let ops = 50 + rng.below(250);
         for _ in 0..ops {
-            match rng.below(20) {
+            match rng.below(24) {
                 0 => match db.sync() {
                     Ok(()) => must.extend(since_durable.drain(..)),
                     Err(_) => clean = false,
@@ -85,6 +90,16 @@ fn run(seed: u64) {
                     Ok(()) => must.extend(since_durable.drain(..)),
                     Err(_) => clean = false,
                 },
+                4 => {
+                    // Compaction rewrites files but never changes which rows
+                    // are visible.
+                    let before = visible(&db);
+                    let res = db.compact();
+                    if res.is_err() {
+                        clean = false;
+                    }
+                    assert_eq!(visible(&db), before, "compaction changed the visible rows");
+                }
                 2 | 3 => {
                     let res = if rng.below(2) == 0 {
                         let hi = attempted.values().map(|v| v.0).max().unwrap_or(0);

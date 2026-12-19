@@ -88,6 +88,16 @@ impl<E: Env> DataFile<E> {
         first..last.max(first)
     }
 
+    /// Number of blocks.
+    pub fn blocks(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Number of source ids the file's table covers (ids are below this).
+    pub fn source_ids(&self) -> usize {
+        self.spans.len()
+    }
+
     /// Reads block `i` into `buf`.
     pub fn read_block(&self, i: usize, buf: &mut Vec<u8>) -> Result<()> {
         let e = self.entries.get(i).ok_or(Error::Corrupt("block number"))?;

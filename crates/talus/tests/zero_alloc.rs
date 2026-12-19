@@ -11,7 +11,9 @@ static ALLOC: CountingAllocator = CountingAllocator::new();
 fn writes_and_scans_do_not_allocate() {
     let dir = std::env::temp_dir().join(format!("talus-zero-alloc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let opts = Options { shards: 1, buffer_rows: 10_000, ..Options::default() };
+    // The counter sees every thread; background compaction (which reuses its
+    // buffers but is not on the write or scan path) is off here.
+    let opts = Options { shards: 1, buffer_rows: 10_000, compaction_target_bytes: 0, ..Options::default() };
     let db = Talus::open_with(RealEnv::new(), &dir, opts).unwrap();
     let mut g = LogGen::new(1, 20);
     let mut body = Vec::new();

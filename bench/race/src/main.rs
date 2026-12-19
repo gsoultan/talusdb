@@ -190,6 +190,11 @@ fn run_talus(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
     let t0 = Instant::now();
     db.flush().unwrap();
     let flush = t0.elapsed().as_secs_f64();
+    // Finish compaction before measuring, as RocksDB and Pebble do theirs
+    // during ingest; its time and CPU count in total_cpu.
+    let t1 = Instant::now();
+    db.compact().unwrap();
+    eprintln!("talusdb compact {:.3}s, {:?}", t1.elapsed().as_secs_f64(), db.stats());
     let total_cpu = cpu_secs() - c0;
     let t = Times { ingest: ingest_s, ingest_cpu, flush, total_cpu };
     let q = queries(rows);

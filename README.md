@@ -39,12 +39,13 @@ Two ways to run it:
 Not a fit for data that is updated or edited (users, orders, balances) or for
 joins across tables. Use a general database such as Postgres for those.
 
-Status: early. Writes, crash recovery, time-range scans and retention (by age
-and by disk size) work end to end (build steps 3 and 4 of
-[docs/DESIGN.md](docs/DESIGN.md)); compaction, field filters and queries come
-next. First race against RocksDB and Pebble,
-on 10 million log rows: 1.8 to 6x faster ingest with 2 to 5x less CPU, 41%
-less disk, and 1.9 to 5x faster time-range scans. Details and caveats in
+Status: early. Writes, crash recovery, time-range scans, retention (by age
+and by disk size) and background compaction into a zstd cold tier work end to
+end (build steps 3 to 5a of [docs/DESIGN.md](docs/DESIGN.md)); log templates,
+field filters and queries come next. Race against RocksDB and Pebble on 10
+million log rows, compaction included: 2 to 8x faster ingest with 1.6 to 3.5x
+less CPU, 2.4x less disk (19.6 bytes per row against 46 to 49), and 1.9 to 4.5x
+faster time-range scans. Details and caveats in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ```rust

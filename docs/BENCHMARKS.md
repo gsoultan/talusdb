@@ -73,8 +73,32 @@ that must be compacted; TalusDB's per-shard buffers are sorted once at flush.
 | Pebble | 467 to 486 MB | 47 to 49 B |
 
 TalusDB stores 41% less, from columnar blocks, delta-of-delta timestamps and
-interned sources, with the same LZ4 codec as RocksDB. The zstd tier
-(measured at 18 B/row in the format benchmark) is not used here yet.
+interned sources, with the same LZ4 codec as RocksDB.
+
+### After compaction (step 5a)
+
+Step 5a added compaction: small LZ4 files from flushes are merged in the
+background into large zstd files. The race now calls `compact()` after the
+final flush and counts its time and CPU, the way RocksDB and Pebble count
+the compaction they run during ingest. Same 10 M rows, two rounds each, raw
+output in [step5a-compacted.jsonl](../bench/race/results/step5a-compacted.jsonl):
+
+| | 1 writer | 4 writers |
+|---|---|---|
+| Ingest | 5.4 to 5.7 M rows/s | 11.9 to 12.7 M rows/s |
+| Compaction after ingest | 1.95 s | 2.3 s |
+| Total CPU (ingest, flush, compaction) | 4.7 to 4.9 s | 5.1 to 5.4 s |
+| Data files | 195 MB, **19.6 B/row** | 196 MB, 19.6 B/row |
+| Narrow / source / full scan | 6.0 ms / 49 ms / 0.50 s | 6.1 ms / 51 to 53 ms / 0.51 to 0.54 s |
+
+Against RocksDB and Pebble (tables above): 2.4x less disk than either
+(19.6 against 46 to 49 B/row), still 2 to 8x faster ingest, still 1.6 to 3.5x
+less CPU with compaction included, and scans as before (the full scan is
+about 10% slower than on LZ4 files because zstd decodes more slowly).
+
+Step 5b targets a further large cut in storage: log templates, a column per
+template variable, cold blocks grouped by source and template, and an
+encoding chosen per column.
 
 ### Scans
 
@@ -86,10 +110,9 @@ interned sources, with the same LZ4 codec as RocksDB. The zstd tier
 
 ## Caveats (read these)
 
-- **No compaction in TalusDB yet** (step 5). RocksDB and Pebble ran their
-  compactions during these runs, and that work is part of their cost.
-  TalusDB's planned time-window compaction is designed for about 2x write
-  amplification, so its CPU numbers will rise somewhat when it lands.
+- **Compaction.** The first tables are from before step 5a, when TalusDB
+  had no compaction. The "after compaction" table includes it; RocksDB and
+  Pebble include theirs in every table.
 - **No indexes yet on either side.** The source query scans the time range
   and filters in all three engines. TalusDB's planned filters (8.x) should
   make it much faster; a key-value store would need a second index.
