@@ -243,3 +243,117 @@ fn real_disk_round_trip() {
     disk_round_trip(&p);
     std::fs::remove_dir_all(&p).unwrap();
 }
+
+fn count<E: talus::Env>(db: &Talus<E>) -> usize {
+    collect(db, &Query::all()).len()
+}
+
+fn write_at(db: &Talus<SimEnv>, ts0: u64, n: u64) {
+    let mut b = WriteBatch::new();
+    for i in 0..n {
+        b.push(ts0 + i, b"s", 0, format!("row {i}").as_bytes()).unwrap();
+    }
+    db.write(&b).unwrap();
+}
+
+#[test]
+fn retention_by_age() {
+    let env = SimEnv::new(10);
+    let hour = 3_600_000_000_000u64;
+    let now = talus::Env::now_nanos(&env);
+    let o = Options { retention: Some(std::time::Duration::from_secs(3600)), ..small(1) };
+    let db = Talus::open_with(env.clone(), &dir(), o).unwrap();
+    write_at(&db, now - 3 * hour, 100);
+    db.flush().unwrap();
+    write_at(&db, now - hour / 2, 100);
+    db.flush().unwrap();
+    let st = db.apply_retention().unwrap();
+    assert_eq!((st.files, st.rows), (1, 100));
+    assert_eq!(count(&db), 100);
+    assert_eq!(db.stats().removed_files, 1);
+    // Time passes: the second file expires too.
+    env.advance(hour);
+    assert_eq!(db.apply_retention().unwrap().rows, 100);
+    assert_eq!(count(&db), 0);
+    drop(db);
+    for written in 0..3 {
+        let db = Talus::open_with(env.clone(), &dir(), o).unwrap();
+        assert_eq!(count(&db), written, "deleted rows came back");
+        write_at(&db, now + hour, 1);
+    }
+}
+
+#[test]
+fn retention_by_size_keeps_newest() {
+    let env = SimEnv::new(11);
+    let o = Options { max_disk_bytes: Some(60_000), ..small(1) };
+    let db = Talus::open_with(env.clone(), &dir(), o).unwrap();
+    let rows = gen_rows(11, 4000);
+    write_all(&db, &rows, 100);
+    db.flush().unwrap();
+    assert!(db.stats().file_bytes > 60_000);
+    let st = db.apply_retention().unwrap();
+    assert!(st.files > 0);
+    let left_bytes = db.stats().file_bytes;
+    assert!(left_bytes > 0 && left_bytes <= 54_000, "{:?}", db.stats());
+    // What is left is the newest data.
+    let left = collect(&db, &Query::all());
+    let newest = rows.iter().map(|r| r.0).max().unwrap();
+    assert!(left.iter().any(|r| r.0 == newest));
+    assert!(left.len() < rows.len());
+}
+
+#[test]
+fn drop_before_removes_whole_files_only() {
+    let env = SimEnv::new(12);
+    let db = Talus::open_with(env.clone(), &dir(), small(2)).unwrap();
+    write_at(&db, 1000, 100);
+    db.flush().unwrap();
+    write_at(&db, 5000, 100);
+    db.flush().unwrap();
+    write_at(&db, 9000, 50); // stays in memory
+    assert_eq!(db.drop_before(1050).unwrap().files, 0, "a file straddling the cutoff stays");
+    assert_eq!(db.drop_before(5000).unwrap().rows, 100);
+    assert_eq!(count(&db), 150);
+    assert_eq!(db.drop_before(u64::MAX).unwrap().rows, 100);
+    assert_eq!(count(&db), 50, "rows in memory are not dropped");
+    db.close().unwrap();
+    for _ in 0..3 {
+        let db = Talus::open_with(env.clone(), &dir(), small(2)).unwrap();
+        assert_eq!(count(&db), 50);
+    }
+}
+
+#[test]
+fn background_retention_runs() {
+    let env = SimEnv::new(13);
+    let now = talus::Env::now_nanos(&env);
+    let o = Options {
+        retention: Some(std::time::Duration::from_secs(60)),
+        retention_interval: std::time::Duration::from_millis(10),
+        ..small(1)
+    };
+    let db = Talus::open_with(env, &dir(), o).unwrap();
+    write_at(&db, now - 3_600_000_000_000, 10);
+    db.flush().unwrap();
+    for _ in 0..500 {
+        if count(&db) == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("background retention did not run");
+}
+
+#[test]
+fn batch_larger_than_a_log_segment_is_rejected() {
+    let env = SimEnv::new(14);
+    let o = Options {
+        wal: talus::WalOptions { segment_size: 8 << 10, recycle: 1, buffer_capacity: 1024 },
+        ..small(1)
+    };
+    let db = Talus::open_with(env, &dir(), o).unwrap();
+    let mut b = WriteBatch::new();
+    b.push(1, b"s", 0, &[b'x'; 9000]).unwrap();
+    assert_eq!(db.write(&b), Err(Error::BatchTooLarge));
+}

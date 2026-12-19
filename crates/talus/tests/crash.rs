@@ -7,6 +7,7 @@
 //!   followed by a successful `sync` or `flush`),
 //! * no row that was never written, and
 //! * no row twice,
+//! * no row that a successful drop or retention pass deleted,
 //!
 //! and scans must return rows in time order.
 
@@ -45,18 +46,26 @@ fn run(seed: u64) {
     let mut rng = Rng::new(seed);
     let env = SimEnv::new(seed);
     let dir = PathBuf::from("/db");
-    let o = opts(1 + rng.below(3) as usize, 20 + rng.below(100) as usize);
+    let mut o = opts(1 + rng.below(3) as usize, 20 + rng.below(100) as usize);
+    if rng.below(3) == 0 {
+        o.max_disk_bytes = Some(20_000 + rng.below(60_000));
+    }
     // Every row ever attempted (id -> (ts, source)), and the ids that must survive.
     let mut attempted: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();
     let mut must: BTreeSet<u64> = BTreeSet::new();
     let mut since_durable: Vec<u64> = Vec::new();
+    // Rows deleted by a drop; they must never come back.
+    let mut gone: BTreeSet<u64> = BTreeSet::new();
     let mut next_id = 0u64;
     let mut b = WriteBatch::new();
 
     for _epoch in 0..4 {
         let faulty = rng.below(3) == 0;
         let db = Talus::open_with(env.clone(), &dir, o).unwrap();
-        check(&db, &attempted, &must);
+        check(&db, &attempted, &must, &gone);
+        // A failed write can leave its row in the log, to appear after the
+        // next crash; deletions are only checked while there was none.
+        let mut clean = true;
         if faulty {
             env.set_faults(Faults {
                 write_error: 0.01,
@@ -68,14 +77,30 @@ fn run(seed: u64) {
         let ops = 50 + rng.below(250);
         for _ in 0..ops {
             match rng.below(20) {
-                0 => {
-                    if db.sync().is_ok() {
-                        must.extend(since_durable.drain(..));
-                    }
-                }
-                1 => {
-                    if db.flush().is_ok() {
-                        must.extend(since_durable.drain(..));
+                0 => match db.sync() {
+                    Ok(()) => must.extend(since_durable.drain(..)),
+                    Err(_) => clean = false,
+                },
+                1 => match db.flush() {
+                    Ok(()) => must.extend(since_durable.drain(..)),
+                    Err(_) => clean = false,
+                },
+                2 | 3 => {
+                    let res = if rng.below(2) == 0 {
+                        let hi = attempted.values().map(|v| v.0).max().unwrap_or(0);
+                        db.drop_before(rng.below(hi + 1))
+                    } else {
+                        db.apply_retention()
+                    };
+                    // Acked rows were visible before; the ones missing now were
+                    // deleted (or, if the drop failed, may have been).
+                    let visible = visible(&db);
+                    must.retain(|id| visible.contains(id));
+                    since_durable.retain(|id| visible.contains(id));
+                    if res.is_err() {
+                        clean = false;
+                    } else if clean {
+                        gone.extend(attempted.keys().filter(|id| !visible.contains(id)));
                     }
                 }
                 _ => {
@@ -99,7 +124,7 @@ fn run(seed: u64) {
                             must.extend(ids);
                         }
                         Ok(()) => since_durable.extend(ids),
-                        Err(_) => {}
+                        Err(_) => clean = false,
                     }
                 }
             }
@@ -113,10 +138,26 @@ fn run(seed: u64) {
         since_durable.clear();
     }
     let db = Talus::open_with(env, &dir, o).unwrap();
-    check(&db, &attempted, &must);
+    check(&db, &attempted, &must, &gone);
 }
 
-fn check(db: &Talus<SimEnv>, attempted: &BTreeMap<u64, (u64, Vec<u8>)>, must: &BTreeSet<u64>) {
+fn visible(db: &Talus<SimEnv>) -> BTreeSet<u64> {
+    let mut out = BTreeSet::new();
+    let mut s = db.scanner();
+    db.scan(&Query::all(), &mut s, |r| {
+        out.insert(id_of(r.body));
+        true
+    })
+    .unwrap();
+    out
+}
+
+fn check(
+    db: &Talus<SimEnv>,
+    attempted: &BTreeMap<u64, (u64, Vec<u8>)>,
+    must: &BTreeSet<u64>,
+    gone: &BTreeSet<u64>,
+) {
     let mut seen = BTreeSet::new();
     let mut last = 0u64;
     let mut s = db.scanner();
@@ -125,6 +166,7 @@ fn check(db: &Talus<SimEnv>, attempted: &BTreeMap<u64, (u64, Vec<u8>)>, must: &B
         assert!(r.ts >= last, "time order");
         last = r.ts;
         assert!(seen.insert(id), "row {id} returned twice");
+        assert!(!gone.contains(&id), "deleted row {id} came back");
         let (ts, src) = attempted.get(&id).unwrap_or_else(|| panic!("row {id} was never written"));
         assert_eq!((r.ts, r.source), (*ts, src.as_slice()), "row {id} changed");
         assert_eq!(r.severity, (id % 7) as u8);
@@ -148,4 +190,11 @@ proptest! {
     fn random_seeds(seed: u64) {
         run(seed);
     }
+}
+
+#[test]
+#[ignore]
+fn one_seed() {
+    let seed: u64 = std::env::var("SEED").unwrap().parse().unwrap();
+    run(seed);
 }

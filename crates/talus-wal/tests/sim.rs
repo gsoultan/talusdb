@@ -195,3 +195,25 @@ fn replay_from_a_position_skips_earlier_records() {
     assert_eq!(got.len(), 20);
     assert_eq!(got[0], (from, payload(30, 20)));
 }
+
+#[test]
+fn half_created_newest_segment_is_dropped_on_open() {
+    use talus_env::{Env, File, OpenMode};
+    let env = SimEnv::new(9);
+    let wal = Wal::open(env.clone(), &dir(), opts(4096)).unwrap();
+    wal.append(&payload(1, 20), Durability::Synced).unwrap();
+    let seg = wal.current_segment();
+    drop(wal);
+    // A later segment whose creation failed before its header was written.
+    let bad = dir().join(format!("{:020}.wal", seg + 1));
+    let f = env.open(&bad, OpenMode::CreateNew).unwrap();
+    f.write_all_at(&[0xAB; 64], 0).unwrap();
+    f.sync_data().unwrap();
+    env.sync_dir(&dir()).unwrap();
+    // Opening starts a newer segment; replay afterwards must not call the
+    // half-created one corruption.
+    let wal = Wal::open(env.clone(), &dir(), opts(4096)).unwrap();
+    wal.append(&payload(2, 20), Durability::Synced).unwrap();
+    assert!(!env.exists(&bad));
+    assert_eq!(read_all(&env, &dir()), vec![payload(1, 20), payload(2, 20)]);
+}
