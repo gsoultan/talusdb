@@ -17,6 +17,7 @@ pub mod dict;
 pub mod error;
 pub mod file;
 pub mod intcol;
+pub mod summary;
 pub mod tables;
 pub mod template;
 pub mod tscol;

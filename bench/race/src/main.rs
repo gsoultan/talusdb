@@ -494,10 +494,65 @@ fn run_rocksdb(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
     );
 }
 
+/// Writes the dataset for the other engines: ClickHouse `RowBinary`
+/// (`ts UInt64, severity UInt8, source String, body String`) and
+/// VictoriaLogs JSON lines split into `parts` files of whole batches.
+fn export(rows: &[RowRef<'_>], dir: &Path, parts: usize) {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).unwrap();
+    let mut rb = std::io::BufWriter::new(std::fs::File::create(dir.join("data.rowbinary")).unwrap());
+    let varint = |out: &mut Vec<u8>, mut v: usize| loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    };
+    let mut buf = Vec::new();
+    for r in rows {
+        buf.clear();
+        buf.extend_from_slice(&r.ts.to_le_bytes());
+        buf.push(r.severity);
+        varint(&mut buf, r.source.len());
+        buf.extend_from_slice(r.source);
+        varint(&mut buf, r.body.len());
+        buf.extend_from_slice(r.body);
+        rb.write_all(&buf).unwrap();
+    }
+    rb.flush().unwrap();
+    let per = rows.len().div_ceil(parts * BATCH) * BATCH;
+    for (k, chunk) in rows.chunks(per).enumerate() {
+        let mut out =
+            std::io::BufWriter::new(std::fs::File::create(dir.join(format!("part-{k}.jsonl"))).unwrap());
+        for r in chunk {
+            buf.clear();
+            write!(&mut buf, "{{\"_time\":\"{}\",\"source\":\"", r.ts).unwrap();
+            buf.extend_from_slice(r.source);
+            write!(&mut buf, "\",\"severity\":\"{}\",\"_msg\":\"", r.severity).unwrap();
+            for &c in r.body {
+                match c {
+                    b'"' => buf.extend_from_slice(b"\\\""),
+                    b'\\' => buf.extend_from_slice(b"\\\\"),
+                    _ => buf.push(c),
+                }
+            }
+            buf.extend_from_slice(b"\"}\n");
+            out.write_all(&buf).unwrap();
+        }
+        out.flush().unwrap();
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
         Some("gen") => generate(Path::new(&a[2]), a[3].parse().unwrap()),
+        Some("export") => {
+            let data = std::fs::read(&a[2]).unwrap();
+            export(&parse(&data), Path::new(&a[3]), a[4].parse().unwrap());
+        }
         Some(engine @ ("talus" | "rocksdb")) => {
             let data = std::fs::read(&a[2]).unwrap();
             let rows = parse(&data);

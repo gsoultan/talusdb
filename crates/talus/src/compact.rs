@@ -203,7 +203,7 @@ pub(crate) fn merge<E: Env, W: Write>(
             if builder.rows() >= block_rows || builder.body_bytes() >= (1 << 20) {
                 block.clear();
                 builder.finish(codec, codecs, block)?;
-                fw.add_block(block)?;
+                fw.add_block_with(block, builder.summary())?;
             }
             inp.pos += 1;
             match inp.settle(file, codecs)? {
@@ -219,7 +219,7 @@ pub(crate) fn merge<E: Env, W: Write>(
     if builder.rows() > 0 {
         block.clear();
         builder.finish(codec, codecs, block)?;
-        fw.add_block(block)?;
+        fw.add_block_with(block, builder.summary())?;
     }
     // Free decoded blocks of big inputs; keep the small buffers.
     for inp in inputs.iter_mut() {

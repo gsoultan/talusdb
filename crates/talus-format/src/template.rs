@@ -188,7 +188,6 @@ pub struct Pattern {
     /// (slot, kind, value) a matching line must have.
     checks: Vec<(usize, u8, u64)>,
     line: Vec<u8>,
-    row_tmpl: Vec<u8>,
     vals: Vec<u64>,
     widths: Vec<u8>,
     strs: Vec<u8>,
@@ -284,6 +283,16 @@ impl Pattern {
         Ok(())
     }
 
+    /// Position of the first place in `hay` that could start a matching
+    /// line's longest literal, or `Some(0)` when the pattern has no literal
+    /// long enough to search for (every line is a candidate).
+    pub fn find_literal(&self, hay: &[u8]) -> Option<usize> {
+        match &self.needle {
+            Some(n) => n.find(hay),
+            None => Some(0),
+        }
+    }
+
     /// Whether the pattern measures a number (has a `{}`).
     pub fn measures(&self) -> bool {
         self.measure.is_some()
@@ -291,29 +300,66 @@ impl Pattern {
 
     /// If `line` matches: `Some` of the measured number (`None` inside when
     /// the pattern has no `{}`).
-    pub fn match_line(&mut self, line: &[u8]) -> Option<Option<u64>> {
-        if self.needle.as_ref().is_some_and(|n| n.find(line).is_none()) {
-            return None;
+    pub fn match_line(&self, line: &[u8]) -> Option<Option<u64>> {
+        // Walk the template and the line together: literal bytes must be
+        // equal, and each placeholder takes one maximal run of `[0-9a-f]`
+        // with a digit, as the tokenizer would split it. Compiled templates
+        // never have a hex digit next to a placeholder, so this splits the
+        // line exactly as `tokenize` does, without building its template.
+        let mut i = 0usize;
+        let mut slot = 0usize;
+        let mut checks = self.checks.iter().peekable();
+        let mut measured = None;
+        for &tb in &self.tmpl {
+            if !is_placeholder(tb) {
+                if line.get(i) != Some(&tb) {
+                    return None;
+                }
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let (mut digits, mut letters) = (false, false);
+            while let Some(&c) = line.get(i) {
+                match class(c) {
+                    DIGIT => digits = true,
+                    HEX_LETTER => letters = true,
+                    _ => break,
+                }
+                i += 1;
+            }
+            if !digits {
+                return None;
+            }
+            let run = line.get(start..i).unwrap_or_default();
+            let (kind, v) = if !letters && run.len() <= 19 {
+                (PH_DEC, run.iter().fold(0u64, |v, &c| v * 10 + u64::from(c - b'0')))
+            } else if run.len() <= 16 {
+                let v = run.iter().fold(0u64, |v, &c| {
+                    let d = if c <= b'9' { c - b'0' } else { c - b'a' + 10 };
+                    (v << 4) | u64::from(d)
+                });
+                (PH_HEX, v)
+            } else {
+                (PH_STR, 0)
+            };
+            if let Some(&&(s, k, want)) = checks.peek()
+                && s == slot
+            {
+                if k != kind || want != v {
+                    return None;
+                }
+                checks.next();
+            }
+            if self.measure == Some(slot) {
+                if kind != PH_DEC {
+                    return None;
+                }
+                measured = Some(v);
+            }
+            slot += 1;
         }
-        if !template_of(line, &mut self.row_tmpl, &mut self.vals, &mut self.widths, &mut self.strs)
-            || !same_shape(&self.row_tmpl, &self.tmpl)
-        {
-            return None;
-        }
-        slot_kinds(&self.row_tmpl, &mut self.kinds);
-        let (kinds, vals) = (&self.kinds, &self.vals);
-        let ok = self
-            .checks
-            .iter()
-            .all(|&(slot, kind, v)| kinds.get(slot) == Some(&kind) && vals.get(slot) == Some(&v));
-        if !ok {
-            return None;
-        }
-        match self.measure {
-            None => Some(None),
-            Some(slot) if kinds.get(slot) == Some(&PH_DEC) => vals.get(slot).map(|&v| Some(v)),
-            Some(_) => None,
-        }
+        (i == line.len()).then_some(measured)
     }
 }
 

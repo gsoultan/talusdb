@@ -44,15 +44,17 @@ and by disk size), background compaction into zstd files, log templates
 for data older than a day, and fast aggregations (counts, histograms, group
 by source or severity, sum / min / max / avg of a number in a message) work
 end to end (build steps 3 to 5c of [docs/DESIGN.md](docs/DESIGN.md)); field
-filters and the query language come next. Data older than a day takes 11 bytes per row in the race
-(RocksDB and Pebble: 46 to 49). Race against RocksDB and Pebble on 10
+filters and the query language come next. Data older than a day takes 11
+bytes per row in the race (RocksDB and Pebble: 46 to 49). Race against RocksDB and Pebble on 10
 million log rows, compaction included: 2 to 8x faster ingest with 1.6 to 3.5x
 less CPU, 2.4x less disk (19.6 bytes per row against 46 to 49), and 1.9 to 4.5x
-faster time-range scans. Aggregations on the same data: a count over 1 M
-rows in 0.3 ms from the file index (RocksDB and Pebble: 180 to 240 ms), a
-per-second histogram of all 10 M rows in 20 ms (1.9 to 2.8 s), and average
-request time per minute in 118 to 335 ms (2.3 to 3.5 s). Details and
-caveats in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+faster time-range scans. Aggregations on the same data, against
+ClickHouse and VictoriaLogs too: a count over 1 M rows in 0.1 ms from the
+file index (ClickHouse 3.5 ms, VictoriaLogs 29 ms), a per-second histogram
+of all 10 M rows in 23 ms (45 and 72 ms), errors by source in 17 ms (54
+and 80 ms). Average request time per minute takes 143 ms on data older
+than a day (261 and 397 ms); on recent data ClickHouse is about 9% faster.
+Details and caveats in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ```rust
 use talus::{Aggregate, Query, Talus, WriteBatch};
