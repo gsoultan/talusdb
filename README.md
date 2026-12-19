@@ -24,8 +24,10 @@ Typical uses:
 - **Security and audit trails.** Login events, access logs and audit records,
   each kept as long as policy requires (for example, debug logs 3 days, audit
   logs 1 year).
-- **IoT and event streams.** Device events, clickstreams and other
-  high-volume timestamped records.
+- **SIEM.** Security events with tamper evidence, real-time detection rules
+  and fast indicator lookups.
+- **IoT and metrics.** Device events and sensor readings, numeric time series,
+  edge-to-cloud sync.
 
 Two ways to run it:
 
@@ -38,3 +40,18 @@ Not a fit for data that is updated or edited (users, orders, balances) or for
 joins across tables. Use a general database such as Postgres for those.
 
 Status: design phase. See [docs/DESIGN.md](docs/DESIGN.md).
+
+## Building and testing
+
+```sh
+cargo test --workspace                     # unit, property and zero-allocation tests
+cargo clippy --workspace --all-targets     # includes the no-panic lints
+cargo bench -p talus-format --bench format # block encode/decode/seek throughput
+cd fuzz && cargo +nightly fuzz run block_decode   # fuzzing (needs cargo-fuzz)
+```
+
+Crates so far:
+
+- `talus-format`: column encoders, blocks and data files (no I/O)
+- `talus-env`: file/clock layer with a simulated environment for crash and fault tests
+- `talus-testkit`: allocation counter and log generator for tests and benchmarks

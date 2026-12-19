@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    name: fmt, clippy (no-panic lints), tests
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: Zero-allocation test (release)
+        run: cargo test --release -p talus-format --test zero_alloc
+
+  miri:
+    name: miri (talus-env, talus-format unit tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo +nightly miri test -p talus-env
+        env:
+          PROPTEST_CASES: "8"
+          # proptest reads the working directory to store failure seeds.
+          MIRIFLAGS: -Zmiri-disable-isolation
+
+  fuzz:
+    name: fuzz smoke (60 s per target)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - name: Run each target
+        working-directory: fuzz
+        run: |
+          for t in block_decode file_open block_round_trip; do
+            cargo +nightly fuzz run "$t" -- -max_total_time=60 -rss_limit_mb=2048
+          done

@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/talus-format", "crates/talus-env", "crates/talus-testkit"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gsoultan/talusdb"
+rust-version = "1.85"
+
+[workspace.dependencies]
+crc32c = "0.6"
+lz4 = "1"
+zstd = { version = "0.13", default-features = false }
+proptest = "1"
+criterion = { version = "0.5", default-features = false }
+talus-format = { path = "crates/talus-format" }
+talus-env = { path = "crates/talus-env" }
+talus-testkit = { path = "crates/talus-testkit" }
+
+# No-panic policy (DESIGN.md 11.2): these lints fail the build.
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+exit = "deny"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = 1
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1

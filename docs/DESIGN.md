@@ -6,7 +6,7 @@ records arrive in roughly time order, are never updated, are read as time
 ranges, and are deleted in bulk when they age out.
 
 Status: design draft. Nothing here is implemented yet. All performance numbers
-are **targets** to be checked by the benchmark suite (section 13), not measured
+are **targets** to be checked by the benchmark suite (section 15), not measured
 results.
 
 ---
@@ -31,8 +31,10 @@ Typical uses:
 - **Security and audit trails.** Login events, access logs and audit records,
   each kept as long as policy requires (for example, debug logs 3 days, audit
   logs 1 year).
-- **IoT and event streams.** Device events, clickstreams and other
-  high-volume timestamped records.
+- **SIEM.** Security events with tamper evidence, real-time detection rules
+  and fast indicator lookups (section 13.3).
+- **IoT and metrics.** Device events and sensor readings, numeric time series,
+  edge-to-cloud sync (sections 13.2 and 13.4).
 
 Two ways to run it:
 
@@ -50,13 +52,14 @@ joins across tables. Use a general database such as Postgres for those.
 
 | Goal | Target (single node, NVMe, 8 cores) | Main mechanism |
 |---|---|---|
-| Scale | 10+ billion records per database, 100 TB+ raw | Time-partitioned files, sparse indexes, retention by dropping whole partitions (6.4) |
+| Scale | 10+ billion records per database, 100 TB+ raw | Size-based files with time ranges in an in-memory manifest, sparse indexes, retention by dropping whole files (6.1, 6.4) |
 | Ingest speed | ≥ 1M records/s per core, ≥ 5M/s per node with 200-byte lines | Append-only arenas, group commit, sharded writers |
 | Zero allocation | 0 heap allocations per record on the write path and scan path in steady state | Pooled arenas, reused buffers, borrowed views |
 | Low CPU | ≤ 1 µs of CPU per ingested record, all work included (WAL, flush, compaction) | Write amplification ~1.1–2x, no per-record syscalls, hardware CRC |
-| Low storage | 8–20x smaller than raw text on typical app logs | Columnar blocks, delta timestamps, dictionary zstd |
+| Low storage | 15–40x smaller than raw text on typical app logs | Columnar blocks, delta timestamps, log templates, dictionary zstd |
 | Query latency | Time-range scan of 1 hour out of 1 year: first row < 10 ms. Field filter or trace-id lookup over 1 year: < 1 s | Partition pruning, field columns, block min/max and filters (section 8) |
 | Durability | No acknowledged write lost on process crash; configurable on power loss | Segmented WAL with group fsync |
+| Latency | Writes in microseconds, new logs searchable instantly, p99.9 close to p50 | Section 12 |
 | Reliability | No panics, no hangs, bounded memory, errors instead of crashes; no global lock | Section 11 |
 
 ### Non-goals (v1)
@@ -136,10 +139,13 @@ can point into decode buffers that are reused for the next block.
 
 ## 4. Architecture
 
+Diagrams of the components, write and read paths, threads, disk layout and
+crates are in [ARCHITECTURE.md](ARCHITECTURE.md). In short:
+
 ```text
             write(batch)
                  │
-      ┌──────────┴───────────┐  hash(source) % N
+      ┌──────────┴───────────┐  source % N
       ▼                      ▼
   ┌────────┐            ┌────────┐
   │ Shard 0│    ...     │Shard N │   N = number of cores (configurable)
@@ -149,13 +155,13 @@ can point into decode buffers that are reused for the next block.
       │ flush (sort + encode columns + compress)
       ▼
   ┌────────────────────────────────────────────────┐
-  │ Partitions (one directory per time window)     │
-  │  2026-12-18T15/   L0 files → merged file(s)    │
-  │  2026-12-18T14/   sealed, compacted            │
-  │  ...                                           │
+  │ data/  one flat folder of size-based files     │
+  │   small flush files → merged per time window   │
+  │   → appended into ~1 GiB cold files            │
   └────────────────────────────────────────────────┘
       ▲
-      │ MANIFEST (append-only edit log + periodic snapshot)
+      │ MANIFEST (in memory: file time ranges + summaries;
+      │           append-only edit log + periodic snapshot)
 ```
 
 ### Sharding
@@ -166,7 +172,7 @@ cache line. A shard is a single-writer structure; a batch that spans shards is
 split by a cheap counting sort into per-shard sub-batches (no allocation:
 sub-batches are views into one scratch buffer per writer).
 
-Within a partition, files from all shards sit side by side. Readers merge them
+Within a time window, files from all shards sit side by side. Readers merge them
 by timestamp.
 
 ---
@@ -238,50 +244,62 @@ output, zstd contexts) belong to the flush thread and are reused.
 
 ---
 
-## 6. Time partitions and compaction
+## 6. Files, time windows and compaction
 
-### 6.1 Partitions
+### 6.1 Layout on disk: size-based files in one folder
 
-Data is grouped into **partitions** by time window, one directory each
-(`p-<start_ts>-<width>/`). The window width is set per database (default 1 hour)
-and can grow for old data (section 6.3).
+All data files live in **one flat folder** (`data/`), named by a sequence number
+(`000123.tsst`). There are no per-hour folders. A file is closed when it reaches
+the target size (default 1 GiB compressed), so the number of files follows the
+amount of data, not the number of hours: 1 TB on disk is about 1,000 files,
+whether it covers a day or a year, and quiet hours create no files at all.
 
-Benefits for billions of records:
+Every file records its `min_ts` / `max_ts`, retention class, row count and
+field summaries in the **manifest**, which is fully in memory. Speed comes from
+that, not from the folder layout:
 
-- **Retention is O(1):** dropping 1 billion expired records is one manifest edit
-  plus `unlink` of a few files. No tombstones, no rewrite.
-- **Pruning:** a time-range query looks at the manifest and opens only
-  partitions that overlap, so the cost depends on the data in range, not the
+- **Pruning:** a time-range query binary-searches the in-memory file list
+  (sorted by `min_ts`, with an interval tree for overlapping late files) and
+  opens only files that overlap. Cost depends on the data in range, not the
   data in the database.
-- **Compaction stays local:** files only merge with files in the same window.
+- **Retention is O(1) per file:** a file whose `max_ts` is older than the
+  retention cutoff is removed with one manifest edit plus `unlink`. No
+  tombstones, no rewrite.
+
+**Time windows** (default 1 hour) still exist, but only as a logical grouping in
+the manifest used to decide what compacts together. In the rest of this
+document, a "partition" means one such time window in the manifest, never a
+directory. Large files are cut at window boundaries when the window has enough
+data, so retention can drop whole files cleanly; small windows share a file.
 
 ### 6.2 Time-window compaction
 
-Inside the **active** partition, each flush adds an L0 file. Because flushes
-come from N shards in time order, files overlap only slightly. Compaction is:
+Each flush writes a small file for the active window. Because flushes come from
+N shards in time order, files overlap only slightly. Compaction is:
 
-- While a partition is active: when it has more than `k` files (default 8),
-  merge them into one sorted file. This is an N-way merge of already-sorted
-  inputs, done block by block with fixed buffers.
+- While a window is active: when it has more than `k` files (default 8), merge
+  them into one sorted file. This is an N-way merge of already-sorted inputs,
+  done block by block with fixed buffers.
 - When the window closes (wall clock passes `end + late_grace`, default 5
-  minutes): do a final merge into 1 file per partition (or several files if over
-  the max file size, default 1 GiB), and **re-compress with the cold-tier codec**
-  (section 7.3).
+  minutes): merge its files and append them to the current **large file**
+  until that file reaches its target size, re-compressing with the cold-tier
+  codec and log templates (sections 7.3 and 7.5).
 
-Each record is written about **twice** (flush, final merge), or once if the
-partition has a single flush. Compare 10–30x for leveled compaction. This is
-where most of the CPU and disk savings come from.
+Each record is written about **twice** (flush, final merge). Compare 10–30x for
+leveled compaction. This is where most of the CPU and disk savings come from.
 
-Late records (older than the active window) go to their partition as a small
-extra file; that partition gets a small re-merge if it collects more than `k`
-files. Severe out-of-order data is the one case where write amplification
-rises, and the metrics expose it.
+Late records (older than the active window) are written to small "late" files
+that are merged lazily into the next large file covering that time. Severe
+out-of-order data is the one case where write amplification rises, and the
+metrics expose it.
 
-### 6.3 Tiering and rollup of old partitions
+### 6.3 Very long retention
 
-Optional, off by default: after `rollup_after` (for example 7 days), merge
-adjacent hourly partitions into a daily one. Fewer, larger files mean fewer
-open file handles and a smaller manifest at the 10+ billion record scale.
+At 1 GiB per file, 100 TB of compressed data is ~100,000 files. That is still a
+small manifest (tens of MB) and fine for one folder on ext4 / XFS, but the
+target file size grows automatically (up to 4 GiB) for databases over 10 TB,
+and file handles are opened lazily and closed by an LRU, so open-handle limits
+are never a problem.
 
 ### 6.4 Retention
 
@@ -310,8 +328,9 @@ Options::default()
     .retention(30.days())                 // everything else
 ```
 
-Each class has its own partitions (`<class>/p-<start>-<width>/`), so every class
-still expires by dropping whole partitions, never by rewriting files. Queries
+Each class has its own files (the class is recorded per file in the manifest;
+classes never share a file), so every class still expires by dropping whole
+files, never by rewriting them. Queries
 read all classes and merge them by time; the class is invisible to readers
 unless filtered on. The rule is evaluated once per row at write time on
 already-parsed values (severity, interned source id, field id), so it adds no
@@ -416,6 +435,53 @@ Binary fuse filters are smaller and faster than Bloom filters at the same false
 positive rate (~0.4% at 9 bits/key), and they are built once per immutable block,
 which fits their static nature.
 
+### 7.5 Log templates
+
+Most log lines are a fixed template with a few changing values:
+`user 42 logged in from 10.0.0.7` is the template
+`user <num> logged in from <ip>` plus the values `42` and `10.0.0.7`.
+TalusDB stores the body of each row as a **template id plus its variables**
+(the approach of Uber/YScope's CLP), instead of raw text.
+
+**Extraction (at write time).** A streaming template miner in the style of
+Drain, with a fixed-depth prefix tree keyed on token count and leading tokens,
+matches each line to a template in O(tokens). Tokens that look like numbers,
+hex ids, UUIDs, IPs, timestamps or paths become variables; the rest is the
+template text. The tree and template table use preallocated arenas, so
+matching does not allocate. New templates are added to a per-database template
+dictionary stored in the manifest.
+
+**Storage.** A block stores, instead of the raw body column:
+
+- `template_id` column (dictionary-encoded, bit-packed: usually 1–2 bytes/row,
+  often less after run-length),
+- numeric variables as integer columns (delta + bit-packing),
+- other variables (ids, IPs, paths) as dictionary or string columns,
+- lines that match no template (or exceed limits) as raw text, zstd as before.
+
+Reconstruction is exact: `template + variables` gives back the original bytes,
+checked by property tests on every encoder change. If a line can't be
+reproduced exactly (unusual whitespace, encodings), it is stored raw.
+
+**Search on templates.** A text query is first run against the template
+dictionary (thousands of entries, not billions of rows):
+
+- `"logged in"` matches a handful of templates → the query becomes
+  `template_id in (…)`, an integer filter on the encoded column (8.4), with no
+  text decompression.
+- `"10.0.0.7"` matches variable values → checked against the variable columns'
+  dictionaries and filters.
+- Only rows that need both are reconstructed.
+
+**When it runs.** Template encoding happens during the final merge (cold tier),
+so the hot ingest path stays as cheap as possible; the hot tier keeps raw
+bodies with LZ4. Templates can also be applied at flush with
+`Options::templates_at_flush(true)` for maximum storage savings.
+
+**Expected effect** (to be measured on the Loghub corpora in the benchmark
+suite): a further 2–3x smaller than zstd with dictionaries on typical
+application logs, and text searches that mostly never decompress the body.
+
 ---
 
 ## 8. Search and filtering
@@ -494,7 +560,7 @@ Supported filter terms:
 | Range | `latency_ms >= 250`, `status in 500..599` | min / max |
 | Exists / missing | `exists(user_id)` | column presence per block |
 | Prefix | `path ^= "/api/v2"` | min / max on string, dictionary |
-| Contains token | `body ~ "timeout"`, `message ~ "req-8f3a"` | token filter |
+| Contains token | `body ~ "timeout"`, `message ~ "req-8f3a"` | template dictionary (7.5), then token filter |
 | Substring / regex | `body =~ "conn.*refused"` | none (scan), but runs after every other term has cut the rows down; literal parts of the regex are pulled out and checked against the token filter first |
 | Severity, source | `level >= warn`, `source = "api-7/nginx"` | severity mask, source set |
 | Combinators | `and`, `or`, `not`, parentheses | each branch pruned on its own |
@@ -562,10 +628,50 @@ rows:
   rows does not allocate per row or per block.
 - Summaries add an estimated 2–5% to storage with the default settings, mostly
   from token filters and `Id` fields. Each can be turned off per field.
-- Queries run on the [looma](https://github.com/gsoultan/looma) pool (14.1).
+- Queries run on the [looma](https://github.com/gsoultan/looma) pool (16.1).
   A large query is split by partition and blocks are evaluated in parallel with
   `par_iter` / `fold`; results merge in time order. `find_any` and a
   `CancelToken` stop all threads as soon as a `limit` is reached.
+
+### 8.7 Date and time filtering
+
+Time is the most common filter, so it gets the fastest path in the engine. A
+date filter never scans rows to find where a range starts.
+
+**How a time range is found, step by step**
+
+| Step | Structure | Cost |
+|---|---|---|
+| 1. Files in range | In-memory list of files sorted by `min_ts`, plus an interval tree for overlapping (late-data) files | Binary search, < 1 µs even with 100k files |
+| 2. Blocks in range | Block index in each file footer (min / max ts per block), cached in memory | Binary search |
+| 3. First row in a block | The `ts` column is sorted and stored in frames of 128; each block header keeps the first timestamp of every frame | Binary search over frame heads, then decode one 128-value frame |
+| 4. Rows in the middle | Every row between the first and last matching row is in range | No per-row time check at all |
+
+So a range query touches only the two edge frames to find its bounds. Rows in
+between are returned without comparing timestamps, and blocks fully inside the
+range skip time decoding entirely when the query does not return `ts`.
+
+**Time filter features**
+
+- **Absolute and relative ranges:** `2026-12-01..2026-12-08`, `last 15m`,
+  `today`, `yesterday`, `this week`. Relative ranges resolve once per query.
+- **Time zones:** dates in the text syntax are read in a configured or
+  per-query time zone (IANA names, DST-aware) and converted to UTC nanoseconds
+  once, at compile time. Storage is always UTC.
+- **Calendar filters:** `hour in 9..17`, `weekday in (mon..fri)`,
+  `day_of_month = 1`. These are converted into a list of UTC intervals for the
+  query's range (for example, business hours over 30 days becomes 22 intervals),
+  and each interval uses the fast path above. No per-row date math.
+- **Multiple ranges in one query:** `(t1..t2) or (t3..t4)` runs as a merged
+  interval list in one pass.
+- **Nanosecond precision**, with second / millisecond / microsecond input
+  accepted and normalized at write time.
+
+**Time histograms without decoding.** Each block stores a small count-per-minute
+array (at most 1 entry per minute the block covers, bit-packed). A histogram
+query (`| histogram 1m` or coarser) over blocks with no other filter is answered
+from these arrays alone, which is how the "logs over time" chart above a log
+viewer stays instant over months of data.
 
 ---
 
@@ -594,7 +700,7 @@ rows:
   are reference counted handles into the slabs, so cache hits do not allocate.
 - Readahead: sequential scans issue the next block read while the current block
   is decoded (`posix_fadvise`, or io_uring through kinetio behind the `uring`
-  feature, 14.1).
+  feature, 16.1).
 
 ### Reverse scans
 
@@ -737,7 +843,119 @@ with explicit limits instead of growing memory until the process dies:
 
 ---
 
-## 12. Manifest and recovery
+## 12. Latency: as close to zero as hardware allows
+
+Nothing has literally zero latency: an NVMe flush takes tens of microseconds
+and light needs time to cross a network. "Zero latency" in TalusDB means three
+concrete things: writes return in microseconds, new logs are searchable the
+moment they are written, and the **worst case** stays close to the typical case
+(no pauses, no spikes, no stalls).
+
+### 12.1 Targets
+
+| Operation | p50 target | p99.9 target |
+|---|---|---|
+| `write` at `Durability::None` / `Process` (batch of 1,000) | < 5 µs | < 50 µs |
+| `write` at `GroupCommit` on NVMe | < 50 µs | < 1 ms |
+| Time from `write` returning to the row being visible in search (freshness) | 0 (same call) | 0 |
+| "Last 100 errors for service X" | < 1 ms | < 10 ms |
+| Field filter over 1 hour | < 10 ms | < 50 ms |
+| Trace-id lookup over 1 year | < 100 ms | < 1 s |
+
+As with all numbers here, these are targets for the benchmark suite (section 15).
+
+### 12.2 Zero freshness delay
+
+Many log systems batch data for seconds before it can be searched (Elasticsearch
+refresh interval, Loki chunk flush). In TalusDB a record is searchable as soon
+as `write` returns: the arena (5.3) is append-only, readers see rows up to a
+published row count stored with release ordering, so a reader never waits for
+a writer and never sees a half-written row. No refresh interval exists.
+
+### 12.3 Removing latency spikes
+
+Tail latency comes from a few known causes. Each one is designed out:
+
+| Cause of spikes | How TalusDB avoids it |
+|---|---|
+| Garbage collection pauses | Rust has no GC |
+| Allocator locks and page faults on `malloc` | Zero allocation on hot paths (section 10) |
+| Page faults on first touch of new memory | Arenas and caches are pre-faulted at open (`MAP_POPULATE` / touching each page); optional `mlock` and huge pages so they are never swapped or split |
+| Compaction stealing CPU and disk from writes (the classic RocksDB "write stall") | Time-window compaction writes ~2x (6.2); compaction runs on its own looma thread budget at low I/O priority (`ioprio` idle/best-effort) and is rate-limited; flush always wins over compaction |
+| Flush blocking writers | Writers switch to a fresh pre-allocated arena in one pointer swap; flush runs on another thread |
+| fsync stalls | Group commit with adaptive batching; WAL segments preallocated so fsync touches no filesystem metadata; WAL on its own device optionally |
+| Lock convoys | No global lock; single-writer shards; readers use RCU manifest snapshots (11.5) |
+| False sharing between cores | Per-core data is cache-line padded (`#[repr(align(128))]`) |
+| OS scheduler moving threads | Shard and kinetio threads pinned to cores; background threads pinned to separate cores when configured |
+| Large queries starving small ones | looma thread budgets per query; `limit` queries stop early; each query has a deadline |
+| Reading cold data from disk | Block cache, readahead, and the newest data (the most queried) kept in memory and in the page cache |
+| Retention and deletion | Deleting files is O(1) and done off the write path |
+
+### 12.4 Measuring it honestly
+
+- Latency benchmarks record every operation into an HdrHistogram and report
+  p50 / p99 / p99.9 / p99.99 / max, not averages.
+- Open-loop load (fixed arrival rate) is used so results are not hidden by
+  coordinated omission.
+- The soak test (11.6) fails if p99.9 grows over 24 hours or any single stall
+  exceeds the configured limit.
+
+---
+
+## 13. Use cases and extensions: metrics, SIEM, IoT
+
+The core engine (sections 3–12) is a time-series store for log events. Three
+neighbouring use cases need only a few additions on top of it. They share
+building blocks, so they are designed together and built after the core
+(section 17).
+
+### 13.1 Shared building blocks
+
+| Extension | Used by | Design |
+|---|---|---|
+| **Numeric series type** | Metrics, IoT | A record kind with `(ts, series_id, f64 or i64)` and no body. Floats use Gorilla XOR encoding, integers delta-of-delta + bit-packing; regular intervals cost ~1–2 bytes per point. Series are identified by an interned `series_id` (metric name + sorted labels). Query functions: `rate`, `avg / min / max / sum over <window>`, `last`, downsampling. |
+| **High-cardinality entity index** | SIEM (users, hosts, IPs), IoT (devices) | Interned ids scale to tens of millions using a sharded on-disk registry (key → u32/u64) with an in-memory hash for hot ids. A per-file fuse filter of entity ids (like `Id` fields, 8.2) makes "all data for device X / user Y" open only the files that contain it. |
+| **Latest-value table** | IoT, metrics, SIEM (asset state) | An in-memory map `entity → (ts, row pointer, selected fields)` updated on write with a fixed-size open-addressing table (no allocation per update). Persisted at flush. "Current state of all devices" is one table scan, no data scan. |
+| **Standing queries (rules)** | SIEM detections, IoT alerts, metric alerts | Compiled filters evaluated against each write batch as it lands in the arena, using the same vectorized evaluator (8.4). Windowed counters (`count > N in 5m by key`) are fixed-size ring buffers per key. Matches go to a callback or an alert stream. No re-scanning of stored data. |
+| **Late and offline data** | IoT, SIEM (agents that reconnect) | Every record keeps event time (`ts`) and arrival time. Data older than the active window is written as separate "late" files and merged lazily, so a device uploading a day of backlog never forces rewrites of existing files. |
+| **IP and CIDR types** | SIEM, IoT networking | IPv4/IPv6 stored as fixed-width integers with min / max per block; `src_ip in 10.0.0.0/8` is a range check. Large indicator lists (millions of IPs, hashes, domains) are compiled into one fuse filter plus a sorted array, checked per block before per row. |
+
+### 13.2 Metrics
+
+- Logs and metrics in one engine: a metric can come from outside (Prometheus
+  remote-write style in the server) or from log rollups (6.4).
+- Storage target: ~1–2 bytes per sample for regular series.
+- Retention classes apply: for example raw samples 15 days, 1-minute rollups 1
+  year.
+
+### 13.3 SIEM
+
+| Need | Design |
+|---|---|
+| Tamper evidence | Each block stores the hash (BLAKE3) of the previous block in the same file; each file footer stores its root hash; the manifest records file hashes in a hash chain and is signed (Ed25519) at each snapshot. `db.verify()` proves no record was changed, removed or reordered. Hashes can be exported to an external notary. |
+| Write-once mode | `Options::worm(true)` refuses `drop_range`, `drop_class` and field deletes until retention expires; retention is the only path that removes data, and each removal is recorded in the manifest chain. |
+| Encryption at rest | Per-file data keys (AES-256-GCM or ChaCha20-Poly1305) wrapped by a master key from a pluggable key provider; blocks are encrypted after compression; key rotation re-wraps keys without rewriting data. |
+| Detections | Standing queries (13.1), including sequence rules: `A then B by user within 10m` compiles to a small per-key state machine with fixed memory and timeouts. |
+| Threat-intel matching | Indicator lists via the IP/CIDR and fuse-filter design (13.1), applied at ingest (tag matching events) and at query time (search history for new indicators). |
+| Schemas | Field-name mapping profiles for ECS and OCSF at write time, so existing shippers and detection content work. |
+| Access control, tenancy, search audit | In `talus-server`: tenants map to separate databases or retention classes; every query is itself logged to an audit class. |
+
+### 13.4 IoT
+
+| Need | Design |
+|---|---|
+| Sensor readings | Numeric series type (13.1) |
+| Millions of devices | Entity index and latest-value table (13.1) |
+| Offline devices and backlog | Event time vs arrival time, late files (13.1) |
+| Edge devices with little RAM | `Options::small()`: one shard, 1–4 MiB arenas, small block cache, no looma pool (single thread). Target: < 32 MiB RSS. |
+| Flash wear | Low write amplification (~2x), large sequential writes, WAL segment reuse, optional "no WAL" mode when the device can re-send |
+| Power cuts | WAL checksums and torn-tail recovery (section 14) |
+| Edge-to-cloud sync | Files are immutable, so a gateway uploads finished files as-is and the cloud database **adopts** them with one manifest edit (after checksum and hash verification). No decode / re-encode, minimal bandwidth because files are already compressed. |
+| CPU targets | ARMv8 (NEON, CRC32 instructions) and x86-64 are both first-class |
+
+---
+
+## 14. Manifest and recovery
 
 - `MANIFEST-<n>`: an append-only log of edits (`AddFile`, `RemoveFile`,
   `AddPartition`, `DropPartition`, `RegisterSource`, `WalSegmentFlushed`),
@@ -756,7 +974,7 @@ dominated by reading it, well under a second.
 
 ---
 
-## 13. Benchmarks and how the targets are checked
+## 15. Benchmarks and how the targets are checked
 
 A `talus-bench` binary and `criterion` micro-benchmarks:
 
@@ -771,13 +989,14 @@ A `talus-bench` binary and `criterion` micro-benchmarks:
 | `aggregate` | `count by host` and `histogram 1m` over 1 day |
 | `compression` | bytes/record on real corpora (nginx, JSON app logs, syslog, k8s) |
 | `alloc` | allocation count per record (must be 0) |
+| `latency` | p50 / p99.9 / max of writes and queries under open-loop load, with compaction and retention running |
 
 Data sets: synthetic generators with realistic templates plus public log
 corpora (for example the Loghub collection) for compression numbers.
 
 ---
 
-## 14. Crates and project layout
+## 16. Crates and project layout
 
 ```text
 talusdb/
@@ -786,16 +1005,18 @@ talusdb/
     talus/            public API: Talus, Options, WriteBatch, Query, Iter
     talus-format/     block and SST encode/decode, bit-packing, filters
     talus-wal/        segmented WAL, group commit
+    talus-env/        Env trait: real I/O and simulated I/O with fault injection
+    talus-testkit/    counting allocator, reference model for tests
     talus-bench/      benchmark binary and data generators
     talus-server/     (later) HTTP / gRPC ingest and query server on kinetio
-  docs/DESIGN.md
+  docs/DESIGN.md, docs/ARCHITECTURE.md
 ```
 
 Planned dependencies (kept small on purpose): `zstd`, `lz4_flex`, `crc32c`,
 `xorf` (binary fuse filters), `memmap2`, `parking_lot`, `thiserror`; dev:
 `criterion`, `proptest`, `tempfile`. No Tokio.
 
-### 14.1 kinetio and looma
+### 16.1 kinetio and looma
 
 Two in-house crates fit TalusDB's goals because both are zero-allocation on
 their hot paths, have no dependencies, and were built for low CPU:
@@ -811,7 +1032,7 @@ inside TalusDB.
 
 ---
 
-## 15. Build order
+## 17. Build order
 
 0. Test foundations first: the `Env` trait and simulated I/O, no-panic lints,
    allocation-counting allocator, fuzz targets set up in CI.
@@ -822,16 +1043,20 @@ inside TalusDB.
    write → read path, plus the zero-allocation test.
 4. Manifest, partitions, retention (time, size, classes), recovery; crash tests that kill the process
    at random points and check no acknowledged record is lost.
-5. Time-window compaction and the cold-tier codec with trained dictionaries.
+5. Time-window compaction, the cold-tier codec with trained dictionaries, and
+   log templates (7.5).
 6. Field columns, filters (field, source, token), the query compiler and
    vectorized evaluation, reverse scans, block cache.
 7. Aggregations (count, count by, histogram, top N) and the text query syntax.
-8. Benchmarks at the 1B and 10B record scale; tune block size, arena size,
+8. Extensions (section 13): numeric series, entity index and latest-value
+   table, standing queries, then SIEM (hash chain, WORM, encryption) and IoT
+   (small mode, file adoption for sync).
+9. Benchmarks at the 1B and 10B record scale; tune block size, arena size,
    compression levels.
 
 ---
 
-## 16. Open questions
+## 18. Open questions
 
 - **Text query syntax:** the syntax in 8.3 is a proposal. Alternatives are a
   LogQL-like or SQL-like syntax for familiarity.
