@@ -62,6 +62,13 @@ pub struct Options {
     pub compaction_max_small_files: usize,
     /// Compression for compacted (older) data. Default zstd level 3.
     pub compaction_codec: Codec,
+    /// Store log lines as templates plus one column per variable (DESIGN.md
+    /// 7.5) once their newest row is older than this; compaction rewrites
+    /// files as they age past it. Lines come back byte for byte. Templated
+    /// files are about 30% smaller but slower to scan in full, so recent
+    /// data, which most queries read, stays plain. `None` never uses
+    /// templates; `Some(Duration::ZERO)` always does. Default 1 day.
+    pub templates_after: Option<Duration>,
     /// Compact in a background thread after flushes. If false, compaction
     /// runs only when [`Talus::compact`] is called. Default true.
     pub background_compaction: bool,
@@ -85,6 +92,7 @@ impl Default for Options {
             compaction_target_bytes: 256 << 20,
             compaction_max_small_files: 32,
             compaction_codec: Codec::Zstd(3),
+            templates_after: Some(Duration::from_secs(24 * 3600)),
             background_compaction: true,
         }
     }
@@ -589,6 +597,16 @@ impl<E: Env> Inner<E> {
             return Ok(false);
         }
         let mut scratch = lock(&self.compact_lock);
+        // Data whose newest row is older than `templates_after` belongs to the
+        // cold tier and is stored as log templates.
+        let now = self.env.now_nanos();
+        let cold = |f: &DataFile<E>| match self.opts.templates_after {
+            None => false,
+            Some(age) if age.is_zero() => true,
+            Some(age) => {
+                f.meta.max_ts < now.saturating_sub(u64::try_from(age.as_nanos()).unwrap_or(u64::MAX))
+            }
+        };
         let inputs: Vec<Arc<DataFile<E>>> = {
             let files = lock(&self.files);
             let infos: Vec<FileInfo> = files
@@ -596,11 +614,26 @@ impl<E: Env> Inner<E> {
                 .map(|f| FileInfo { no: f.no, min_ts: f.meta.min_ts, max_ts: f.meta.max_ts, bytes: f.bytes })
                 .collect();
             let chosen = compact::pick(&infos, target, self.opts.compaction_max_small_files);
-            chosen.iter().filter_map(|no| files.iter().find(|f| f.no == *no).cloned()).collect()
+            let mut inputs: Vec<Arc<DataFile<E>>> =
+                chosen.iter().filter_map(|no| files.iter().find(|f| f.no == *no).cloned()).collect();
+            if inputs.len() < 2 {
+                // Nothing to merge: rewrite the oldest file that has aged into
+                // the cold tier but was written plain. Each file is rewritten
+                // this way at most once (the output is marked cold).
+                inputs = files
+                    .iter()
+                    .filter(|f| !f.meta.cold && cold(f))
+                    .min_by_key(|f| (f.meta.min_ts, f.no))
+                    .cloned()
+                    .into_iter()
+                    .collect();
+            }
+            inputs
         };
-        if inputs.len() < 2 {
+        if inputs.is_empty() {
             return Ok(false);
         }
+        let templates = inputs.iter().all(|f| cold(f));
         let mut nos: Vec<u64> = inputs.iter().map(|f| f.no).collect();
         nos.sort_unstable();
         let no = self.next_file.fetch_add(1, Ordering::Relaxed);
@@ -613,6 +646,7 @@ impl<E: Env> Inner<E> {
                 &inputs,
                 EnvWriter::new(&f, &mut buf),
                 self.opts.compaction_codec,
+                templates,
                 self.opts.block_rows,
                 no,
                 &mut scratch,

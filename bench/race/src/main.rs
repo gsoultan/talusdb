@@ -174,6 +174,15 @@ fn run_talus(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
     if sync_mode() {
         opts.durability = talus::Durability::Synced;
     }
+    // The data set's timestamps are from 2025. Shift them so the newest row
+    // is "now": the race measures recent data, which stays out of the cold
+    // (log template) tier. RACE_COLD=1 measures the cold tier instead.
+    let cold = std::env::var_os("RACE_COLD").is_some();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+    let shift = if cold { 0 } else { now.saturating_sub(rows.last().unwrap().ts) };
+    if cold {
+        opts.templates_after = Some(std::time::Duration::ZERO);
+    }
     let db = Talus::open_with(talus::RealEnv::new(), dir, opts).unwrap();
     let batches: Vec<&[RowRef<'_>]> = rows.chunks(BATCH).collect();
     let (ingest_s, ingest_cpu) = ingest(batches.len(), threads, |i| {
@@ -182,7 +191,7 @@ fn run_talus(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
             let mut b = b.borrow_mut();
             b.clear();
             for r in batches[i] {
-                b.push(r.ts, r.source, r.severity, r.body).unwrap();
+                b.push(r.ts + shift, r.source, r.severity, r.body).unwrap();
             }
             db.write(&b).unwrap();
         });
@@ -209,11 +218,11 @@ fn run_talus(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
         .unwrap();
         (n, sum)
     };
-    let s1 = best(|| scan(Query::range(q.narrow.0, q.narrow.1)));
-    let s2 = best(|| scan(Query::range(q.source.0, q.source.1).source(&q.source.2)));
+    let s1 = best(|| scan(Query::range(q.narrow.0 + shift, q.narrow.1 + shift)));
+    let s2 = best(|| scan(Query::range(q.source.0 + shift, q.source.1 + shift).source(&q.source.2)));
     let s3 = best(|| scan(Query::all()));
     report(
-        "talusdb",
+        if cold { "talusdb-cold" } else { "talusdb" },
         threads,
         rows.len(),
         raw,

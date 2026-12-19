@@ -435,3 +435,77 @@ fn compaction_and_retention_never_resurrect_rows() {
         assert_eq!(count(&db), left);
     }
 }
+
+#[test]
+fn templates_shrink_compacted_files_and_keep_lines_exact() {
+    let rows = gen_rows(21, 8000);
+    let mut sizes = Vec::new();
+    for templates in [false, true] {
+        let env = SimEnv::new(21);
+        let o = Options {
+            templates_after: if templates { Some(std::time::Duration::ZERO) } else { None },
+            background_compaction: false,
+            block_rows: 4096,
+            ..compacting(2, 1 << 30)
+        };
+        let db = Talus::open_with(env.clone(), &dir(), o).unwrap();
+        write_all(&db, &rows, 400);
+        db.flush().unwrap();
+        assert!(db.compact().unwrap() > 0);
+        sizes.push(db.stats().file_bytes);
+        let got = collect(&db, &Query::all());
+        assert_time_order(&got);
+        assert_eq!(sorted(got), sorted(rows.clone()));
+        // Filtered scans rebuild only the rows they return.
+        let (lo, hi) = (rows[2000].0, rows[2600].0);
+        let want: Vec<Rec> =
+            rows.iter().filter(|r| r.0 >= lo && r.0 < hi && r.1 == b"svc-3").cloned().collect();
+        assert!(!want.is_empty());
+        assert_eq!(sorted(collect(&db, &Query::range(lo, hi).source(b"svc-3"))), sorted(want));
+        let want: Vec<Rec> = rows.iter().filter(|r| r.0 >= lo && r.0 < hi).cloned().collect();
+        assert_eq!(sorted(collect(&db, &Query::range(lo, hi))), sorted(want));
+        db.close().unwrap();
+        // And again after reopening, read back from disk.
+        let db = Talus::open_with(env, &dir(), o).unwrap();
+        assert_eq!(sorted(collect(&db, &Query::all())), sorted(rows.clone()));
+    }
+    assert!(sizes[1] * 4 < sizes[0] * 3, "templates {} vs plain {}", sizes[1], sizes[0]);
+}
+
+#[test]
+fn files_switch_to_templates_once_their_data_is_old() {
+    use talus::Env;
+    let day = 24 * 3600 * 1_000_000_000u64;
+    let rows = gen_rows(22, 8000);
+    let newest = rows.iter().map(|r| r.0).max().unwrap();
+    let env = SimEnv::new(22);
+    let now = env.now_nanos();
+    if now < newest + 3600 * 1_000_000_000 {
+        env.advance(newest + 3600 * 1_000_000_000 - now);
+    }
+    let o = Options {
+        templates_after: Some(std::time::Duration::from_secs(24 * 3600)),
+        background_compaction: false,
+        block_rows: 4096,
+        ..compacting(2, 1 << 30)
+    };
+    let db = Talus::open_with(env.clone(), &dir(), o).unwrap();
+    write_all(&db, &rows, 400);
+    db.flush().unwrap();
+    db.compact().unwrap();
+    let recent = db.stats();
+    // Nothing left to do while the data is recent.
+    assert_eq!(db.compact().unwrap(), 0);
+
+    env.advance(2 * day);
+    let n = db.compact().unwrap();
+    let old = db.stats();
+    assert_eq!(n, recent.files, "each file rewritten once: {recent:?} {old:?}");
+    assert!(old.file_bytes * 4 < recent.file_bytes * 3, "{recent:?} {old:?}");
+    assert_eq!(db.compact().unwrap(), 0, "cold files are not rewritten again");
+    assert_eq!(sorted(collect(&db, &Query::all())), sorted(rows.clone()));
+    db.close().unwrap();
+    let db = Talus::open_with(env, &dir(), o).unwrap();
+    assert_eq!(db.compact().unwrap(), 0, "the cold mark survives reopening");
+    assert_eq!(sorted(collect(&db, &Query::all())), sorted(rows));
+}

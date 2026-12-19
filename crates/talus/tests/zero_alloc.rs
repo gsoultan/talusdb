@@ -60,5 +60,23 @@ fn writes_and_scans_do_not_allocate() {
     assert!(st.rows > 50_000 && st.memory_rows > 0, "{st:?}");
     assert_eq!(allocs, 0, "repeated scan allocated");
     drop(db);
+
+    // Compacted files store bodies as templates; rebuilding lines while
+    // scanning them must not allocate either.
+    let opts = Options {
+        compaction_target_bytes: 1 << 30,
+        compaction_max_small_files: 2,
+        background_compaction: false,
+        ..opts
+    };
+    let db = Talus::open_with(RealEnv::new(), &dir, opts).unwrap();
+    db.flush().unwrap();
+    assert!(db.compact().unwrap() > 0);
+    let mut s = db.scanner();
+    db.scan(&q, &mut s, |_| true).unwrap();
+    let (st, allocs) = ALLOC.count(|| db.scan(&q, &mut s, |_| true).unwrap());
+    assert!(st.rows > 50_000, "{st:?}");
+    assert_eq!(allocs, 0, "repeated scan of compacted files allocated");
+    drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }

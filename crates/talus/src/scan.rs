@@ -184,12 +184,14 @@ impl FileCursor {
                 return Ok(None);
             }
             file.read_block(self.next_block, &mut self.buf)?;
-            self.block.decode(&self.buf, Columns::ALL, codecs)?;
+            self.block.decode(&self.buf, Columns::NO_BODY, codecs)?;
             *blocks += 1;
             self.next_block += 1;
             let ts = self.block.timestamps();
             self.pos = ts.partition_point(|&t| t < q.start);
             self.stop = ts.partition_point(|&t| t < q.end);
+            // Bodies only for the rows this query returns.
+            self.block.decode_bodies(&self.buf, self.pos..self.stop, self.source, codecs)?;
         }
     }
 }

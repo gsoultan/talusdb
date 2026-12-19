@@ -34,3 +34,10 @@ path = "fuzz_targets/block_round_trip.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "template_decode"
+path = "fuzz_targets/template_decode.rs"
+test = false
+doc = false
+bench = false
