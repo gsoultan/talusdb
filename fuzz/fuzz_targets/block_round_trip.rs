@@ -21,6 +21,8 @@ fuzz_target!(|data: &[u8]| {
         .collect();
     rows.sort_by_key(|r| r.0);
     let mut b = BlockBuilder::new();
+    // Bit 1 of the first byte stores bodies as log templates.
+    b.set_templates(data.first().is_some_and(|b| b & 2 == 2));
     for r in &rows {
         b.push(r.0, r.1, r.2, r.3).unwrap();
     }

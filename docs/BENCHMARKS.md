@@ -73,8 +73,32 @@ that must be compacted; TalusDB's per-shard buffers are sorted once at flush.
 | Pebble | 467 to 486 MB | 47 to 49 B |
 
 TalusDB stores 41% less, from columnar blocks, delta-of-delta timestamps and
-interned sources, with the same LZ4 codec as RocksDB. The zstd tier
-(measured at 18 B/row in the format benchmark) is not used here yet.
+interned sources, with the same LZ4 codec as RocksDB.
+
+### After compaction (step 5a)
+
+Step 5a added compaction: small LZ4 files from flushes are merged in the
+background into large zstd files. The race now calls `compact()` after the
+final flush and counts its time and CPU, the way RocksDB and Pebble count
+the compaction they run during ingest. Same 10 M rows, two rounds each, raw
+output in [step5a-compacted.jsonl](../bench/race/results/step5a-compacted.jsonl):
+
+| | 1 writer | 4 writers |
+|---|---|---|
+| Ingest | 5.4 to 5.7 M rows/s | 11.9 to 12.7 M rows/s |
+| Compaction after ingest | 1.95 s | 2.3 s |
+| Total CPU (ingest, flush, compaction) | 4.7 to 4.9 s | 5.1 to 5.4 s |
+| Data files | 195 MB, **19.6 B/row** | 196 MB, 19.6 B/row |
+| Narrow / source / full scan | 6.0 ms / 49 ms / 0.50 s | 6.1 ms / 51 to 53 ms / 0.51 to 0.54 s |
+
+Against RocksDB and Pebble (tables above): 2.4x less disk than either
+(19.6 against 46 to 49 B/row), still 2 to 8x faster ingest, still 1.6 to 3.5x
+less CPU with compaction included, and scans as before (the full scan is
+about 10% slower than on LZ4 files because zstd decodes more slowly).
+
+Step 5b targets a further large cut in storage: log templates, a column per
+template variable, cold blocks grouped by source and template, and an
+encoding chosen per column.
 
 ### Scans
 
@@ -84,12 +108,74 @@ interned sources, with the same LZ4 codec as RocksDB. The zstd tier
 | RocksDB | 11.6 to 12.4 ms | 206 to 223 ms | 2.0 to 2.4 s |
 | Pebble | 15.4 to 18.1 ms | 154 to 196 ms | 1.6 to 1.8 s |
 
+### Log templates (step 5b)
+
+Step 5b stores log lines in the cold tier as **templates plus one column per
+variable**: `user 42 took 130ms` becomes the template `user <num> took
+<num>ms` and two numbers, and the numbers of each template slot are stored
+together and compressed (DESIGN.md 7.5). Lines come back byte for byte.
+
+Templated files are smaller but slower to scan in full, because each line
+is rebuilt. So templates apply only to data older than a day
+(`Options::templates_after`): recent data, which most queries read, stays
+in plain zstd files. Filtered scans rebuild only the rows they return.
+
+All four engines were rerun in the same session (one round each; the
+machine was slower than for the tables above, so compare within this table).
+"TalusDB, cold" is the same data with every file in the template tier
+(`RACE_COLD=1`), which is what data older than a day looks like. Raw
+output in [step5b-templates.jsonl](../bench/race/results/step5b-templates.jsonl).
+
+| Engine | Ingest 1 / 4 writers | Total CPU 1 / 4 writers | Disk per row | Narrow / source / full scan (1 writer) |
+|---|---|---|---|---|
+| **TalusDB, recent data** | **5.0 / 9.7 M rows/s** | **5.8 / 6.3 s** | 19.6 B | **7.5 ms / 67 ms / 0.69 s** |
+| **TalusDB, cold tier** | 4.2 / 9.7 M rows/s | 11.6 / 9.2 s | **11.0 B** | 15.5 ms / 46 ms / 1.6 s |
+| RocksDB | 2.4 / 1.6 M rows/s | 7.6 / 17.4 s | 46 to 48 B | 15.6 ms / 248 ms / 2.3 s |
+| Pebble | 2.3 / 2.0 M rows/s | 7.1 / 14.6 s | 47 to 49 B | 18.5 ms / 177 ms / 1.8 s |
+
+- Cold-tier data takes **4.2 to 4.4x less disk** than RocksDB and Pebble
+  (11.0 against 46 to 49 bytes per row) and 44% less than TalusDB's plain
+  zstd files.
+- Scans of cold data stay ahead of both on source and full scans, and tie
+  RocksDB on the 1% time-range scan.
+- The cold run's CPU is high because every compaction in it templates its
+  output, including repeated merges of small files. With the default, each
+  row is templated once, when its file ages past a day.
+
+**Real logs.** On the 2,000-line samples of all 16 Loghub data sets
+([logpai/loghub](https://github.com/logpai/loghub)), each set stored as one
+block (`cargo run --release -p talus-format --example loghub -- *.log`):
+
+| Set | Raw | zstd 3 | Templates + zstd 3 | Smaller by |
+|---|---|---|---|---|
+| Spark | 194 KB | 15.9 KB (12.2x) | 6.1 KB (31.9x) | 2.60x |
+| Apache | 169 KB | 12.4 KB (13.7x) | 5.5 KB (31.0x) | 2.27x |
+| HealthApp | 185 KB | 21.1 KB (8.8x) | 9.9 KB (18.7x) | 2.12x |
+| Thunderbird | 323 KB | 32.7 KB (9.9x) | 16.5 KB (19.6x) | 1.98x |
+| OpenSSH | 223 KB | 18.6 KB (12.0x) | 10.4 KB (21.4x) | 1.78x |
+| Zookeeper | 278 KB | 25.8 KB (10.8x) | 14.8 KB (18.8x) | 1.75x |
+| Hadoop | 383 KB | 19.5 KB (19.7x) | 11.3 KB (33.9x) | 1.73x |
+| Windows | 283 KB | 14.2 KB (20.0x) | 8.3 KB (34.2x) | 1.71x |
+| HPC | 149 KB | 29.4 KB (5.1x) | 17.4 KB (8.6x) | 1.69x |
+| HDFS | 286 KB | 56.0 KB (5.1x) | 35.7 KB (8.0x) | 1.57x |
+| Linux | 214 KB | 16.7 KB (12.8x) | 11.4 KB (18.8x) | 1.47x |
+| Android | 277 KB | 24.1 KB (11.5x) | 18.4 KB (15.1x) | 1.31x |
+| BGL | 315 KB | 63.8 KB (4.9x) | 49.6 KB (6.4x) | 1.29x |
+| OpenStack | 593 KB | 53.4 KB (11.1x) | 47.8 KB (12.4x) | 1.12x |
+| Proxifier | 235 KB | 27.1 KB (8.7x) | 25.5 KB (9.2x) | 1.06x |
+| Mac | 317 KB | 47.9 KB (6.6x) | 47.6 KB (6.7x) | 1.01x |
+| **All 16** | 4.43 MB | 478 KB (9.3x) | **336 KB (13.2x)** | **1.42x** |
+
+The last three gain little because their variable parts are words
+(host names, process names) rather than numbers; word-level variables
+(Drain-style clustering) are the next step there. These samples are small;
+the full Loghub sets come with step 9.
+
 ## Caveats (read these)
 
-- **No compaction in TalusDB yet** (step 5). RocksDB and Pebble ran their
-  compactions during these runs, and that work is part of their cost.
-  TalusDB's planned time-window compaction is designed for about 2x write
-  amplification, so its CPU numbers will rise somewhat when it lands.
+- **Compaction.** The first tables are from before step 5a, when TalusDB
+  had no compaction. The "after compaction" table includes it; RocksDB and
+  Pebble include theirs in every table.
 - **No indexes yet on either side.** The source query scans the time range
   and filters in all three engines. TalusDB's planned filters (8.x) should
   make it much faster; a key-value store would need a second index.

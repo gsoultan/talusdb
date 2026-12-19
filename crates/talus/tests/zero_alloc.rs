@@ -11,7 +11,9 @@ static ALLOC: CountingAllocator = CountingAllocator::new();
 fn writes_and_scans_do_not_allocate() {
     let dir = std::env::temp_dir().join(format!("talus-zero-alloc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let opts = Options { shards: 1, buffer_rows: 10_000, ..Options::default() };
+    // The counter sees every thread; background compaction (which reuses its
+    // buffers but is not on the write or scan path) is off here.
+    let opts = Options { shards: 1, buffer_rows: 10_000, compaction_target_bytes: 0, ..Options::default() };
     let db = Talus::open_with(RealEnv::new(), &dir, opts).unwrap();
     let mut g = LogGen::new(1, 20);
     let mut body = Vec::new();
@@ -57,6 +59,24 @@ fn writes_and_scans_do_not_allocate() {
     });
     assert!(st.rows > 50_000 && st.memory_rows > 0, "{st:?}");
     assert_eq!(allocs, 0, "repeated scan allocated");
+    drop(db);
+
+    // Compacted files store bodies as templates; rebuilding lines while
+    // scanning them must not allocate either.
+    let opts = Options {
+        compaction_target_bytes: 1 << 30,
+        compaction_max_small_files: 2,
+        background_compaction: false,
+        ..opts
+    };
+    let db = Talus::open_with(RealEnv::new(), &dir, opts).unwrap();
+    db.flush().unwrap();
+    assert!(db.compact().unwrap() > 0);
+    let mut s = db.scanner();
+    db.scan(&q, &mut s, |_| true).unwrap();
+    let (st, allocs) = ALLOC.count(|| db.scan(&q, &mut s, |_| true).unwrap());
+    assert!(st.rows > 50_000, "{st:?}");
+    assert_eq!(allocs, 0, "repeated scan of compacted files allocated");
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }

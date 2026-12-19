@@ -184,12 +184,14 @@ impl FileCursor {
                 return Ok(None);
             }
             file.read_block(self.next_block, &mut self.buf)?;
-            self.block.decode(&self.buf, Columns::ALL, codecs)?;
+            self.block.decode(&self.buf, Columns::NO_BODY, codecs)?;
             *blocks += 1;
             self.next_block += 1;
             let ts = self.block.timestamps();
             self.pos = ts.partition_point(|&t| t < q.start);
             self.stop = ts.partition_point(|&t| t < q.end);
+            // Bodies only for the rows this query returns.
+            self.block.decode_bodies(&self.buf, self.pos..self.stop, self.source, codecs)?;
         }
     }
 }
@@ -217,20 +219,22 @@ impl<E: Env> Talus<E> {
         if q.start >= q.end {
             return Ok(st);
         }
-        // Snapshot: per shard, files and buffers are swapped under one lock,
-        // so every row is seen exactly once.
+        // Snapshot: files and buffers change only while both the file list
+        // and the shard are locked, so every row is seen exactly once.
+        let files = lock(&self.inner.files);
+        for file in files.iter() {
+            if file.meta.max_ts >= q.start && file.meta.min_ts < q.end {
+                s.files.push(Arc::clone(file));
+            }
+        }
         for shard in &self.inner.shards {
             let g = lock(&shard.state);
-            for file in &g.files {
-                if file.meta.max_ts >= q.start && file.meta.min_ts < q.end {
-                    s.files.push(Arc::clone(file));
-                }
-            }
             s.copy_arena(&g.active, q);
             for a in &g.pending {
                 s.copy_arena(a, q);
             }
         }
+        drop(files);
         st.files = s.files.len() as u64;
         st.memory_rows = s.mem.len() as u64;
         s.mem.sort_unstable_by_key(|r| r.ts);

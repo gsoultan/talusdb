@@ -80,6 +80,15 @@ pub fn encode(values: &[u64], out: &mut Vec<u8>) {
     }
 }
 
+/// Bytes [`encode`] would append for `values`, without encoding them.
+pub fn encoded_len(values: &[u64]) -> usize {
+    let (rle, runs) = rle_size(values);
+    if runs <= 1 {
+        return 1 + varint::len_u64(values.first().copied().unwrap_or(0));
+    }
+    1 + rle.min(for_size(values))
+}
+
 /// Appends `values` using the `FOR` encoding regardless of size. Used where
 /// readers need frame-aligned access (timestamps).
 pub fn encode_for(values: &[u64], out: &mut Vec<u8>) {

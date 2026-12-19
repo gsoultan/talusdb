@@ -1,0 +1,954 @@
+//! Log templates (DESIGN.md 7.5): a body column stored as template ids plus
+//! one column per template variable.
+//!
+//! A line is split into literal text and **variables**: maximal runs of
+//! `[0-9a-f]` that contain at least one digit. `user 42 took 130ms from
+//! 10.0.3.7` becomes the template `user <dec> took <dec>ms from
+//! <dec>.<dec>.<dec>.<dec>` and six numbers. Variables are typed:
+//!
+//! * `DEC`: only digits, at most 19: stored as an integer.
+//! * `HEX`: digits and `a-f`, at most 16 characters: stored as an integer.
+//! * `STR`: longer runs: stored as bytes.
+//!
+//! `DEC` and `HEX` values also keep a width: 0 for the plain form (no leading
+//! zeros), or the exact length when the text has leading zeros (`06`), so
+//! every line is rebuilt byte for byte. The width is a column of its own, not
+//! part of the template, so `12:06` and `12:15` share a template. Lines that
+//! contain the placeholder bytes themselves are stored raw.
+//!
+//! Inside a block, the values of each `(template, slot)` pair are stored
+//! together as one column, so the latencies of one message sit next to each
+//! other instead of being mixed with ids and IP addresses (the uSlope layout).
+//! Each integer column is stored either as is or as deltas, whichever is
+//! smaller, and the whole payload is then compressed.
+//!
+//! Payload layout, before compression:
+//!
+//! ```text
+//! templates varint | template lengths: int column | template bytes
+//! template id per row: int column (id == templates means raw)
+//! raw lengths: int column | raw bytes
+//! per template, per slot:
+//!   DEC / HEX: encoding u8 (0 plain, 1 delta) | int column | widths: int column
+//!   STR:       lengths: int column | bytes
+//! ```
+//!
+//! Column layout: `codec u8 | raw_len varint | compressed_len varint | bytes`.
+
+use crate::bytescol::{Codec, Codecs, MAX_RAW_BYTES};
+use crate::cursor::Cursor;
+use crate::error::{Error, Result};
+use crate::intcol;
+use crate::varint;
+
+/// Placeholder byte for a decimal variable.
+pub const PH_DEC: u8 = 0x11;
+/// Placeholder byte for a hexadecimal variable.
+pub const PH_HEX: u8 = 0x12;
+/// Placeholder byte for a byte-string variable.
+pub const PH_STR: u8 = 0x13;
+
+/// Most variables one template may have; longer lines are stored raw.
+pub const MAX_SLOTS: usize = 255;
+
+/// Longest width a `DEC` or `HEX` value may carry.
+const MAX_WIDTH: u64 = 20;
+
+const ENC_PLAIN: u8 = 0;
+const ENC_DELTA: u8 = 1;
+
+const EMPTY: u32 = u32::MAX;
+const NO_WIDTHS: usize = usize::MAX;
+const RAW: u64 = u64::MAX;
+
+#[inline]
+fn is_placeholder(b: u8) -> bool {
+    (PH_DEC..=PH_STR).contains(&b)
+}
+
+const LIT: u8 = 0;
+const HEX_LETTER: u8 = 1;
+const DIGIT: u8 = 2;
+const PLACEHOLDER: u8 = 3;
+
+/// Byte class for the tokenizer.
+#[inline]
+fn class(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => DIGIT,
+        b'a'..=b'f' => HEX_LETTER,
+        PH_DEC..=PH_STR => PLACEHOLDER,
+        _ => LIT,
+    }
+}
+
+/// Splits `line` into a template and its variables. Returns `false` when the
+/// line must be stored raw.
+fn tokenize(
+    line: &[u8],
+    tmpl: &mut Vec<u8>,
+    vals: &mut Vec<u64>,
+    widths: &mut Vec<u8>,
+    strs: &mut Vec<u8>,
+) -> bool {
+    tmpl.clear();
+    let mut slots = 0usize;
+    let mut lit = 0usize; // start of the literal text not yet copied
+    let mut i = 0usize;
+    let n = line.len();
+    while i < n {
+        match class(line.get(i).copied().unwrap_or(0)) {
+            LIT => {
+                i += 1;
+                continue;
+            }
+            PLACEHOLDER => return false,
+            _ => {}
+        }
+        let start = i;
+        let (mut digits, mut letters) = (false, false);
+        while let Some(&c) = line.get(i) {
+            match class(c) {
+                DIGIT => digits = true,
+                HEX_LETTER => letters = true,
+                _ => break,
+            }
+            i += 1;
+        }
+        if !digits {
+            continue;
+        }
+        slots += 1;
+        if slots > MAX_SLOTS {
+            return false;
+        }
+        let run = line.get(start..i).unwrap_or(&[]);
+        tmpl.extend_from_slice(line.get(lit..start).unwrap_or(&[]));
+        lit = i;
+        let width = if run.len() > 1 && run.first() == Some(&b'0') { run.len() as u8 } else { 0 };
+        if !letters && run.len() <= 19 {
+            let v = run.iter().fold(0u64, |v, &c| v * 10 + u64::from(c - b'0'));
+            tmpl.push(PH_DEC);
+            vals.push(v);
+            widths.push(width);
+        } else if run.len() <= 16 {
+            let v = run.iter().fold(0u64, |v, &c| {
+                let d = if c <= b'9' { c - b'0' } else { c - b'a' + 10 };
+                (v << 4) | u64::from(d)
+            });
+            tmpl.push(PH_HEX);
+            vals.push(v);
+            widths.push(width);
+        } else {
+            tmpl.push(PH_STR);
+            vals.push(((strs.len() as u64) << 32) | run.len() as u64);
+            widths.push(0);
+            strs.extend_from_slice(run);
+        }
+    }
+    tmpl.extend_from_slice(line.get(lit..).unwrap_or(&[]));
+    true
+}
+
+/// A fast hash of template bytes, 8 bytes at a time.
+#[inline]
+fn hash(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h = bytes.len() as u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(c);
+        h = (h ^ u64::from_le_bytes(a)).wrapping_mul(K).rotate_left(29);
+    }
+    let mut a = [0u8; 8];
+    for (d, s) in a.iter_mut().zip(chunks.remainder()) {
+        *d = *s;
+    }
+    h = (h ^ u64::from_le_bytes(a)).wrapping_mul(K);
+    h ^ (h >> 32)
+}
+
+#[inline]
+fn zigzag(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+#[inline]
+fn unzigzag(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
+}
+
+/// The kinds of a template's slots, in order. Fails on a malformed template.
+fn for_each_slot(tmpl: &[u8], mut f: impl FnMut(u8) -> Result<()>) -> Result<()> {
+    let mut rest = tmpl;
+    while let Some(i) = rest.iter().position(|&b| is_placeholder(b)) {
+        let (_, tail) = rest.split_at(i);
+        let Some((&kind, tail)) = tail.split_first() else { break };
+        rest = tail;
+        f(kind)?;
+    }
+    Ok(())
+}
+
+/// Encodes body columns as templates. Reuse one: buffers keep their capacity,
+/// so encoding block after block does not allocate after warm-up.
+#[derive(Debug, Default)]
+pub struct TemplateEncoder {
+    /// Template bytes, all templates concatenated.
+    tbytes: Vec<u8>,
+    /// Start offset of each template in `tbytes`, plus the end.
+    toff: Vec<usize>,
+    /// Open-addressing table of template index + 1 (`EMPTY` when free).
+    table: Vec<u32>,
+    hashes: Vec<u64>,
+    cur: Vec<u8>,
+    ids: Vec<u64>,
+    row_start: Vec<usize>,
+    row_vals: Vec<u64>,
+    row_widths: Vec<u8>,
+    strs: Vec<u8>,
+    raw_lens: Vec<u64>,
+    raw: Vec<u8>,
+    counts: Vec<usize>,
+    order: Vec<u32>,
+    col: Vec<u64>,
+    alt: Vec<u64>,
+    kinds: Vec<u8>,
+    payload: Vec<u8>,
+}
+
+impl TemplateEncoder {
+    /// Creates an empty encoder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn templates(&self) -> usize {
+        self.toff.len().saturating_sub(1)
+    }
+
+    fn template(&self, t: usize) -> &[u8] {
+        match (self.toff.get(t), self.toff.get(t + 1)) {
+            (Some(&a), Some(&b)) => self.tbytes.get(a..b).unwrap_or(&[]),
+            _ => &[],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.tbytes.clear();
+        self.toff.clear();
+        self.toff.push(0);
+        self.hashes.clear();
+        self.table.clear();
+        self.table.resize(64, EMPTY);
+        self.ids.clear();
+        self.row_start.clear();
+        self.row_vals.clear();
+        self.row_widths.clear();
+        self.strs.clear();
+        self.raw_lens.clear();
+        self.raw.clear();
+    }
+
+    fn grow(&mut self) {
+        let size = self.table.len() * 2;
+        self.table.clear();
+        self.table.resize(size, EMPTY);
+        let mask = size - 1;
+        for (t, &h) in self.hashes.iter().enumerate() {
+            let mut i = h as usize & mask;
+            while let Some(slot) = self.table.get_mut(i) {
+                if *slot == EMPTY {
+                    *slot = t as u32;
+                    break;
+                }
+                i = (i + 1) & mask;
+            }
+        }
+    }
+
+    /// Id of the template in `self.cur`, adding it if new.
+    fn intern(&mut self) -> u64 {
+        if (self.templates() + 1) * 2 > self.table.len() {
+            self.grow();
+        }
+        let h = hash(&self.cur);
+        let mask = self.table.len() - 1;
+        let mut i = h as usize & mask;
+        loop {
+            let Some(&slot) = self.table.get(i) else { return RAW };
+            if slot == EMPTY {
+                break;
+            }
+            let t = slot as usize;
+            if self.hashes.get(t) == Some(&h) && self.template(t) == self.cur.as_slice() {
+                return t as u64;
+            }
+            i = (i + 1) & mask;
+        }
+        let t = self.templates();
+        self.tbytes.extend_from_slice(&self.cur);
+        self.toff.push(self.tbytes.len());
+        self.hashes.push(h);
+        if let Some(slot) = self.table.get_mut(i) {
+            *slot = t as u32;
+        }
+        t as u64
+    }
+
+    /// Appends the templated body column for rows given as `lens` and the
+    /// concatenated `body`. Returns `false` (and appends nothing) when the
+    /// lines share too few templates for this to pay off; store them as a
+    /// plain byte column then.
+    pub fn encode(
+        &mut self,
+        lens: &[u64],
+        body: &[u8],
+        codec: Codec,
+        codecs: &mut Codecs,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        if body.len() > MAX_RAW_BYTES {
+            return Err(Error::TooLarge("byte column"));
+        }
+        self.reset();
+        let rows = lens.len();
+        let limit = rows / 2 + 16;
+        let mut rest = body;
+        for &len in lens {
+            let (line, tail) = rest.split_at_checked(len as usize).ok_or(Error::Corrupt("body lengths"))?;
+            rest = tail;
+            let start = self.row_vals.len();
+            self.row_start.push(start);
+            let id =
+                if tokenize(line, &mut self.cur, &mut self.row_vals, &mut self.row_widths, &mut self.strs) {
+                    self.intern()
+                } else {
+                    RAW
+                };
+            if id == RAW {
+                self.row_vals.truncate(start);
+                self.row_widths.truncate(start);
+                self.raw_lens.push(len);
+                self.raw.extend_from_slice(line);
+            }
+            self.ids.push(id);
+            if self.templates() > limit || self.raw_lens.len() > limit {
+                return Ok(false);
+            }
+        }
+        self.build_payload()?;
+
+        out.push(codec_tag(codec));
+        varint::put_u64(out, self.payload.len() as u64);
+        let comp = codecs.compress(codec, &self.payload)?;
+        varint::put_u64(out, comp.len() as u64);
+        out.extend_from_slice(comp);
+        Ok(true)
+    }
+
+    fn build_payload(&mut self) -> Result<()> {
+        let nt = self.templates();
+        let p = &mut self.payload;
+        p.clear();
+        varint::put_u64(p, nt as u64);
+        self.col.clear();
+        self.col.extend(self.toff.windows(2).map(|w| match w {
+            [a, b] => (b - a) as u64,
+            _ => 0,
+        }));
+        intcol::encode(&self.col, p);
+        p.extend_from_slice(&self.tbytes);
+
+        // Template ids, raw rows, and a stable order of rows by template.
+        self.counts.clear();
+        self.counts.resize(nt + 1, 0);
+        for id in self.ids.iter_mut() {
+            if *id == RAW {
+                *id = nt as u64;
+            }
+            if let Some(c) = self.counts.get_mut(*id as usize) {
+                *c += 1;
+            }
+        }
+        intcol::encode(&self.ids, p);
+        intcol::encode(&self.raw_lens, p);
+        p.extend_from_slice(&self.raw);
+
+        // counts -> start of each template's run in `order`.
+        let mut acc = 0usize;
+        for c in self.counts.iter_mut() {
+            let n = *c;
+            *c = acc;
+            acc += n;
+        }
+        self.order.clear();
+        self.order.resize(self.ids.len(), 0);
+        for (r, &id) in self.ids.iter().enumerate() {
+            if let Some(c) = self.counts.get_mut(id as usize) {
+                if let Some(o) = self.order.get_mut(*c) {
+                    *o = r as u32;
+                }
+                *c += 1;
+            }
+        }
+        // counts[t] is now the end of template t's run.
+
+        for t in 0..nt {
+            let start = if t == 0 { 0 } else { self.counts.get(t - 1).copied().unwrap_or(0) };
+            let end = self.counts.get(t).copied().unwrap_or(start);
+            let rows = self.order.get(start..end).unwrap_or(&[]);
+            self.kinds.clear();
+            let (a, b) = (self.toff.get(t).copied().unwrap_or(0), self.toff.get(t + 1).copied().unwrap_or(0));
+            let tmpl = self.tbytes.get(a..b).unwrap_or(&[]);
+            for_each_slot(tmpl, |k| {
+                self.kinds.push(k);
+                Ok(())
+            })?;
+            for (j, &kind) in self.kinds.iter().enumerate() {
+                self.col.clear();
+                for &r in rows {
+                    let at = self.row_start.get(r as usize).copied().unwrap_or(0) + j;
+                    self.col.push(self.row_vals.get(at).copied().unwrap_or(0));
+                }
+                if kind == PH_STR {
+                    self.alt.clear();
+                    self.alt.extend(self.col.iter().map(|v| v & 0xffff_ffff));
+                    intcol::encode(&self.alt, p);
+                    for &v in &self.col {
+                        let (off, len) = ((v >> 32) as usize, (v & 0xffff_ffff) as usize);
+                        p.extend_from_slice(self.strs.get(off..off + len).unwrap_or(&[]));
+                    }
+                } else {
+                    // Per-column choice: plain or deltas, whichever is smaller.
+                    self.alt.clear();
+                    let mut prev = 0u64;
+                    for &v in &self.col {
+                        self.alt.push(zigzag(v.wrapping_sub(prev) as i64));
+                        prev = v;
+                    }
+                    if intcol::encoded_len(&self.alt) < intcol::encoded_len(&self.col) {
+                        p.push(ENC_DELTA);
+                        intcol::encode(&self.alt, p);
+                    } else {
+                        p.push(ENC_PLAIN);
+                        intcol::encode(&self.col, p);
+                    }
+                    self.alt.clear();
+                    for &r in rows {
+                        let at = self.row_start.get(r as usize).copied().unwrap_or(0) + j;
+                        self.alt.push(u64::from(self.row_widths.get(at).copied().unwrap_or(0)));
+                    }
+                    intcol::encode(&self.alt, p);
+                }
+            }
+        }
+        if p.len() > MAX_RAW_BYTES {
+            return Err(Error::TooLarge("byte column"));
+        }
+        Ok(())
+    }
+}
+
+fn codec_tag(codec: Codec) -> u8 {
+    match codec {
+        Codec::None => 0,
+        Codec::Lz4 => 1,
+        Codec::Zstd(_) => 2,
+    }
+}
+
+/// Decodes templated body columns. Reuse one per reader.
+#[derive(Debug, Default)]
+pub struct TemplateDecoder {
+    payload: Vec<u8>,
+    tlens: Vec<u64>,
+    ids: Vec<u64>,
+    raw_lens: Vec<u64>,
+    counts: Vec<usize>,
+    /// Per template: index of its first slot in `slot_base`.
+    slot0: Vec<usize>,
+    /// Per slot: index of its first value in `vals`.
+    slot_base: Vec<usize>,
+    vals: Vec<u64>,
+    /// Per slot: index of its first width in `widths`, or `NO_WIDTHS`.
+    slot_wbase: Vec<usize>,
+    widths: Vec<u8>,
+    tmp: Vec<u64>,
+    seen: Vec<usize>,
+    ops: Vec<Op>,
+    /// Short literals, each padded to 16 bytes (see `pad_literal`).
+    lits: Vec<u8>,
+    /// Per template: its range in `ops`.
+    tops: Vec<(usize, usize)>,
+}
+
+impl TemplateDecoder {
+    /// Creates an empty decoder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Decodes a column of `rows` rows into `offs` (start offset of each row,
+    /// plus the end) and `body`. Only rows for which `keep(row)` is true are
+    /// rebuilt; the others read as empty. Rebuilding is most of the cost, so
+    /// a filtered scan pays only for the rows it returns.
+    pub fn decode(
+        &mut self,
+        col: &[u8],
+        rows: usize,
+        codecs: &mut Codecs,
+        offs: &mut Vec<u64>,
+        body: &mut Vec<u8>,
+        keep: impl Fn(usize) -> bool,
+    ) -> Result<()> {
+        offs.clear();
+        body.clear();
+        let mut c = Cursor::new(col);
+        let tag = c.u8()?;
+        let raw = c.varint_len(MAX_RAW_BYTES)?;
+        let comp_len = c.varint_len(c.remaining().len())?;
+        let comp = c.bytes(comp_len)?;
+        if !c.is_empty() {
+            return Err(Error::Corrupt("trailing bytes in template column"));
+        }
+        codecs.decompress(tag, comp, raw, &mut self.payload)?;
+
+        let p = self.payload.as_slice();
+        let pos = |c: &Cursor<'_>| p.len() - c.remaining().len();
+        let mut c = Cursor::new(p);
+        let nt = c.varint_len(rows)?;
+        intcol::decode(&mut c, nt, &mut self.tlens)?;
+        let ttotal = sum(&self.tlens)?;
+        let tstart = pos(&c);
+        c.bytes(ttotal)?;
+        intcol::decode(&mut c, rows, &mut self.ids)?;
+        self.counts.clear();
+        self.counts.resize(nt + 1, 0);
+        for &id in &self.ids {
+            let n = self.counts.get_mut(id as usize).ok_or(Error::Corrupt("template id"))?;
+            *n += 1;
+        }
+        intcol::decode(&mut c, self.counts.get(nt).copied().unwrap_or(0), &mut self.raw_lens)?;
+        let raw_total = sum(&self.raw_lens)?;
+        let raw_start = pos(&c);
+        c.bytes(raw_total)?;
+
+        self.slot0.clear();
+        self.slot_base.clear();
+        self.vals.clear();
+        self.widths.clear();
+        self.slot_wbase.clear();
+        let mut at = tstart;
+        for (t, &len) in self.tlens.iter().enumerate() {
+            let tmpl = p.get(at..at + len as usize).ok_or(Error::Corrupt("template bytes"))?;
+            at += len as usize;
+            self.slot0.push(self.slot_base.len());
+            let n = self.counts.get(t).copied().unwrap_or(0);
+            let (vals, widths, tmp, slot_base, slot_wbase) =
+                (&mut self.vals, &mut self.widths, &mut self.tmp, &mut self.slot_base, &mut self.slot_wbase);
+            for_each_slot(tmpl, |kind| {
+                slot_base.push(vals.len());
+                slot_wbase.push(NO_WIDTHS);
+                if kind == PH_STR {
+                    intcol::decode(&mut c, n, tmp)?;
+                    let total = sum(tmp)?;
+                    let mut off = pos(&c) as u64;
+                    c.bytes(total)?;
+                    for &l in tmp.iter() {
+                        vals.push((off << 32) | l);
+                        off += l;
+                    }
+                } else {
+                    let enc = c.u8()?;
+                    intcol::decode(&mut c, n, tmp)?;
+                    match enc {
+                        ENC_PLAIN => vals.extend_from_slice(tmp),
+                        ENC_DELTA => {
+                            let mut prev = 0u64;
+                            for &d in tmp.iter() {
+                                prev = prev.wrapping_add(unzigzag(d) as u64);
+                                vals.push(prev);
+                            }
+                        }
+                        _ => return Err(Error::Corrupt("slot encoding")),
+                    }
+                    intcol::decode(&mut c, n, tmp)?;
+                    if tmp.iter().any(|&w| w > MAX_WIDTH) {
+                        return Err(Error::Corrupt("value width"));
+                    }
+                    // Most slots have no leading zeros at all; keep no widths for them.
+                    if tmp.iter().any(|&w| w != 0) {
+                        if let Some(last) = slot_wbase.last_mut() {
+                            *last = widths.len();
+                        }
+                        widths.extend(tmp.iter().map(|&w| w as u8));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if !c.is_empty() {
+            return Err(Error::Corrupt("trailing bytes in template payload"));
+        }
+
+        // Compile each template once into literal pieces and slots, so
+        // rebuilding a row is a few copies, never a byte-by-byte scan.
+        self.ops.clear();
+        self.tops.clear();
+        self.lits.clear();
+        let mut at = tstart;
+        for (t, &len) in self.tlens.iter().enumerate() {
+            let len = len as usize;
+            let tmpl = p.get(at..at + len).ok_or(Error::Corrupt("template bytes"))?;
+            let first = self.ops.len();
+            let mut slot = self.slot0.get(t).copied().unwrap_or(0);
+            let mut lit = at;
+            for (i, &b) in tmpl.iter().enumerate() {
+                if is_placeholder(b) {
+                    let pad = pad_literal(&mut self.lits, p, lit, at + i - lit);
+                    self.ops.push(Op {
+                        lit: lit as u32,
+                        len: (at + i - lit) as u32,
+                        pad,
+                        slot: slot as u32,
+                        kind: b,
+                    });
+                    slot += 1;
+                    lit = at + i + 1;
+                }
+            }
+            let pad = pad_literal(&mut self.lits, p, lit, at + len - lit);
+            self.ops.push(Op { lit: lit as u32, len: (at + len - lit) as u32, pad, slot: 0, kind: 0 });
+            self.tops.push((first, self.ops.len()));
+            at += len;
+        }
+
+        // Rebuild every row. `body` is kept longer than the text written so
+        // far (`pos`), so every piece is a fixed-size copy into it with no
+        // length bookkeeping; it is cut to `pos` at the end.
+        self.seen.clear();
+        self.seen.resize(nt, 0);
+        offs.reserve(self.ids.len() + 1);
+        let mut w = Writer { buf: body, pos: 0 };
+        let mut raw_at = raw_start;
+        let mut raw_i = 0usize;
+        for (i, &id) in self.ids.iter().enumerate() {
+            offs.push(w.pos as u64);
+            let id = id as usize;
+            let wanted = keep(i);
+            if id == nt {
+                let len = self.raw_lens.get(raw_i).copied().unwrap_or(0) as usize;
+                raw_i += 1;
+                if wanted {
+                    w.put(p.get(raw_at..raw_at + len).ok_or(Error::Corrupt("raw row"))?);
+                }
+                raw_at += len;
+                continue;
+            }
+            let Some(k) = self.seen.get_mut(id) else { return Err(Error::Corrupt("template id")) };
+            let row = *k;
+            *k += 1;
+            if !wanted {
+                continue;
+            }
+            let (a, b) = self.tops.get(id).copied().unwrap_or((0, 0));
+            for op in self.ops.get(a..b).unwrap_or(&[]) {
+                let len = op.len as usize;
+                if op.pad == NO_PAD {
+                    let lit = op.lit as usize;
+                    w.put(p.get(lit..lit + len).ok_or(Error::Corrupt("template bytes"))?);
+                } else {
+                    let pad = op.pad as usize;
+                    let chunk: &[u8; 16] = self
+                        .lits
+                        .get(pad..pad + 16)
+                        .and_then(|c| c.try_into().ok())
+                        .ok_or(Error::Corrupt("literal"))?;
+                    w.put_fixed(chunk, len);
+                }
+                if op.kind == 0 {
+                    break;
+                }
+                let at = self.slot_base.get(op.slot as usize).copied().ok_or(Error::Corrupt("slot"))? + row;
+                let v = self.vals.get(at).copied().ok_or(Error::Corrupt("slot value"))?;
+                if op.kind == PH_STR {
+                    let (off, len) = ((v >> 32) as usize, (v & 0xffff_ffff) as usize);
+                    w.put(p.get(off..off + len).ok_or(Error::Corrupt("string slot"))?);
+                    continue;
+                }
+                let width = match self.slot_wbase.get(op.slot as usize) {
+                    Some(&wb) if wb != NO_WIDTHS => {
+                        usize::from(self.widths.get(wb + row).copied().unwrap_or(0))
+                    }
+                    _ => 0,
+                };
+                w.put_number(v, op.kind == PH_HEX, width);
+            }
+            if w.pos > MAX_RAW_BYTES {
+                return Err(Error::TooLarge("byte column"));
+            }
+        }
+        offs.push(w.pos as u64);
+        let end = w.pos;
+        body.truncate(end);
+        Ok(())
+    }
+}
+
+/// Writes into a buffer kept longer than the written text, so short pieces
+/// are fixed-size copies (single wide moves) instead of calls to `memcpy`.
+struct Writer<'a> {
+    buf: &'a mut Vec<u8>,
+    pos: usize,
+}
+
+impl Writer<'_> {
+    /// Spare room kept past `pos`, enough for any fixed-size copy.
+    const SLACK: usize = 64;
+
+    #[inline(always)]
+    fn room(&mut self, n: usize) {
+        let need = self.pos + n + Self::SLACK;
+        if need > self.buf.len() {
+            let len = need.max(self.buf.len() * 2).max(4096);
+            self.buf.resize(len, 0);
+        }
+    }
+
+    #[inline(always)]
+    fn put(&mut self, bytes: &[u8]) {
+        self.room(bytes.len());
+        if let Some(dst) = self.buf.get_mut(self.pos..self.pos + bytes.len()) {
+            dst.copy_from_slice(bytes);
+        }
+        self.pos += bytes.len();
+    }
+
+    /// Writes the first `len` bytes of `chunk` (`len <= 16`).
+    #[inline(always)]
+    fn put_fixed(&mut self, chunk: &[u8; 16], len: usize) {
+        self.room(16);
+        if let Some(dst) = self.buf.get_mut(self.pos..self.pos + 16) {
+            dst.copy_from_slice(chunk);
+        }
+        self.pos += len.min(16);
+    }
+
+    /// Writes `v` in decimal (or lowercase hex), zero-padded to `width`.
+    #[inline(always)]
+    fn put_number(&mut self, mut v: u64, hex: bool, width: usize) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        // Digits are written right-aligned ending at index 24 of a 48-byte
+        // buffer; a fixed 24-byte window starting where the text starts is
+        // then copied (leading '0's give the padding), so the copy is one
+        // fixed-size move.
+        let mut buf = [b'0'; 48];
+        let mut i = 24;
+        if hex {
+            while v > 0 && i > 0 {
+                i -= 1;
+                if let Some(slot) = buf.get_mut(i) {
+                    *slot = HEX.get((v & 15) as usize).copied().unwrap_or(b'0');
+                }
+                v >>= 4;
+            }
+        } else {
+            while v >= 100 && i >= 2 {
+                let d = (v % 100) as usize * 2;
+                v /= 100;
+                i -= 2;
+                if let (Some(dst), Some(src)) = (buf.get_mut(i..i + 2), PAIRS.get(d..d + 2)) {
+                    dst.copy_from_slice(src);
+                }
+            }
+            if v >= 10 && i >= 2 {
+                let d = v as usize * 2;
+                i -= 2;
+                if let (Some(dst), Some(src)) = (buf.get_mut(i..i + 2), PAIRS.get(d..d + 2)) {
+                    dst.copy_from_slice(src);
+                }
+            } else if v > 0 && i >= 1 {
+                i -= 1;
+                if let Some(slot) = buf.get_mut(i) {
+                    *slot = b'0' + v as u8;
+                }
+            }
+        }
+        let n = (24 - i).max(1).max(width).min(24);
+        self.room(24);
+        let src: Option<&[u8; 24]> = buf.get(24 - n..48 - n).and_then(|c| c.try_into().ok());
+        if let (Some(dst), Some(src)) = (self.buf.get_mut(self.pos..self.pos + 24), src) {
+            dst.copy_from_slice(src);
+        }
+        self.pos += n;
+    }
+}
+
+const NO_PAD: u32 = u32::MAX;
+
+/// Copies a literal of at most 16 bytes into `lits`, padded to 16, and
+/// returns its offset; longer literals return `NO_PAD`.
+fn pad_literal(lits: &mut Vec<u8>, p: &[u8], at: usize, len: usize) -> u32 {
+    match p.get(at..at + len) {
+        Some(lit) if len <= 16 && lits.len() < u32::MAX as usize - 16 => {
+            let off = lits.len();
+            lits.extend_from_slice(lit);
+            lits.resize(off + 16, 0);
+            off as u32
+        }
+        _ => NO_PAD,
+    }
+}
+
+/// One step of rebuilding a row: copy `len` literal bytes from `lit`, then
+/// write slot `slot` (a placeholder kind), or stop when `kind` is 0.
+#[derive(Debug, Clone, Copy, Default)]
+struct Op {
+    lit: u32,
+    len: u32,
+    /// Offset of the padded copy in `lits`, or `NO_PAD`.
+    pad: u32,
+    slot: u32,
+    kind: u8,
+}
+
+fn sum(v: &[u64]) -> Result<usize> {
+    let s = v.iter().try_fold(0u64, |a, &l| a.checked_add(l)).ok_or(Error::Corrupt("length overflow"))?;
+    usize::try_from(s).ok().filter(|&s| s <= MAX_RAW_BYTES).ok_or(Error::Corrupt("length out of range"))
+}
+
+const PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn round_trip(lines: &[Vec<u8>], codec: Codec) -> Option<usize> {
+        let lens: Vec<u64> = lines.iter().map(|l| l.len() as u64).collect();
+        let body: Vec<u8> = lines.concat();
+        let mut enc = TemplateEncoder::new();
+        let mut codecs = Codecs::new();
+        let mut out = Vec::new();
+        if !enc.encode(&lens, &body, codec, &mut codecs, &mut out).unwrap() {
+            assert!(out.is_empty());
+            return None;
+        }
+        let (mut offs, mut got) = (Vec::new(), Vec::new());
+        TemplateDecoder::new().decode(&out, lines.len(), &mut codecs, &mut offs, &mut got, |_| true).unwrap();
+        // Rebuilding only some rows gives the same bytes for those rows.
+        let (mut o2, mut g2) = (Vec::new(), Vec::new());
+        TemplateDecoder::new()
+            .decode(&out, lines.len(), &mut codecs, &mut o2, &mut g2, |i| i % 3 == 1)
+            .unwrap();
+        for (i, l) in lines.iter().enumerate() {
+            let r = &g2[o2[i] as usize..o2[i + 1] as usize];
+            assert_eq!(r, if i % 3 == 1 { l.as_slice() } else { &[][..] });
+        }
+        assert_eq!(got, body);
+        assert_eq!(offs.len(), lines.len() + 1);
+        for (i, l) in lines.iter().enumerate() {
+            assert_eq!(&got[offs[i] as usize..offs[i + 1] as usize], l.as_slice());
+        }
+        Some(out.len())
+    }
+
+    #[test]
+    fn rebuilds_typical_lines_exactly() {
+        let mut lines = Vec::new();
+        for i in 0..500u64 {
+            lines.push(
+                format!(
+                    "10.0.{}.{} - - \"GET /api/v1/users HTTP/1.1\" 200 {} {}ms",
+                    i % 16,
+                    i % 256,
+                    i * 7,
+                    i % 900
+                )
+                .into_bytes(),
+            );
+            lines.push(
+                format!("order {:x} created for user {} total={}.{:02}", i * 977_123, i, i % 500, i % 100)
+                    .into_bytes(),
+            );
+            lines.push(
+                format!("ERROR request_id={:016x} attempt={} 0x{:08x} 007", i << 40, i % 3, i).into_bytes(),
+            );
+            lines.push(b"no digits here".to_vec());
+            lines.push(format!("long {}", "1234567890abcdef1234".repeat(2)).into_bytes());
+            lines.push(vec![b'x', PH_DEC, b'1']);
+        }
+        let plain = lines.iter().map(Vec::len).sum::<usize>();
+        let n = round_trip(&lines, Codec::Zstd(3)).unwrap();
+        assert!(n < plain / 4, "{n} vs {plain}");
+        round_trip(&lines, Codec::None).unwrap();
+        round_trip(&lines, Codec::Lz4).unwrap();
+    }
+
+    #[test]
+    fn edge_values() {
+        let lines: Vec<Vec<u8>> = [
+            "0",
+            "00",
+            "007",
+            "18446744073709551615",
+            "9999999999999999999",
+            "99999999999999999999",
+            "ffffffffffffffff",
+            "0fffffffffffffff",
+            "1ffffffffffffffff",
+            "a1",
+            "0a",
+            "",
+            "abc",
+            "1",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .cycle()
+        .take(200)
+        .collect();
+        round_trip(&lines, Codec::Zstd(1)).unwrap();
+    }
+
+    #[test]
+    fn unique_lines_fall_back_to_plain() {
+        let lines: Vec<Vec<u8>> =
+            (0..1000).map(|i| format!("word{}", "x".repeat(i % 900)).into_bytes()).collect();
+        assert_eq!(round_trip(&lines, Codec::Zstd(1)), None);
+    }
+
+    proptest! {
+        #[test]
+        fn any_lines_round_trip(lines in proptest::collection::vec(
+            proptest::collection::vec(prop_oneof![
+                Just(b'0'), Just(b'1'), Just(b'9'), Just(b'a'), Just(b'f'), Just(b'g'), Just(b' '),
+                Just(b'.'), Just(PH_DEC), Just(PH_STR), any::<u8>()
+            ], 0..60), 0..300)) {
+            let _ = round_trip(&lines, Codec::Zstd(1));
+        }
+
+        #[test]
+        fn garbage_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..400), rows in 0usize..50) {
+            let (mut o, mut b) = (Vec::new(), Vec::new());
+            let _ = TemplateDecoder::new().decode(&bytes, rows, &mut Codecs::new(), &mut o, &mut b, |_| true);
+            let mut payload = vec![0u8];
+            payload.extend(varint_bytes(bytes.len() as u64));
+            payload.extend(varint_bytes(bytes.len() as u64));
+            payload.extend_from_slice(&bytes);
+            let _ = TemplateDecoder::new().decode(&payload, rows, &mut Codecs::new(), &mut o, &mut b, |i| i % 2 == 0);
+        }
+    }
+
+    fn varint_bytes(v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        varint::put_u64(&mut out, v);
+        out
+    }
+}

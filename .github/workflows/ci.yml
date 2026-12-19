@@ -54,6 +54,6 @@ jobs:
       - name: Run each target
         working-directory: fuzz
         run: |
-          for t in block_decode file_open block_round_trip; do
+          for t in block_decode file_open block_round_trip template_decode; do
             cargo +nightly fuzz run "$t" -- -max_total_time=60 -rss_limit_mb=2048
           done

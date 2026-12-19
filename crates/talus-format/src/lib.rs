@@ -18,6 +18,7 @@ pub mod error;
 pub mod file;
 pub mod intcol;
 pub mod tables;
+pub mod template;
 pub mod tscol;
 pub mod varint;
 
