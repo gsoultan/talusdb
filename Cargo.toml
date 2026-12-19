@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["bench/race", "fuzz"]
 members = ["crates/talus", "crates/talus-format", "crates/talus-env", "crates/talus-testkit", "crates/talus-wal"]
 
 [workspace.package]

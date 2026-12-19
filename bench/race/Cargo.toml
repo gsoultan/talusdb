@@ -1,0 +1,19 @@
+[package]
+name = "talus-race"
+description = "Head-to-head ingest and scan race: TalusDB vs RocksDB (Pebble lives in ./pebble)."
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Not part of the main workspace: RocksDB is a large C++ build.
+[workspace]
+
+[dependencies]
+talus = { path = "../../crates/talus" }
+talus-testkit = { path = "../../crates/talus-testkit" }
+rocksdb = { version = "0.25", default-features = false, features = ["lz4", "zstd", "bindgen-runtime"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = 1
