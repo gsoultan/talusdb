@@ -1168,6 +1168,16 @@ inside TalusDB.
    source and template (scans still return rows in time order), and an
    encoding chosen per column at compaction. Trained zstd dictionaries and
    partial-file drops at range edges follow.
+5c. Fast aggregations, right after templates: filter by time range, source,
+   severity and template; group by any of those plus a time window
+   (`histogram 1m`); `count`, and `sum / min / max / avg` over numeric
+   template variables (for example the latency in `request took <num> ms`).
+   Counts come from block metadata without decoding rows wherever a whole
+   block matches; per-block partial results are cached in each file footer at
+   compaction, so a 30-day histogram reads footers, not rows. Fixed-capacity
+   group tables allocated once per query, blocks evaluated in parallel on
+   looma. Raced against ClickHouse, VictoriaLogs and the `GROUP BY` of the
+   other databases in 15.1. Group by arbitrary fields comes with step 7.
 6. Field columns, filters (field, source, token), the query compiler and
    vectorized evaluation, reverse scans, block cache.
 7. Aggregations (count, count by, histogram, top N) and the text query syntax.
