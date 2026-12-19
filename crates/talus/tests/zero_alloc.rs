@@ -1,0 +1,62 @@
+#![allow(missing_docs, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+//! Steady-state writes and repeated scans allocate nothing (DESIGN.md 10).
+
+use talus::{Durability, Options, Query, RealEnv, Talus, WriteBatch};
+use talus_testkit::{CountingAllocator, LogGen};
+
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator::new();
+
+#[test]
+fn writes_and_scans_do_not_allocate() {
+    let dir = std::env::temp_dir().join(format!("talus-zero-alloc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options { shards: 1, buffer_rows: 10_000, ..Options::default() };
+    let db = Talus::open_with(RealEnv::new(), &dir, opts).unwrap();
+    let mut g = LogGen::new(1, 20);
+    let mut body = Vec::new();
+    let mut src = Vec::new();
+    let mut b = WriteBatch::with_capacity(64 << 10);
+    let mut write = |db: &Talus, batches: usize, d: Durability| {
+        for _ in 0..batches {
+            b.clear();
+            for _ in 0..100 {
+                let r = g.next_into(&mut body);
+                src.clear();
+                src.extend_from_slice(b"service-");
+                src.push(b'a' + r.source as u8);
+                b.push(r.ts, &src, r.severity, &body).unwrap();
+            }
+            db.write_with(&b, d).unwrap();
+        }
+    };
+    // Warm up: every buffer in circulation fills and flushes a few times, so
+    // pools and tables reach their working size.
+    for _ in 0..4 {
+        write(&db, 150, Durability::Written);
+        db.flush().unwrap();
+    }
+
+    // Measure within one buffer: the counter sees every thread, and a buffer
+    // swap would count the background flusher's work too.
+    for d in [Durability::Buffered, Durability::Written] {
+        let ((), allocs) = ALLOC.count(|| write(&db, 30, d));
+        assert_eq!(allocs, 0, "{d:?} writes allocated");
+    }
+
+    let mut s = db.scanner();
+    let q = Query::all();
+    let mut rows = 0u64;
+    db.scan(&q, &mut s, |_| true).unwrap();
+    let (st, allocs) = ALLOC.count(|| {
+        db.scan(&q, &mut s, |r| {
+            rows += r.body.len() as u64;
+            true
+        })
+        .unwrap()
+    });
+    assert!(st.rows > 50_000 && st.memory_rows > 0, "{st:?}");
+    assert_eq!(allocs, 0, "repeated scan allocated");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -24,5 +24,5 @@ pub mod varint;
 pub use block::{BlockBuilder, BlockMeta, DecodedBlock, Row};
 pub use bytescol::{Codec, Codecs};
 pub use error::{Error, Result};
-pub use file::{FileReader, FileWriter};
+pub use file::{FileMeta, FileReader, FileWriter, IndexEntry};
 pub use tables::{FileTables, Tables};
