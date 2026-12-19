@@ -23,6 +23,8 @@ pub enum Error {
     BatchTooLarge,
     /// An [`crate::Options`] value is out of range.
     InvalidOptions(&'static str),
+    /// A query or aggregation is malformed or asks for too much.
+    InvalidQuery(&'static str),
     /// The database is closed.
     Closed,
 }
@@ -37,6 +39,7 @@ impl fmt::Display for Error {
             Error::TooLarge(what) => write!(f, "value too large: {what}"),
             Error::BatchTooLarge => f.write_str("batch is larger than an in-memory buffer or log segment"),
             Error::InvalidOptions(what) => write!(f, "invalid option: {what}"),
+            Error::InvalidQuery(what) => write!(f, "invalid query: {what}"),
             Error::Closed => f.write_str("database is closed"),
         }
     }

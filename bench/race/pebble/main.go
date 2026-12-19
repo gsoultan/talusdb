@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -171,9 +172,111 @@ func main() {
 	s1, n1, u1 := best(func() (uint64, uint64) { return scan(mid, mid+span/100, nil) })
 	s2, n2, u2 := best(func() (uint64, uint64) { return scan(mid, mid+span/10, []byte("svc-07")) })
 	s3, n3, u3 := best(func() (uint64, uint64) { return scan(0, math.MaxUint64, nil) })
-	fmt.Printf(`{"engine":"pebble","sync":%t,"threads":%d,"rows":%d,"raw_bytes":%d,"ingest_s":%.3f,"ingest_rows_per_s":%.0f,"ingest_cpu_s":%.2f,"flush_s":%.3f,"total_cpu_s":%.2f,"data_bytes":%d,"dir_bytes":%d,"bytes_per_row":%.2f,"narrow_s":%.4f,"narrow_rows":%d,"narrow_sum":%d,"source_s":%.4f,"source_rows":%d,"source_sum":%d,"full_s":%.4f,"full_rows":%d,"full_sum":%d}`+"\n",
+
+	// Aggregations (see ../src/main.rs): Pebble has none, so iterate and
+	// aggregate in the application.
+	each := func(start, end uint64, f func(ts uint64, sev byte, src, body []byte)) {
+		it, err := db.NewIter(&pebble.IterOptions{LowerBound: be(start), UpperBound: be(end)})
+		must(err)
+		for it.First(); it.Valid(); it.Next() {
+			k, v := it.Key(), it.Value()
+			sl := int(binary.LittleEndian.Uint16(v[1:]))
+			f(binary.BigEndian.Uint64(k), v[0], v[3:3+sl], v[3+sl:])
+		}
+		must(it.Close())
+	}
+	const sec = uint64(1_000_000_000)
+	needle := []byte("\"GET /api/v1/users HTTP/1.1\" 200 ")
+	latencyOf := func(body []byte) (uint64, bool) {
+		if !bytes.HasPrefix(body, []byte("10.0.")) {
+			return 0, false
+		}
+		at := bytes.Index(body, needle)
+		if at < 0 {
+			return 0, false
+		}
+		rest := body[at+len(needle):]
+		sp := bytes.IndexByte(rest, ' ')
+		if sp < 0 || !bytes.HasSuffix(rest, []byte("ms")) {
+			return 0, false
+		}
+		ms := rest[sp+1 : len(rest)-2]
+		if len(ms) == 0 {
+			return 0, false
+		}
+		var v uint64
+		for _, c := range ms {
+			if c < '0' || c > '9' {
+				return 0, false
+			}
+			v = v*10 + uint64(c-'0')
+		}
+		return v, true
+	}
+	sc, nc, uc := best(func() (uint64, uint64) {
+		var n uint64
+		each(mid, mid+span/10, func(uint64, byte, []byte, []byte) { n++ })
+		return n, 0
+	})
+	sh, nh, uh := best(func() (uint64, uint64) {
+		m := map[uint64]uint64{}
+		each(0, math.MaxUint64, func(ts uint64, _ byte, _, _ []byte) { m[ts-ts%sec]++ })
+		var total uint64
+		for _, c := range m {
+			total += c
+		}
+		return uint64(len(m)), total
+	})
+	se, ne, ue := best(func() (uint64, uint64) {
+		m := map[uint64]map[string]uint64{}
+		each(0, math.MaxUint64, func(ts uint64, sev byte, src, _ []byte) {
+			if sev < 5 {
+				return
+			}
+			w := ts - ts%(10*sec)
+			inner := m[w]
+			if inner == nil {
+				inner = map[string]uint64{}
+				m[w] = inner
+			}
+			inner[string(src)]++
+		})
+		var buckets, total uint64
+		for _, inner := range m {
+			buckets += uint64(len(inner))
+			for _, c := range inner {
+				total += c
+			}
+		}
+		return buckets, total
+	})
+	sl, nl, ul := best(func() (uint64, uint64) {
+		type acc struct{ n, sum uint64 }
+		m := map[uint64]*acc{}
+		each(0, math.MaxUint64, func(ts uint64, _ byte, _, body []byte) {
+			ms, ok := latencyOf(body)
+			if !ok {
+				return
+			}
+			w := ts - ts%(60*sec)
+			a := m[w]
+			if a == nil {
+				a = &acc{}
+				m[w] = a
+			}
+			a.n++
+			a.sum += ms
+		})
+		var n, sum uint64
+		for _, a := range m {
+			n += a.n
+			sum += a.sum
+		}
+		return n, sum
+	})
+	fmt.Printf(`{"engine":"pebble","sync":%t,"threads":%d,"rows":%d,"raw_bytes":%d,"ingest_s":%.3f,"ingest_rows_per_s":%.0f,"ingest_cpu_s":%.2f,"flush_s":%.3f,"total_cpu_s":%.2f,"data_bytes":%d,"dir_bytes":%d,"bytes_per_row":%.2f,"narrow_s":%.4f,"narrow_rows":%d,"narrow_sum":%d,"source_s":%.4f,"source_rows":%d,"source_sum":%d,"full_s":%.4f,"full_rows":%d,"full_sum":%d,"count_s":%.4f,"count_rows":%d,"count_sum":%d,"hist_s":%.4f,"hist_rows":%d,"hist_sum":%d,"errors_s":%.4f,"errors_rows":%d,"errors_sum":%d,"latency_s":%.4f,"latency_rows":%d,"latency_sum":%d}`+"\n",
 		syncMode, threads, len(rows), len(data), ingest, float64(len(rows))/ingest, ingestCPU, flush, totalCPU,
 		dirBytes(dir, ".sst"), dirBytes(dir, ""), float64(dirBytes(dir, ".sst"))/float64(len(rows)),
-		s1, n1, u1, s2, n2, u2, s3, n3, u3)
+		s1, n1, u1, s2, n2, u2, s3, n3, u3, sc, nc, uc, sh, nh, uh, se, ne, ue, sl, nl, ul)
 	must(db.Close())
 }

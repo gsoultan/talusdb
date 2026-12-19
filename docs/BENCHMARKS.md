@@ -171,6 +171,51 @@ The last three gain little because their variable parts are words
 (Drain-style clustering) are the next step there. These samples are small;
 the full Loghub sets come with step 9.
 
+### Aggregations (step 5c)
+
+Step 5c adds aggregations that return counts instead of rows:
+`count`, histograms by time window, group by source or severity, and
+`sum / min / max / avg` of a number inside a message (DESIGN.md 8.5). The
+race runs four queries in the style of ClickHouse and VictoriaLogs on the
+same 10 M rows:
+
+- **count**: rows in 10% of the time span (`SELECT count() WHERE ts BETWEEN ...`).
+- **hist**: rows per second over all data (1,001 buckets).
+- **errors**: severity 5 and up, per 10 seconds and source (5,031 buckets).
+- **latency**: count and sum of the `ms` of `GET /api/v1/users` lines with
+  status 200, per minute. TalusDB takes the pattern
+  `10.0.{*}.{*} - - "GET /api/v1/users HTTP/1.1" 200 {*} {}ms`.
+
+RocksDB and Pebble have no aggregations, so their side iterates the range
+and aggregates in the application, with a hand-written matcher for the
+latency line. Every engine returned the same counts and sums. Best of three
+runs, 4-writer databases; raw output in
+[step5c-aggregations.jsonl](../bench/race/results/step5c-aggregations.jsonl).
+
+| Engine | count | hist | errors | latency |
+|---|---|---|---|---|
+| **TalusDB, recent data** | **0.3 ms** | **20 ms** | **56 ms** | **335 ms** |
+| **TalusDB, cold tier** | **0.4 ms** | **15 ms** | **45 ms** | **118 ms** |
+| TalusDB, recent, one thread | 0.2 ms | 69 ms | 190 ms | 1,121 ms |
+| TalusDB, cold, one thread | 0.1 ms | 51 ms | 189 ms | 551 ms |
+| RocksDB | 235 to 242 ms | 2.7 to 2.8 s | 2.4 to 2.8 s | 3.1 to 3.5 s |
+| Pebble | 179 to 184 ms | 1.9 to 2.2 s | 1.9 to 2.2 s | 2.3 to 2.5 s |
+
+- **count** reads only the file index: whole blocks inside the range are
+  counted from their row count, so it does not depend on how many rows
+  match (about 600x faster than Pebble).
+- **hist** and **errors** decode only the timestamp, source and severity
+  columns, never the log lines: 34 to 140x faster than RocksDB and Pebble
+  with the thread pool, 10 to 40x on one thread.
+- **latency** in the cold tier reads the number straight from its template
+  column without rebuilding a line (19x faster than Pebble). Recent data is
+  plain LZ4, so each line is decompressed; a literal from the pattern is
+  searched first, and only lines containing it are split (7x faster than
+  Pebble with the pool, 2x on one thread).
+- TalusDB spreads blocks over the looma pool (4 threads here), while the
+  RocksDB and Pebble loops run on one thread. The one-thread rows
+  (`RACE_AGG_THREADS=1`) are the like-for-like comparison.
+
 ## Caveats (read these)
 
 - **Compaction.** The first tables are from before step 5a, when TalusDB
@@ -188,6 +233,10 @@ the full Loghub sets come with step 9.
 - **Small machine, short runs.** 4 vCPU and 10 M rows. The 1 B and 10 B row
   runs come with step 9.
 - **Pebble compression.** Pebble has no LZ4; it used its default.
+- **Aggregations against real log databases.** The aggregation race uses
+  ClickHouse- and VictoriaLogs-style queries, but runs them against RocksDB
+  and Pebble. The race against ClickHouse and VictoriaLogs themselves comes
+  with the step 9 report.
 
 ## Reproduce
 
@@ -201,7 +250,9 @@ for t in 1 4; do
   $R rocksdb /tmp/race/data.bin /tmp/race/db $t
   target/pebble-race /tmp/race/data.bin /tmp/race/db $t
 done
-# RACE_SYNC=1 makes every write wait for fsync.
+# RACE_SYNC=1 makes every write wait for fsync. RACE_COLD=1 puts every
+# TalusDB file in the template tier. RACE_AGG_THREADS=1 runs TalusDB's
+# aggregations on one thread.
 ```
 
 For TalusDB alone: `cargo bench -p talus --bench ingest`.

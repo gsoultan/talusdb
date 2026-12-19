@@ -121,6 +121,90 @@ fn queries(rows: &[RowRef<'_>]) -> Queries {
     Queries { narrow: (mid, mid + span / 100), source: (mid, mid + span / 10, b"svc-07".to_vec()) }
 }
 
+// Aggregation queries (step 5c), in the style of ClickHouse and VictoriaLogs:
+//
+// - `count`: rows in the 10% span (`SELECT count() WHERE ts BETWEEN ...`);
+// - `hist`: rows per second over everything;
+// - `errors`: severity >= 5 per 10 seconds and source, over everything;
+// - `latency`: count, sum of the `ms` of `GET /api/v1/users` with status
+//   200, per minute, over everything.
+//
+// Each reports (n, sum): rows and 0 for `count`; buckets and rows for `hist`
+// and `errors`; matching rows and the sum of their `ms` for `latency`.
+const SEC: u64 = 1_000_000_000;
+const HIST_WINDOW: u64 = SEC;
+const ERR_WINDOW: u64 = 10 * SEC;
+const LAT_WINDOW: u64 = 60 * SEC;
+const LAT_PATTERN: &str = "10.0.{*}.{*} - - \"GET /api/v1/users HTTP/1.1\" 200 {*} {}ms";
+const LAT_NEEDLE: &[u8] = b"\"GET /api/v1/users HTTP/1.1\" 200 ";
+
+/// Hand-written matcher for `LAT_PATTERN`, used with RocksDB and Pebble:
+/// the duration in ms of a matching line.
+fn latency_of(body: &[u8]) -> Option<u64> {
+    if !body.starts_with(b"10.0.") {
+        return None;
+    }
+    let at = body.windows(LAT_NEEDLE.len()).position(|w| w == LAT_NEEDLE)?;
+    let rest = &body[at + LAT_NEEDLE.len()..];
+    let sp = rest.iter().position(|&c| c == b' ')?;
+    let ms = rest[sp + 1..].strip_suffix(b"ms")?;
+    if ms.is_empty() || !ms.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(ms.iter().fold(0u64, |v, &c| v * 10 + u64::from(c - b'0')))
+}
+
+/// Aggregation state for engines without aggregations: a full scan feeds
+/// every row here.
+#[derive(Default)]
+struct Agg {
+    hist: std::collections::HashMap<u64, u64>,
+    errors: std::collections::HashMap<u64, std::collections::HashMap<Vec<u8>, u64>>,
+    latency: std::collections::HashMap<u64, (u64, u64)>,
+}
+
+impl Agg {
+    fn hist(&mut self, ts: u64) {
+        *self.hist.entry(ts - ts % HIST_WINDOW).or_default() += 1;
+    }
+
+    fn errors(&mut self, ts: u64, sev: u8, src: &[u8]) {
+        if sev < 5 {
+            return;
+        }
+        let m = self.errors.entry(ts - ts % ERR_WINDOW).or_default();
+        match m.get_mut(src) {
+            Some(n) => *n += 1,
+            None => {
+                m.insert(src.to_vec(), 1);
+            }
+        }
+    }
+
+    fn latency(&mut self, ts: u64, body: &[u8]) {
+        if let Some(ms) = latency_of(body) {
+            let e = self.latency.entry(ts - ts % LAT_WINDOW).or_default();
+            e.0 += 1;
+            e.1 += ms;
+        }
+    }
+
+    fn hist_result(&self) -> (u64, u64) {
+        (self.hist.len() as u64, self.hist.values().sum())
+    }
+
+    fn errors_result(&self) -> (u64, u64) {
+        (
+            self.errors.values().map(|m| m.len() as u64).sum(),
+            self.errors.values().flat_map(|m| m.values()).sum(),
+        )
+    }
+
+    fn latency_result(&self) -> (u64, u64) {
+        (self.latency.values().map(|e| e.0).sum(), self.latency.values().map(|e| e.1).sum())
+    }
+}
+
 fn report(
     engine: &str,
     threads: usize,
@@ -179,7 +263,9 @@ fn run_talus(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
     // (log template) tier. RACE_COLD=1 measures the cold tier instead.
     let cold = std::env::var_os("RACE_COLD").is_some();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
-    let shift = if cold { 0 } else { now.saturating_sub(rows.last().unwrap().ts) };
+    // A whole number of hours, so time windows line up with the other engines.
+    let hour = 3600 * SEC;
+    let shift = if cold { 0 } else { now.saturating_sub(rows.last().unwrap().ts) / hour * hour };
     if cold {
         opts.templates_after = Some(std::time::Duration::ZERO);
     }
@@ -221,15 +307,66 @@ fn run_talus(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
     let s1 = best(|| scan(Query::range(q.narrow.0 + shift, q.narrow.1 + shift)));
     let s2 = best(|| scan(Query::range(q.source.0 + shift, q.source.1 + shift).source(&q.source.2)));
     let s3 = best(|| scan(Query::all()));
+
+    // RACE_AGG_THREADS=n caps the threads one aggregation uses (default:
+    // the whole looma pool).
+    let agg_threads: usize = std::env::var("RACE_AGG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let abest = |f: &dyn Fn() -> (u64, u64)| {
+        if agg_threads == 0 { best(f) } else { looma::with_max_threads(agg_threads, || best(f)) }
+    };
+    use talus::Aggregate;
+    let a = std::cell::RefCell::new(db.aggregator());
+    let count = abest(&|| {
+        let st = db
+            .aggregate(
+                &Aggregate::count(Query::range(q.source.0 + shift, q.source.1 + shift)),
+                &mut a.borrow_mut(),
+            )
+            .unwrap();
+        let n: u64 = a.borrow().buckets().map(|b| b.count).sum();
+        assert_eq!(n, st.rows);
+        (n, 0)
+    });
+    let buckets = |agg: Aggregate<'_>| {
+        db.aggregate(&agg, &mut a.borrow_mut()).unwrap();
+        let a = a.borrow();
+        (a.buckets().count() as u64, a.buckets().map(|b| b.count).sum())
+    };
+    let hist = abest(&|| buckets(Aggregate::count(Query::all()).window(HIST_WINDOW)));
+    let errors =
+        abest(&|| buckets(Aggregate::count(Query::all()).min_severity(5).window(ERR_WINDOW).by_source()));
+    let latency = abest(&|| {
+        db.aggregate(
+            &Aggregate::count(Query::all()).window(LAT_WINDOW).message(LAT_PATTERN),
+            &mut a.borrow_mut(),
+        )
+        .unwrap();
+        let a = a.borrow();
+        (a.buckets().map(|b| b.count).sum(), a.buckets().map(|b| b.sum as u64).sum())
+    });
+    let name = match (cold, agg_threads) {
+        (false, 0) => "talusdb".to_string(),
+        (true, 0) => "talusdb-cold".to_string(),
+        (false, n) => format!("talusdb-agg{n}t"),
+        (true, n) => format!("talusdb-cold-agg{n}t"),
+    };
     report(
-        if cold { "talusdb-cold" } else { "talusdb" },
+        &name,
         threads,
         rows.len(),
         raw,
         &t,
         dir_bytes(&dir.join("data"), Some("tsst")),
         dir_bytes(dir, None),
-        &[("narrow", s1), ("source", s2), ("full", s3)],
+        &[
+            ("narrow", s1),
+            ("source", s2),
+            ("full", s3),
+            ("count", count),
+            ("hist", hist),
+            ("errors", errors),
+            ("latency", latency),
+        ],
     );
     db.close().unwrap();
 }
@@ -300,6 +437,43 @@ fn run_rocksdb(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
     let s1 = best(|| scan(q.narrow.0, q.narrow.1, None));
     let s2 = best(|| scan(q.source.0, q.source.1, Some(&q.source.2)));
     let s3 = best(|| scan(0, u64::MAX, None));
+
+    // No aggregations in RocksDB: iterate and aggregate in the application.
+    let each = |start: u64, end: u64, f: &mut dyn FnMut(u64, u8, &[u8], &[u8])| {
+        let mut ro = ReadOptions::default();
+        ro.set_iterate_upper_bound(end.to_be_bytes().to_vec());
+        let mut it = db.raw_iterator_opt(ro);
+        it.seek(start.to_be_bytes());
+        while it.valid() {
+            let k = it.key().unwrap();
+            let ts = u64::from_be_bytes(k[..8].try_into().unwrap());
+            let v = it.value().unwrap();
+            let sl = u16::from_le_bytes([v[1], v[2]]) as usize;
+            f(ts, v[0], &v[3..3 + sl], &v[3 + sl..]);
+            it.next();
+        }
+        it.status().unwrap();
+    };
+    let count = best(|| {
+        let mut n = 0u64;
+        each(q.source.0, q.source.1, &mut |_, _, _, _| n += 1);
+        (n, 0)
+    });
+    let hist = best(|| {
+        let mut a = Agg::default();
+        each(0, u64::MAX, &mut |ts, _, _, _| a.hist(ts));
+        a.hist_result()
+    });
+    let errors = best(|| {
+        let mut a = Agg::default();
+        each(0, u64::MAX, &mut |ts, sev, src, _| a.errors(ts, sev, src));
+        a.errors_result()
+    });
+    let latency = best(|| {
+        let mut a = Agg::default();
+        each(0, u64::MAX, &mut |ts, _, _, body| a.latency(ts, body));
+        a.latency_result()
+    });
     report(
         "rocksdb",
         threads,
@@ -308,7 +482,15 @@ fn run_rocksdb(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
         &t,
         dir_bytes(dir, Some("sst")),
         dir_bytes(dir, None),
-        &[("narrow", s1), ("source", s2), ("full", s3)],
+        &[
+            ("narrow", s1),
+            ("source", s2),
+            ("full", s3),
+            ("count", count),
+            ("hist", hist),
+            ("errors", errors),
+            ("latency", latency),
+        ],
     );
 }
 

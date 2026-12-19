@@ -650,6 +650,30 @@ rows:
 - Group-by uses dictionary ids as keys inside a block and a fixed-capacity hash
   table across blocks, allocated once per query.
 
+Built in step 5c (`Talus::aggregate`, `crates/talus/src/agg.rs`):
+
+- Filters: time range, source, minimum severity, and a **message pattern**.
+  A pattern is split into words and numbers like a log line (7.5): `{}` marks
+  the number to measure, `{*}` matches any value, and other numbers must be
+  equal. `GET /api {*} took {}ms` counts those lines and sums their duration.
+- Grouping: a time window (aligned to multiples of its width), and nothing,
+  source or severity. Buckets carry `count`, `sum`, `min`, `max` and `avg`.
+- Whole blocks inside the range and inside one window, with no row filter,
+  are counted from the file index without being read. Otherwise only the
+  timestamp, source and severity columns are decoded; a count with no
+  filter counts runs of timestamps per window with binary search.
+- Templated (cold) blocks are matched against the pattern template by
+  template, and numbers come from the variable columns without rebuilding a
+  line. Plain blocks are decompressed; the longest literal of the pattern is
+  searched first (`memchr`), and only lines containing it are split.
+- Blocks are shared out to the looma pool a few at a time. Each thread has
+  its own buffers and group table; tables merge at the end. Repeated
+  aggregations with one `Aggregator` do not allocate (tested), and more than
+  `MAX_BUCKETS` buckets is an error rather than unbounded memory.
+- Not yet: per-block severity and source counts in the file footer (so
+  filtered counts skip decoding too), `top N`, percentiles, and group by
+  fields (steps 6 and 7).
+
 ### 8.6 Cost and zero allocation
 
 - Query compilation allocates once (the plan). Evaluation reuses per-query
@@ -1201,6 +1225,16 @@ inside TalusDB.
    group tables allocated once per query, blocks evaluated in parallel on
    looma. Raced against ClickHouse, VictoriaLogs and the `GROUP BY` of the
    other databases in 15.1. Group by arbitrary fields comes with step 7.
+   Done in 5c: count, histograms and group by source or severity, and
+   sum / min / max / avg of a number matched by a message pattern (8.5).
+   Whole blocks are counted from the file index; templated blocks are
+   matched template by template without rebuilding lines; blocks run in
+   parallel on looma with no allocation per query after warm-up. Raced
+   against RocksDB and Pebble with ClickHouse- and VictoriaLogs-style
+   queries (BENCHMARKS.md): 7 to 600x faster with the pool; on one thread,
+   the queries that read rows are 2 to 40x faster. Per-block counts cached
+   in the footer and the race against ClickHouse and VictoriaLogs
+   themselves move to step 9.
 6. Field columns, filters (field, source, token), the query compiler and
    vectorized evaluation, reverse scans, block cache.
 7. Aggregations (count, count by, histogram, top N) and the text query syntax.
