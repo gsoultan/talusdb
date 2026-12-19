@@ -39,9 +39,10 @@ Two ways to run it:
 Not a fit for data that is updated or edited (users, orders, balances) or for
 joins across tables. Use a general database such as Postgres for those.
 
-Status: early. Writes, crash recovery and time-range scans work end to end
-(build step 3 of [docs/DESIGN.md](docs/DESIGN.md)); compaction, retention,
-field filters and queries come next. First race against RocksDB and Pebble,
+Status: early. Writes, crash recovery, time-range scans and retention (by age
+and by disk size) work end to end (build steps 3 and 4 of
+[docs/DESIGN.md](docs/DESIGN.md)); compaction, field filters and queries come
+next. First race against RocksDB and Pebble,
 on 10 million log rows: 1.8 to 6x faster ingest with 2 to 5x less CPU, 41%
 less disk, and 1.9 to 5x faster time-range scans. Details and caveats in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -77,7 +78,7 @@ Head-to-head against RocksDB and Pebble: see `bench/race` and
 
 Crates so far:
 
-- `talus`: the engine (sharded writes, background flush, recovery, scans)
+- `talus`: the engine (sharded writes, background flush, recovery, scans, retention)
 - `talus-format`: column encoders, blocks and data files (no I/O)
 - `talus-wal`: segmented write-ahead log with group commit and crash-safe replay
 - `talus-env`: file/clock layer with a simulated environment for crash and fault tests

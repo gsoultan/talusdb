@@ -32,6 +32,10 @@ pub(crate) fn parse_file_name(name: &str) -> Option<u64> {
 /// An open data file.
 #[derive(Debug)]
 pub(crate) struct DataFile<E: Env> {
+    /// File number.
+    pub no: u64,
+    /// Size on disk.
+    pub bytes: u64,
     file: E::File,
     pub meta: FileMeta,
     entries: Vec<IndexEntry>,
@@ -42,7 +46,7 @@ pub(crate) struct DataFile<E: Env> {
 
 impl<E: Env> DataFile<E> {
     /// Opens a data file, reading and verifying its tail.
-    pub fn open(env: &E, path: &Path) -> Result<Self> {
+    pub fn open(env: &E, path: &Path, no: u64) -> Result<Self> {
         let file = env.open(path, OpenMode::Read)?;
         let len = file.len()?;
         let footer_at = len.checked_sub(FOOTER_LEN as u64).ok_or(Error::Corrupt("data file too short"))?;
@@ -71,7 +75,7 @@ impl<E: Env> DataFile<E> {
                 *s = (off, name.len() as u32);
             }
         }
-        Ok(Self { file, meta, entries, names, spans })
+        Ok(Self { no, bytes: len, file, meta, entries, names, spans })
     }
 
     /// Blocks that may hold rows with `start <= ts < end`.
