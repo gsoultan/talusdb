@@ -666,7 +666,8 @@ Built in step 5c (`Talus::aggregate`, `crates/talus/src/agg.rs`):
   template, and numbers come from the variable columns without rebuilding a
   line. Plain blocks are decompressed; the longest literal of the pattern is
   searched first (`memchr`), and only lines containing it are split.
-- Blocks are shared out to the looma pool a few at a time. Each thread has
+- Blocks are shared out to the looma pool in fixed shares of a few blocks
+  (so a repeated query gives each thread the same blocks). Each thread has
   its own buffers and group table; tables merge at the end. Repeated
   aggregations with one `Aggregator` do not allocate (tested), and more than
   `MAX_BUCKETS` buckets is an error rather than unbounded memory.

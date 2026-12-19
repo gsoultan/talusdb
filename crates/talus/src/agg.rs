@@ -6,13 +6,13 @@
 //! bodies unless a number has to be read from a line that is not stored as a
 //! template. A block that lies wholly inside the range and inside one time
 //! window, with no row filter, is counted from the file index without being
-//! read at all. Blocks are spread over the [looma] thread pool; each thread
-//! has its own buffers and group table, merged at the end.
+//! read at all. Blocks are spread over the [looma] thread pool in fixed
+//! shares; each thread has its own buffers and group table, merged at the
+//! end.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use talus_env::Env;
 use talus_format::block::Columns;
@@ -268,6 +268,8 @@ struct Worker {
     pairs: Vec<(usize, Option<u64>)>,
     st: AggStats,
     err: Option<Error>,
+    /// Index among the threads of the current aggregation.
+    id: usize,
 }
 
 impl Default for Worker {
@@ -283,6 +285,7 @@ impl Default for Worker {
             pairs: Vec::new(),
             st: AggStats::default(),
             err: None,
+            id: 0,
         }
     }
 }
@@ -352,7 +355,8 @@ struct Ctx<'a, E: Env> {
     file_src: &'a [Option<u32>],
     units: &'a [(u32, u32)],
     plan: Plan,
-    next: AtomicUsize,
+    /// Number of threads: thread `k` reads chunks `k`, `k + threads`, ...
+    threads: usize,
 }
 
 impl<E: Env> Aggregator<E> {
@@ -427,14 +431,18 @@ impl Worker {
         Ok(())
     }
 
-    /// Takes blocks from the shared list until it is empty.
-    fn run<E: Env>(&mut self, ctx: &Ctx<'_, E>) -> Result<()> {
+    /// Reads this thread's share of the blocks. The share is fixed (chunk
+    /// `id`, `id + threads`, ...), not taken from a shared counter, so a
+    /// repeated aggregation gives each thread the same blocks and its
+    /// buffers, sized by the first run, never grow again.
+    fn run<E: Env>(&mut self, id: usize, ctx: &Ctx<'_, E>) -> Result<()> {
+        let mut at = id * CHUNK;
         loop {
-            let at = ctx.next.fetch_add(CHUNK, Ordering::Relaxed);
             let Some(units) = ctx.units.get(at..ctx.units.len().min(at + CHUNK)) else { return Ok(()) };
             if units.is_empty() {
                 return Ok(());
             }
+            at += ctx.threads * CHUNK;
             for &(fi, b) in units {
                 let fi = fi as usize;
                 let f = ctx.files.get(fi).ok_or(Error::Corrupt("file number"))?;
@@ -669,11 +677,13 @@ impl<E: Env> Talus<E> {
                 w.pat.compile(pattern).map_err(Error::InvalidQuery)?;
             }
         }
-        let ctx =
-            Ctx { files: &a.files, file_src: &a.file_src, units: &a.units, plan, next: AtomicUsize::new(0) };
+        for (id, w) in workers.iter_mut().enumerate() {
+            w.id = id;
+        }
+        let ctx = Ctx { files: &a.files, file_src: &a.file_src, units: &a.units, plan, threads };
         match workers {
-            [w] => w.err = w.run(&ctx).err(),
-            _ => looma::for_each_mut(workers, |w| w.err = w.run(&ctx).err()),
+            [w] => w.err = w.run(0, &ctx).err(),
+            _ => looma::for_each_mut(workers, |w| w.err = w.run(w.id, &ctx).err()),
         }
         for w in workers.iter() {
             if let Some(e) = w.err {
