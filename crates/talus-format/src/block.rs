@@ -13,6 +13,7 @@ use crate::bytescol::{self, Codec, Codecs};
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
 use crate::intcol;
+use crate::template::{TemplateDecoder, TemplateEncoder};
 use crate::tscol::{self, TsScratch};
 
 const MAGIC: [u8; 4] = *b"TBK1";
@@ -30,6 +31,10 @@ pub const COL_SOURCE: u8 = 2;
 pub const COL_SEVERITY: u8 = 3;
 /// Column id: log bodies.
 pub const COL_BODY: u8 = 4;
+/// Column id: log bodies as templates and variable columns (see
+/// [`crate::template`]). A block has either this or [`COL_BODY`]; readers
+/// ask for bodies with [`COL_BODY`] either way.
+pub const COL_TBODY: u8 = 5;
 
 /// Which columns [`DecodedBlock::decode`] should decode (bit set of
 /// `1 << COL_*`).
@@ -41,6 +46,9 @@ impl Columns {
     pub const ALL: Columns = Columns(0xff);
     /// Timestamps only.
     pub const TS: Columns = Columns(1 << COL_TS);
+    /// Everything but bodies; load those later with
+    /// [`DecodedBlock::decode_bodies`].
+    pub const NO_BODY: Columns = Columns((1 << COL_TS) | (1 << COL_SOURCE) | (1 << COL_SEVERITY));
 
     /// Adds a column id to the set.
     pub const fn with(self, col: u8) -> Columns {
@@ -86,12 +94,23 @@ pub struct BlockBuilder {
     lens: Vec<u64>,
     body: Vec<u8>,
     scratch: Vec<u64>,
+    templates: Option<TemplateEncoder>,
 }
 
 impl BlockBuilder {
     /// Creates an empty builder.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Stores bodies as log templates when that pays off (used for the cold
+    /// tier). Off by default.
+    pub fn set_templates(&mut self, on: bool) {
+        match (on, &self.templates) {
+            (true, None) => self.templates = Some(TemplateEncoder::new()),
+            (false, Some(_)) => self.templates = None,
+            _ => {}
+        }
     }
 
     /// Rows added so far.
@@ -161,8 +180,17 @@ impl BlockBuilder {
         let at = col(out, COL_SEVERITY);
         intcol::encode(&self.severity, out);
         patch(out, at)?;
-        let at = col(out, COL_BODY);
-        bytescol::encode(&self.lens, &self.body, codec, codecs, out)?;
+        let at = col(out, COL_TBODY);
+        let templated = match &mut self.templates {
+            Some(t) => t.encode(&self.lens, &self.body, codec, codecs, out)?,
+            None => false,
+        };
+        if !templated {
+            if let Some(id) = out.get_mut(at - 5) {
+                *id = COL_BODY;
+            }
+            bytescol::encode(&self.lens, &self.body, codec, codecs, out)?;
+        }
         patch(out, at)?;
 
         let crc = crc32c::crc32c(out.get(start..).unwrap_or(&[]));
@@ -185,6 +213,7 @@ struct Parts<'a> {
     source: &'a [u8],
     severity: &'a [u8],
     body: &'a [u8],
+    templated: bool,
 }
 
 /// Reads a block's header without verifying its checksum.
@@ -230,12 +259,16 @@ fn parts(block: &[u8]) -> Result<Parts<'_>> {
             COL_SOURCE => p.source = bytes,
             COL_SEVERITY => p.severity = bytes,
             COL_BODY => p.body = bytes,
+            COL_TBODY => {
+                p.body = bytes;
+                p.templated = true;
+            }
             _ => continue,
         }
         seen |= 1 << id;
     }
-    let required = (1 << COL_TS) | (1 << COL_SOURCE) | (1 << COL_SEVERITY) | (1 << COL_BODY);
-    if seen != required {
+    let base = (1 << COL_TS) | (1 << COL_SOURCE) | (1 << COL_SEVERITY);
+    if seen != base | (1 << COL_BODY) && seen != base | (1 << COL_TBODY) {
         return Err(Error::Corrupt("block is missing a column"));
     }
     if !c.is_empty() {
@@ -269,6 +302,10 @@ pub struct DecodedBlock {
     offs: Vec<u64>,
     body: Vec<u8>,
     scratch: TsScratch,
+    templates: TemplateDecoder,
+    /// Where the body column sits in the last decoded block, its length, and
+    /// whether it is templated.
+    body_at: (usize, usize, usize, bool),
 }
 
 impl DecodedBlock {
@@ -282,6 +319,8 @@ impl DecodedBlock {
         self.cols = None;
         let p = parts(block)?;
         let n = p.meta.rows as usize;
+        let at = p.body.as_ptr() as usize - block.as_ptr() as usize;
+        self.body_at = (at, p.body.len(), block.len(), p.templated);
         self.meta = p.meta;
         self.ts.clear();
         self.source.clear();
@@ -303,7 +342,9 @@ impl DecodedBlock {
                 return Err(Error::Corrupt("severity above u8"));
             }
         }
-        if cols.has(COL_BODY) {
+        if cols.has(COL_BODY) && p.templated {
+            self.templates.decode(p.body, n, codecs, &mut self.offs, &mut self.body, |_| true)?;
+        } else if cols.has(COL_BODY) {
             bytescol::decode(&mut Cursor::new(p.body), n, codecs, &mut self.offs, &mut self.body)?;
             // Turn lengths into start offsets, plus one end offset.
             let mut off = 0u64;
@@ -315,6 +356,44 @@ impl DecodedBlock {
             self.offs.push(off);
         }
         self.cols = Some(cols);
+        Ok(())
+    }
+
+    /// Loads bodies after a [`DecodedBlock::decode`] of the same `block`
+    /// without them: only rows in `range` and, if `source` is given, with
+    /// that source id. Other rows read as empty. Templated bodies are rebuilt
+    /// only for those rows; plain ones are decompressed whole.
+    pub fn decode_bodies(
+        &mut self,
+        block: &[u8],
+        range: core::ops::Range<usize>,
+        source: Option<u32>,
+        codecs: &mut Codecs,
+    ) -> Result<()> {
+        let Some(cols) = self.cols else { return Err(Error::Corrupt("block not decoded")) };
+        let (at, len, total, templated) = self.body_at;
+        if block.len() != total {
+            return Err(Error::Corrupt("not the decoded block"));
+        }
+        let col = block.get(at..at + len).ok_or(Error::Corrupt("body column"))?;
+        let n = self.meta.rows as usize;
+        self.cols = None;
+        if templated {
+            let src = &self.source;
+            let keep =
+                |i: usize| range.contains(&i) && source.is_none_or(|s| src.get(i) == Some(&u64::from(s)));
+            self.templates.decode(col, n, codecs, &mut self.offs, &mut self.body, keep)?;
+        } else {
+            bytescol::decode(&mut Cursor::new(col), n, codecs, &mut self.offs, &mut self.body)?;
+            let mut off = 0u64;
+            for v in self.offs.iter_mut() {
+                let len = *v;
+                *v = off;
+                off += len;
+            }
+            self.offs.push(off);
+        }
+        self.cols = Some(cols.with(COL_BODY));
         Ok(())
     }
 
@@ -373,7 +452,12 @@ mod tests {
     use proptest::prelude::*;
 
     fn build(rows: &[(u64, u32, u8, Vec<u8>)], codec: Codec) -> Vec<u8> {
+        build_with(rows, codec, false)
+    }
+
+    fn build_with(rows: &[(u64, u32, u8, Vec<u8>)], codec: Codec, templates: bool) -> Vec<u8> {
         let mut b = BlockBuilder::new();
+        b.set_templates(templates);
         for (ts, s, sev, body) in rows {
             b.push(*ts, *s, *sev, body).unwrap();
         }
@@ -397,8 +481,8 @@ mod tests {
     proptest! {
         #[test]
         fn round_trip(rows in arb_rows()) {
-            for codec in [Codec::Lz4, Codec::Zstd(3)] {
-                let block = build(&rows, codec);
+            for (codec, templates) in [(Codec::Lz4, false), (Codec::Zstd(3), false), (Codec::Zstd(3), true)] {
+                let block = build_with(&rows, codec, templates);
                 let mut d = DecodedBlock::new();
                 d.decode(&block, Columns::ALL, &mut Codecs::new()).unwrap();
                 prop_assert_eq!(d.rows(), rows.len());
@@ -417,8 +501,8 @@ mod tests {
         }
 
         #[test]
-        fn any_flipped_byte_is_detected(rows in arb_rows(), pos: usize, bit in 0u8..8) {
-            let mut block = build(&rows, Codec::Lz4);
+        fn any_flipped_byte_is_detected(rows in arb_rows(), pos: usize, bit in 0u8..8, templates: bool) {
+            let mut block = build_with(&rows, Codec::Lz4, templates);
             let i = pos % block.len();
             block[i] ^= 1 << bit;
             let mut d = DecodedBlock::new();
@@ -431,6 +515,27 @@ mod tests {
             let _ = d.decode(&bytes, Columns::ALL, &mut Codecs::new());
             let _ = seek(&bytes, 5, &mut TsScratch::new());
         }
+    }
+
+    #[test]
+    fn templated_blocks_are_smaller_and_exact() {
+        let mut g = talus_testkit::LogGen::new(7, 20);
+        let mut rows = Vec::new();
+        let mut body = Vec::new();
+        for _ in 0..16_384 {
+            let r = g.next_into(&mut body);
+            rows.push((r.ts, r.source, r.severity, body.clone()));
+        }
+        let plain = build_with(&rows, Codec::Zstd(3), false);
+        let tmpl = build_with(&rows, Codec::Zstd(3), true);
+        let mut d = DecodedBlock::new();
+        d.decode(&tmpl, Columns::ALL, &mut Codecs::new()).unwrap();
+        for (i, (ts, s, sev, body)) in rows.iter().enumerate() {
+            let r = d.row(i).unwrap();
+            assert_eq!((r.ts, r.source, r.severity, r.body), (*ts, *s, *sev, body.as_slice()));
+        }
+        assert!(tmpl.len() * 5 < plain.len() * 4, "templated {} vs plain {}", tmpl.len(), plain.len());
+        println!("16Ki rows: plain zstd {} B, templated {} B", plain.len(), tmpl.len());
     }
 
     #[test]

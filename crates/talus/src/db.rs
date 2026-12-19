@@ -14,6 +14,7 @@ use talus_wal::{Durability, Lsn, RECORD_HEADER_LEN, Wal};
 
 use crate::arena::Arena;
 use crate::batch::{self, WriteBatch};
+use crate::compact::{self, CompactScratch, EnvWriter};
 use crate::datafile::{self, DataFile, FlushScratch};
 use crate::error::{Error, Result};
 use crate::manifest::{self, Record};
@@ -53,6 +54,24 @@ pub struct Options {
     pub max_disk_bytes: Option<u64>,
     /// How often retention runs in the background. Default 60 s.
     pub retention_interval: Duration,
+    /// Size of the files compaction builds from the small files flushes
+    /// write; 0 turns compaction off. Default 256 MiB.
+    pub compaction_target_bytes: u64,
+    /// Merge small files before they add up to a full file once there are
+    /// more than this many. Default 32.
+    pub compaction_max_small_files: usize,
+    /// Compression for compacted (older) data. Default zstd level 3.
+    pub compaction_codec: Codec,
+    /// Store log lines as templates plus one column per variable (DESIGN.md
+    /// 7.5) once their newest row is older than this; compaction rewrites
+    /// files as they age past it. Lines come back byte for byte. Templated
+    /// files are about 30% smaller but slower to scan in full, so recent
+    /// data, which most queries read, stays plain. `None` never uses
+    /// templates; `Some(Duration::ZERO)` always does. Default 1 day.
+    pub templates_after: Option<Duration>,
+    /// Compact in a background thread after flushes. If false, compaction
+    /// runs only when [`Talus::compact`] is called. Default true.
+    pub background_compaction: bool,
 }
 
 impl Default for Options {
@@ -70,6 +89,11 @@ impl Default for Options {
             retention: None,
             max_disk_bytes: None,
             retention_interval: Duration::from_secs(60),
+            compaction_target_bytes: 256 << 20,
+            compaction_max_small_files: 32,
+            compaction_codec: Codec::Zstd(3),
+            templates_after: Some(Duration::from_secs(24 * 3600)),
+            background_compaction: true,
         }
     }
 }
@@ -116,6 +140,8 @@ pub struct Stats {
     pub file_bytes: u64,
     /// Data files deleted since open (retention and drops).
     pub removed_files: u64,
+    /// Compactions finished since open.
+    pub compactions: u64,
 }
 
 /// What a retention pass or drop deleted.
@@ -129,11 +155,10 @@ pub struct DropStats {
     pub bytes: u64,
 }
 
-pub(crate) struct ShardState<E: Env> {
+pub(crate) struct ShardState {
     pub active: Arc<Arena>,
     pub pending: VecDeque<Arc<Arena>>,
     pool: Vec<Arc<Arena>>,
-    pub files: Vec<Arc<DataFile<E>>>,
     error: Option<Error>,
     stop: bool,
 }
@@ -141,7 +166,7 @@ pub(crate) struct ShardState<E: Env> {
 pub(crate) struct Shard<E: Env> {
     id: u32,
     wal: Wal<E>,
-    pub state: Mutex<ShardState<E>>,
+    pub state: Mutex<ShardState>,
     /// Signalled when a flush finishes (writers waiting for room, `flush`).
     room: Condvar,
     /// Signalled when a buffer is queued for flushing, or on stop.
@@ -153,14 +178,24 @@ pub(crate) struct Inner<E: Env> {
     data_dir: PathBuf,
     opts: Options,
     pub shards: Vec<Shard<E>>,
+    /// Live data files of every shard. Lock order: `files`, then a shard's
+    /// `state`; a flush moves rows from a shard buffer to a file holding
+    /// both, so a scan holding both sees every row exactly once.
+    pub files: Mutex<Vec<Arc<DataFile<E>>>>,
     manifest: Wal<E>,
     next_file: AtomicU64,
     flushes: AtomicU64,
     removed: AtomicU64,
-    /// Serializes file deletion (background retention and user drops).
-    drop_lock: Mutex<()>,
+    /// Serializes changes to the file set other than flushes (retention,
+    /// drops, compaction).
+    pub swap_lock: Mutex<()>,
     /// Retention thread wake-up and stop flag.
     retention: (Mutex<bool>, Condvar),
+    /// Compaction thread: (stop, work pending) and its wake-up.
+    compaction: (Mutex<(bool, bool)>, Condvar),
+    compactions: AtomicU64,
+    /// One compaction at a time (background thread or `compact`).
+    compact_lock: Mutex<CompactScratch>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -244,20 +279,20 @@ impl<E: Env + Clone> Talus<E> {
         if removed {
             env.sync_dir(&data_dir)?;
         }
-        let mut per_shard: Vec<Vec<Arc<DataFile<E>>>> = (0..shards).map(|_| Vec::new()).collect();
-        for (&no, &shard) in &state.files {
+        let mut files = Vec::with_capacity(state.files.len());
+        for &no in state.files.keys() {
             let path = data_dir.join(datafile::file_name(no));
             if !env.exists(&path) {
                 return Err(Error::Corrupt("data file listed in the manifest is missing"));
             }
             let f = DataFile::open(&env, &path, no)?;
-            per_shard.get_mut(shard as usize).ok_or(Error::Corrupt("file shard"))?.push(Arc::new(f));
+            files.push(Arc::new(f));
         }
         let next_file = state.next_file.max(state.files.keys().next_back().map_or(1, |n| n + 1)).max(1);
 
         // 3. Shards.
         let mut shard_list = Vec::with_capacity(shards);
-        for (k, files) in per_shard.into_iter().enumerate() {
+        for k in 0..shards {
             let wdir = shard_dir(dir, k);
             env.create_dir_all(&wdir)?;
             let wal = Wal::open(env.clone(), &wdir, opts.wal)?;
@@ -270,7 +305,6 @@ impl<E: Env + Clone> Talus<E> {
                     active: Arc::new(Arena::new(opts.buffer_rows, opts.buffer_bytes)),
                     pending,
                     pool: Vec::new(),
-                    files,
                     error: None,
                     stop: false,
                 }),
@@ -283,12 +317,16 @@ impl<E: Env + Clone> Talus<E> {
             data_dir,
             opts,
             shards: shard_list,
+            files: Mutex::new(files),
             manifest: mwal,
             next_file: AtomicU64::new(next_file),
             flushes: AtomicU64::new(0),
             removed: AtomicU64::new(0),
-            drop_lock: Mutex::new(()),
+            swap_lock: Mutex::new(()),
             retention: (Mutex::new(false), Condvar::new()),
+            compaction: (Mutex::new((false, true)), Condvar::new()),
+            compactions: AtomicU64::new(0),
+            compact_lock: Mutex::new(CompactScratch::default()),
         });
 
         // 4. Replay each shard's log into memory, flushing inline when full.
@@ -320,6 +358,14 @@ impl<E: Env + Clone> Talus<E> {
             let t = std::thread::Builder::new()
                 .name(format!("talus-flush-{k}"))
                 .spawn(move || inner.flusher(k))
+                .map_err(Error::from)?;
+            threads.push(t);
+        }
+        if db.inner.opts.compaction_target_bytes > 0 && db.inner.opts.background_compaction {
+            let inner = Arc::clone(&db.inner);
+            let t = std::thread::Builder::new()
+                .name("talus-compact".into())
+                .spawn(move || inner.compaction_loop())
                 .map_err(Error::from)?;
             threads.push(t);
         }
@@ -419,13 +465,17 @@ impl<E: Env> Talus<E> {
         let mut st = Stats {
             flushes: self.inner.flushes.load(Ordering::Relaxed),
             removed_files: self.inner.removed.load(Ordering::Relaxed),
+            compactions: self.inner.compactions.load(Ordering::Relaxed),
             ..Stats::default()
         };
+        {
+            let files = lock(&self.inner.files);
+            st.files = files.len() as u64;
+            st.file_rows = files.iter().map(|f| f.meta.rows).sum::<u64>();
+            st.file_bytes = files.iter().map(|f| f.bytes).sum::<u64>();
+        }
         for shard in &self.inner.shards {
             let g = lock(&shard.state);
-            st.files += g.files.len() as u64;
-            st.file_rows += g.files.iter().map(|f| f.meta.rows).sum::<u64>();
-            st.file_bytes += g.files.iter().map(|f| f.bytes).sum::<u64>();
             st.memory_rows += g.active.len() as u64 + g.pending.iter().map(|a| a.len() as u64).sum::<u64>();
         }
         st
@@ -453,9 +503,26 @@ impl<E: Env> Talus<E> {
         self.inner.apply_retention()
     }
 
+    /// Runs compaction until there is nothing left to merge (at most one
+    /// pass per file live at the start), and returns how many compactions
+    /// ran. The background thread does this on its own
+    /// after flushes.
+    pub fn compact(&self) -> Result<u64> {
+        // Bounded: under nonstop ingest new files keep arriving, and this
+        // call should finish rather than chase them.
+        let limit = lock(&self.inner.files).len() as u64;
+        let mut n = 0;
+        while n < limit && self.inner.compact_once()? {
+            n += 1;
+        }
+        Ok(n)
+    }
+
     fn shutdown(&mut self) {
         *lock(&self.inner.retention.0) = true;
         self.inner.retention.1.notify_all();
+        lock(&self.inner.compaction.0).0 = true;
+        self.inner.compaction.1.notify_all();
         for shard in &self.inner.shards {
             lock(&shard.state).stop = true;
             shard.work.notify_all();
@@ -481,12 +548,142 @@ impl<E: Env> Drop for Talus<E> {
 /// Summary of a live file, for choosing what to delete.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FileInfo {
-    no: u64,
-    max_ts: u64,
-    bytes: u64,
+    pub no: u64,
+    pub min_ts: u64,
+    pub max_ts: u64,
+    pub bytes: u64,
 }
 
 impl<E: Env> Inner<E> {
+    fn wake_compaction(&self) {
+        if self.opts.compaction_target_bytes > 0 {
+            lock(&self.compaction.0).1 = true;
+            self.compaction.1.notify_one();
+        }
+    }
+
+    fn compaction_loop(&self) {
+        let (m, cv) = &self.compaction;
+        loop {
+            {
+                let mut g = lock(m);
+                while !g.0 && !g.1 {
+                    g = cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+                }
+                if g.0 {
+                    return;
+                }
+                g.1 = false;
+            }
+            loop {
+                if lock(m).0 {
+                    return;
+                }
+                match self.compact_once() {
+                    Ok(true) => {}
+                    // Nothing to do, or an error: the inputs stay as they
+                    // are; the next flush wakes us to try again.
+                    Ok(false) | Err(_) => break,
+                }
+            }
+        }
+    }
+
+    /// Merges one run of small files, if the policy finds one. Returns
+    /// whether it did.
+    fn compact_once(&self) -> Result<bool> {
+        let target = self.opts.compaction_target_bytes;
+        if target == 0 {
+            return Ok(false);
+        }
+        let mut scratch = lock(&self.compact_lock);
+        // Data whose newest row is older than `templates_after` belongs to the
+        // cold tier and is stored as log templates.
+        let now = self.env.now_nanos();
+        let cold = |f: &DataFile<E>| match self.opts.templates_after {
+            None => false,
+            Some(age) if age.is_zero() => true,
+            Some(age) => {
+                f.meta.max_ts < now.saturating_sub(u64::try_from(age.as_nanos()).unwrap_or(u64::MAX))
+            }
+        };
+        let inputs: Vec<Arc<DataFile<E>>> = {
+            let files = lock(&self.files);
+            let infos: Vec<FileInfo> = files
+                .iter()
+                .map(|f| FileInfo { no: f.no, min_ts: f.meta.min_ts, max_ts: f.meta.max_ts, bytes: f.bytes })
+                .collect();
+            let chosen = compact::pick(&infos, target, self.opts.compaction_max_small_files);
+            let mut inputs: Vec<Arc<DataFile<E>>> =
+                chosen.iter().filter_map(|no| files.iter().find(|f| f.no == *no).cloned()).collect();
+            if inputs.len() < 2 {
+                // Nothing to merge: rewrite the oldest file that has aged into
+                // the cold tier but was written plain. Each file is rewritten
+                // this way at most once (the output is marked cold).
+                inputs = files
+                    .iter()
+                    .filter(|f| !f.meta.cold && cold(f))
+                    .min_by_key(|f| (f.meta.min_ts, f.no))
+                    .cloned()
+                    .into_iter()
+                    .collect();
+            }
+            inputs
+        };
+        if inputs.is_empty() {
+            return Ok(false);
+        }
+        let templates = inputs.iter().all(|f| cold(f));
+        let mut nos: Vec<u64> = inputs.iter().map(|f| f.no).collect();
+        nos.sort_unstable();
+        let no = self.next_file.fetch_add(1, Ordering::Relaxed);
+        let path = self.data_dir.join(datafile::file_name(no));
+        let tmp = path.with_extension("tmp");
+        let written = (|| -> Result<()> {
+            let f = self.env.open(&tmp, OpenMode::CreateNew)?;
+            let mut buf = core::mem::take(&mut scratch.write_buf);
+            let res = compact::merge(
+                &inputs,
+                EnvWriter::new(&f, &mut buf),
+                self.opts.compaction_codec,
+                templates,
+                self.opts.block_rows,
+                no,
+                &mut scratch,
+            );
+            scratch.write_buf = buf;
+            res?;
+            f.sync_data()?;
+            drop(f);
+            self.env.rename(&tmp, &path)?;
+            self.env.sync_dir(&self.data_dir)?;
+            Ok(())
+        })();
+        if let Err(e) = written {
+            let _ = self.env.remove(&tmp);
+            return Err(e);
+        }
+        let out = DataFile::open(&self.env, &path, no)?;
+        let rows: u64 = inputs.iter().map(|f| f.meta.rows).sum();
+        if out.meta.rows != rows {
+            let _ = self.env.remove(&path);
+            return Err(Error::Corrupt("compaction lost rows"));
+        }
+        drop(inputs);
+        let swapped = {
+            let _g = lock(&self.swap_lock);
+            self.replace_files(&nos, out)?
+        };
+        if swapped {
+            self.compactions.fetch_add(1, Ordering::Relaxed);
+        } else {
+            // Retention deleted an input meanwhile; the output is not live.
+            let _ = self.env.remove(&path);
+            let _ = self.env.sync_dir(&self.data_dir);
+        }
+        Ok(swapped)
+    }
+
     fn retention_loop(&self) {
         let (m, cv) = &self.retention;
         let mut stop = lock(m);
@@ -542,42 +739,74 @@ impl<E: Env> Inner<E> {
     /// brings them back), then out of the readers' view, then from disk.
     /// Scans already running keep their open handles and finish normally.
     fn remove_files(&self, pick: impl FnOnce(&[FileInfo]) -> Vec<u64>) -> Result<DropStats> {
-        let _guard = lock(&self.drop_lock);
-        let mut infos = Vec::new();
-        for shard in &self.shards {
-            let g = lock(&shard.state);
-            infos.extend(g.files.iter().map(|f| FileInfo {
-                no: f.no,
-                max_ts: f.meta.max_ts,
-                bytes: f.bytes,
-            }));
-        }
+        let _guard = lock(&self.swap_lock);
+        let infos: Vec<FileInfo> = lock(&self.files)
+            .iter()
+            .map(|f| FileInfo { no: f.no, min_ts: f.meta.min_ts, max_ts: f.meta.max_ts, bytes: f.bytes })
+            .collect();
         let mut chosen = pick(&infos);
         chosen.sort_unstable();
         chosen.dedup();
-        let mut st = DropStats::default();
         if chosen.is_empty() {
-            return Ok(st);
+            return Ok(DropStats::default());
         }
         let records: Vec<Record> = chosen.iter().map(|&no| Record::RemoveFile { no }).collect();
         let logged = manifest::append_all(&self.manifest, &records);
         // Hide the files even if logging failed: a failed (unsynced) record
         // may still be durable, so the drop may or may not survive a crash,
         // but readers never see a file that might already be deleted.
-        for shard in &self.shards {
-            let mut g = lock(&shard.state);
-            g.files.retain(|f| {
-                let gone = chosen.binary_search(&f.no).is_ok();
-                if gone {
-                    st.files += 1;
-                    st.rows += f.meta.rows;
-                    st.bytes += f.bytes;
-                }
-                !gone
-            });
-        }
+        let st = self.retire(&chosen, None);
         logged?;
-        for &no in &chosen {
+        self.unlink(&chosen)?;
+        self.removed.fetch_add(st.files, Ordering::Relaxed);
+        Ok(st)
+    }
+
+    /// Replaces files `inputs` (sorted) with `output`, which holds the same
+    /// rows. Returns false, changing nothing, if an input is no longer live
+    /// (retention deleted it meanwhile). Caller holds `swap_lock`.
+    pub(crate) fn replace_files(&self, inputs: &[u64], output: DataFile<E>) -> Result<bool> {
+        {
+            let files = lock(&self.files);
+            let live = inputs.iter().filter(|no| files.iter().any(|f| f.no == **no)).count();
+            if live != inputs.len() {
+                return Ok(false);
+            }
+        }
+        let mut records = Vec::with_capacity(inputs.len() + 1);
+        records.push(Record::AddFile { no: output.no, shard: 0, replay_from: Lsn::default() });
+        records.extend(inputs.iter().map(|&no| Record::RemoveFile { no }));
+        // One log record: after a crash either the output or the inputs are
+        // live, never both. If logging fails nothing changes for readers:
+        // both sides hold the same rows, and the next open sorts it out.
+        manifest::append_all(&self.manifest, &records)?;
+        self.retire(inputs, Some(output));
+        self.unlink(inputs)?;
+        Ok(true)
+    }
+
+    /// Removes `nos` (sorted) from the readers' view, adding `add` in the
+    /// same step.
+    fn retire(&self, nos: &[u64], add: Option<DataFile<E>>) -> DropStats {
+        let mut st = DropStats::default();
+        let mut files = lock(&self.files);
+        files.retain(|f| {
+            let gone = nos.binary_search(&f.no).is_ok();
+            if gone {
+                st.files += 1;
+                st.rows += f.meta.rows;
+                st.bytes += f.bytes;
+            }
+            !gone
+        });
+        if let Some(f) = add {
+            files.push(Arc::new(f));
+        }
+        st
+    }
+
+    fn unlink(&self, nos: &[u64]) -> Result<()> {
+        for &no in nos {
             match self.env.remove(&self.data_dir.join(datafile::file_name(no))) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -585,11 +814,10 @@ impl<E: Env> Inner<E> {
             }
         }
         self.env.sync_dir(&self.data_dir)?;
-        self.removed.fetch_add(st.files, Ordering::Relaxed);
-        Ok(st)
+        Ok(())
     }
 
-    fn check(g: &ShardState<E>) -> Result<()> {
+    fn check(g: &ShardState) -> Result<()> {
         if let Some(e) = g.error {
             return Err(e);
         }
@@ -603,8 +831,8 @@ impl<E: Env> Inner<E> {
     fn rotate<'a>(
         &self,
         shard: &'a Shard<E>,
-        mut g: MutexGuard<'a, ShardState<E>>,
-    ) -> Result<MutexGuard<'a, ShardState<E>>> {
+        mut g: MutexGuard<'a, ShardState>,
+    ) -> Result<MutexGuard<'a, ShardState>> {
         while g.pending.len() >= self.opts.max_pending_flushes {
             Self::check(&g)?;
             g = shard.room.wait(g).unwrap_or_else(PoisonError::into_inner);
@@ -690,11 +918,14 @@ impl<E: Env> Inner<E> {
         let ptr = Arc::as_ptr(&arena);
         // Drop our handle so the queue's is the last one and can be reused.
         drop(arena);
+        // Lock order: files, then the shard. Readers see the rows either in
+        // the buffer or in the file, never both or neither.
+        let mut files = lock(&self.files);
         let mut g = lock(&shard.state);
         match res {
             Ok(file) => {
                 if let Some(f) = file {
-                    g.files.push(Arc::new(f));
+                    files.push(Arc::new(f));
                 }
                 if let Some(mut done) = g.pending.pop_front() {
                     if Arc::as_ptr(&done) != ptr {
@@ -708,6 +939,9 @@ impl<E: Env> Inner<E> {
                     }
                 }
                 shard.room.notify_all();
+                drop(g);
+                drop(files);
+                self.wake_compaction();
                 Ok(())
             }
             Err(e) => {
