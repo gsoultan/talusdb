@@ -972,11 +972,26 @@ collects many nodes) is configured, the engine also streams its data there in
 the background. The server is optional: with no server configured, none of
 this code runs and nothing changes on the write path.
 
+**No code in the application.** A third-party application only opens the
+database and writes; it never calls a sync API. Shipping is configured outside
+the application, and the engine picks it up when it opens the database and
+whenever the configuration changes:
+
+- a `talus.toml` file in the database directory, usually written by
+  `talus-agent enroll --hub https://hub:7700 --token …` (which also installs
+  the node's certificate), or
+- environment variables (`TALUS_SERVER`, `TALUS_NODE_ID`, `TALUS_TOKEN`) for
+  containers.
+
 ```rust
-let db = Talus::open("/var/lib/talus", Options::default()
-    .ship_to(Ship::server("https://hub:7700").node_id("web-3").token(..)))?;
-db.write(&mut batch, Durability::GroupCommit)?;   // same call as without a server
+// The application's code is the same with or without a server:
+let db = Talus::open("/var/lib/talus", Options::default())?;
+db.write(&mut batch, Durability::GroupCommit)?;
 ```
+
+An `Options::ship_to(..)` builder exists for programs that want to set it in
+code, but it is never required. The server design is settled in the server
+project; this section covers what the engine provides.
 
 How it works:
 
