@@ -485,6 +485,16 @@ impl Worker {
             }
             return Ok(());
         }
+        // Whole block in range and in one window, no message filter: the
+        // block summary has its rows per source and severity.
+        if !p.message
+            && whole
+            && p.window_of(m.min_ts) == p.window_of(m.max_ts)
+            && self.summary_unit(f, source, b, p)?
+        {
+            self.st.blocks_skipped += 1;
+            return Ok(());
+        }
         f.read_block(b, &mut self.buf)?;
         self.block.decode(&self.buf, Columns::NO_BODY, &mut self.codecs)?;
         self.st.blocks_read += 1;
@@ -511,18 +521,81 @@ impl Worker {
             res?;
         } else {
             self.block.decode_bodies(&self.buf, lo..hi, source, &mut self.codecs)?;
-            for i in lo..hi {
-                let Some(r) = self.block.row(i) else { continue };
+            // Search the pattern's longest literal across all the bodies at
+            // once, and split only the lines it is found in.
+            let mut i = lo;
+            while i < hi {
+                let found = {
+                    let Some((body, offs)) = self.block.bodies() else {
+                        return Err(Error::Corrupt("bodies"));
+                    };
+                    let from = offs.get(i).copied().unwrap_or(0) as usize;
+                    let to = offs.get(hi).copied().unwrap_or(0) as usize;
+                    match body.get(from..to).and_then(|hay| self.pat.find_literal(hay)) {
+                        // The row holding byte `from + at`.
+                        Some(at) => {
+                            let pos = (from + at) as u64;
+                            i + offs.get(i + 1..hi).unwrap_or_default().partition_point(|&o| o <= pos)
+                        }
+                        None => break,
+                    }
+                };
+                i = found + 1;
+                let Some(r) = self.block.row(found) else { continue };
                 if source.is_some_and(|s| s != r.source) || r.severity < p.min_severity {
                     continue;
                 }
                 self.st.lines_parsed += 1;
                 if let Some(v) = self.pat.match_line(r.body) {
-                    self.row(f, p, source, i, v)?;
+                    self.row(f, p, source, found, v)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Adds block `b` from its summary. Returns `false` if it has none.
+    fn summary_unit<E: Env>(
+        &mut self,
+        f: &DataFile<E>,
+        source: Option<u32>,
+        b: usize,
+        p: &Plan,
+    ) -> Result<bool> {
+        let window = p.window_of(f.block_meta(b).map_or(0, |m| m.min_ts));
+        let mut res = Ok(());
+        let found = f.block_summary(b, |src, sev, n| {
+            if res.is_err() || source.is_some_and(|s| s != src) || sev < p.min_severity || n == 0 {
+                return;
+            }
+            let key = match p.group {
+                GroupBy::Nothing => Ok(UNSET),
+                GroupBy::Severity => Ok(u32::from(sev)),
+                GroupBy::Source => self.source_group(f, src),
+            };
+            res = key.and_then(|k| self.table.acc(window, k).map(|a| a.add(n, None)));
+            if res.is_ok() {
+                self.st.rows += n;
+            }
+        })?;
+        res?;
+        Ok(found)
+    }
+
+    /// Group id of file-local source `src`.
+    #[inline]
+    fn source_group<E: Env>(&mut self, f: &DataFile<E>, src: u32) -> Result<u32> {
+        match self.remap.get(src as usize).copied() {
+            Some(k) if k != UNSET => Ok(k),
+            Some(_) => {
+                let k = self.table.source_key(f.source_name(src))?;
+                if let Some(s) = self.remap.get_mut(src as usize) {
+                    *s = k;
+                }
+                Ok(k)
+            }
+            None => Err(Error::Corrupt("source id")),
+        }
     }
 
     /// Adds row `i` of the decoded block, if it passes the filters.
@@ -544,17 +617,7 @@ impl Worker {
         let key = match p.group {
             GroupBy::Nothing => UNSET,
             GroupBy::Severity => u32::from(sev),
-            GroupBy::Source => match self.remap.get(src as usize).copied() {
-                Some(k) if k != UNSET => k,
-                Some(_) => {
-                    let k = self.table.source_key(f.source_name(src))?;
-                    if let Some(s) = self.remap.get_mut(src as usize) {
-                        *s = k;
-                    }
-                    k
-                }
-                None => return Err(Error::Corrupt("source id")),
-            },
+            GroupBy::Source => self.source_group(f, src)?,
         };
         self.table.acc(p.window_of(ts), key)?.add(1, v);
         self.st.rows += 1;

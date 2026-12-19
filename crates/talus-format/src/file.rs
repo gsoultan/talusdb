@@ -1,16 +1,19 @@
 //! Data files (`.tsst`): blocks in time order, a block index and a footer.
 //!
 //! ```text
-//! block 0 | ... | block n | tables | index (32 bytes per block) | footer (64 bytes)
+//! block 0 | ... | block n | summaries | tables | index (32 bytes per block) | footer (64 bytes)
 //!
 //! index entry: offset u64 | len u32 | rows u32 | min_ts u64 | max_ts u64
 //! footer:      magic "TSST" | version u8 | flags u8 | pad 2 | index_offset u64
-//!              | blocks u32 | pad 4 | rows u64 | min_ts u64 | max_ts u64
+//!              | blocks u32 | summaries_len u32 | rows u64 | min_ts u64 | max_ts u64
 //!              | index_crc u32 | tables_len u32 | tables_crc u32 | footer_crc u32
 //! ```
 //!
 //! Flags: bit 0 is set on files written for the cold tier (log templates
-//! allowed). Older files have no flags.
+//! allowed); bit 1 on files with a summaries section ([`crate::summary`]),
+//! whose length (checksum included) is `summaries_len`. Older files have no
+//! flags and 0 there; older readers skip the section, since the tables are
+//! found from the index offset.
 //!
 //! Blocks are sorted by time and do not overlap, so a time range maps to a
 //! contiguous run of blocks found by binary search.
@@ -50,6 +53,7 @@ pub struct FileMeta {
 }
 
 const FLAG_COLD: u8 = 1;
+const FLAG_SUMMARY: u8 = 2;
 
 /// One block index entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,12 +73,21 @@ pub struct FileWriter<W: Write> {
     offset: u64,
     index: Vec<u8>,
     meta: FileMeta,
+    summaries: Vec<u8>,
+    summarized: bool,
 }
 
 impl<W: Write> FileWriter<W> {
     /// Starts a file at the beginning of `w`.
     pub fn new(w: W) -> Self {
-        Self { w, offset: 0, index: Vec::new(), meta: FileMeta::default() }
+        Self {
+            w,
+            offset: 0,
+            index: Vec::new(),
+            meta: FileMeta::default(),
+            summaries: Vec::new(),
+            summarized: false,
+        }
     }
 
     /// Marks the file as written for the cold tier (see [`FileMeta::cold`]).
@@ -85,9 +98,21 @@ impl<W: Write> FileWriter<W> {
     /// Appends an encoded block. Blocks must be in time order and must not
     /// overlap the previous block.
     pub fn add_block(&mut self, block: &[u8]) -> Result<()> {
+        self.add_block_with(block, &[])
+    }
+
+    /// Appends an encoded block with its summary entry
+    /// ([`crate::BlockBuilder::summary`]; empty for none).
+    pub fn add_block_with(&mut self, block: &[u8], summary: &[u8]) -> Result<()> {
         let meta = block::read_meta(block)?;
         if meta.rows == 0 {
             return Ok(());
+        }
+        if summary.first().is_some_and(|&n| n != 0) {
+            self.summaries.extend_from_slice(summary);
+            self.summarized = true;
+        } else {
+            self.summaries.push(0);
         }
         if self.meta.blocks > 0 && meta.min_ts < self.meta.max_ts {
             return Err(Error::Unsorted);
@@ -121,17 +146,25 @@ impl<W: Write> FileWriter<W> {
         let mut tb = Vec::new();
         tables::encode(t, &mut tb)?;
         let tables_len = u32::try_from(tb.len()).map_err(|_| Error::TooLarge("tables"))?;
+        let mut summaries_len = 0u32;
+        if self.summarized {
+            let crc = crc32c::crc32c(&self.summaries);
+            self.summaries.extend_from_slice(&crc.to_le_bytes());
+            summaries_len = u32::try_from(self.summaries.len()).map_err(|_| Error::TooLarge("summaries"))?;
+            self.w.write_all(&self.summaries)?;
+            self.offset += u64::from(summaries_len);
+        }
         self.w.write_all(&tb)?;
         let index_at = self.offset + u64::from(tables_len);
         self.w.write_all(&self.index)?;
         let mut f = Vec::with_capacity(FOOTER_LEN);
         f.extend_from_slice(&MAGIC);
         f.push(VERSION);
-        f.push(if self.meta.cold { FLAG_COLD } else { 0 });
+        f.push(if self.meta.cold { FLAG_COLD } else { 0 } | if self.summarized { FLAG_SUMMARY } else { 0 });
         f.extend_from_slice(&[0; 2]);
         f.extend_from_slice(&index_at.to_le_bytes());
         f.extend_from_slice(&self.meta.blocks.to_le_bytes());
-        f.extend_from_slice(&[0; 4]);
+        f.extend_from_slice(&summaries_len.to_le_bytes());
         f.extend_from_slice(&self.meta.rows.to_le_bytes());
         f.extend_from_slice(&self.meta.min_ts.to_le_bytes());
         f.extend_from_slice(&self.meta.max_ts.to_le_bytes());
@@ -157,11 +190,13 @@ pub struct FileReader<'a> {
     index: &'a [u8],
     tables: Tables<'a>,
     meta: FileMeta,
+    summaries: Option<&'a [u8]>,
 }
 
 struct Footer {
     index_at: u64,
     meta: FileMeta,
+    summaries_len: u32,
     index_crc: u32,
     tables_len: u32,
     tables_crc: u32,
@@ -189,10 +224,18 @@ fn parse_footer(footer: &[u8]) -> Result<Footer> {
     c.bytes(2)?;
     let index_at = c.u64()?;
     let blocks = c.u32()?;
-    c.bytes(4)?;
+    let summaries_len = c.u32()?;
+    let summaries_len = if flags & FLAG_SUMMARY != 0 { summaries_len } else { 0 };
     let cold = flags & FLAG_COLD != 0;
     let meta = FileMeta { blocks, rows: c.u64()?, min_ts: c.u64()?, max_ts: c.u64()?, cold };
-    Ok(Footer { index_at, meta, index_crc: c.u32()?, tables_len: c.u32()?, tables_crc: c.u32()? })
+    Ok(Footer {
+        index_at,
+        meta,
+        summaries_len,
+        index_crc: c.u32()?,
+        tables_len: c.u32()?,
+        tables_crc: c.u32()?,
+    })
 }
 
 /// Given the last [`FOOTER_LEN`] bytes of a file, returns how many bytes at
@@ -201,7 +244,7 @@ fn parse_footer(footer: &[u8]) -> Result<Footer> {
 pub fn tail_len(footer: &[u8]) -> Result<u64> {
     let f = parse_footer(footer)?;
     let index_len = u64::from(f.meta.blocks) * ENTRY_LEN as u64;
-    Ok(u64::from(f.tables_len) + index_len + FOOTER_LEN as u64)
+    Ok(u64::from(f.summaries_len) + u64::from(f.tables_len) + index_len + FOOTER_LEN as u64)
 }
 
 impl<'a> FileReader<'a> {
@@ -241,9 +284,17 @@ impl<'a> FileReader<'a> {
             return Err(Error::Checksum);
         }
         let tables = tables::decode(tb)?;
-        let r = Self { data, base, index, tables, meta };
+        let summaries = match f.summaries_len as usize {
+            0 => None,
+            n => {
+                let at = tables_at.checked_sub(n).ok_or(Error::Corrupt("summaries offset"))?;
+                Some(data.get(at..tables_at).ok_or(Error::Corrupt("summaries"))?)
+            }
+        };
+        let r = Self { data, base, index, tables, meta, summaries };
         // Validate every entry once so later lookups cannot go out of bounds.
-        let tables_abs = base + tables_at as u64;
+        // Blocks end where the summaries (or else the tables) begin.
+        let tables_abs = base + (tables_at - summaries.map_or(0, <[u8]>::len)) as u64;
         let mut prev_max = 0u64;
         let mut rows = 0u64;
         for i in 0..blocks as usize {
@@ -264,6 +315,12 @@ impl<'a> FileReader<'a> {
     /// File summary.
     pub fn meta(&self) -> FileMeta {
         self.meta
+    }
+
+    /// The summaries section, checksum included (see [`crate::summary`]),
+    /// if the file has one. Checked by [`crate::summary::split`].
+    pub fn summaries(&self) -> Option<&'a [u8]> {
+        self.summaries
     }
 
     /// Name tables and origin of the file.
@@ -348,6 +405,43 @@ mod tests {
                 v.dedup_by_key(|r| r.0);
                 (v, n)
             })
+    }
+
+    #[test]
+    fn summaries_round_trip_and_tail_covers_them() {
+        let mut codecs = Codecs::new();
+        let mut b = BlockBuilder::new();
+        let mut buf = Vec::new();
+        let mut w = FileWriter::new(Vec::new());
+        for blk in 0..3u64 {
+            for i in 0..10u64 {
+                b.push(blk * 100 + i, (i % 3) as u32, (i % 2) as u8 + 3, b"x 1").unwrap();
+            }
+            buf.clear();
+            b.finish(Codec::Lz4, &mut codecs, &mut buf).unwrap();
+            // The middle block is written without its summary.
+            let summary = if blk == 1 { &[][..] } else { b.summary() };
+            w.add_block_with(&buf, summary).unwrap();
+        }
+        let file = w.finish().unwrap().0;
+        let footer = &file[file.len() - FOOTER_LEN..];
+        let tail = tail_len(footer).unwrap() as usize;
+        let base = file.len() - tail;
+        let r = FileReader::open_tail(&file[base..], base as u64).unwrap();
+        let sec = r.summaries().unwrap();
+        let mut offs = Vec::new();
+        crate::summary::split(sec, 3, &mut offs).unwrap();
+        let mut total = 0;
+        for blk in 0..3 {
+            let entry = &sec[offs[blk] as usize..offs[blk + 1] as usize];
+            let has = crate::summary::for_each(entry, |_, _, n| total += n).unwrap();
+            assert_eq!(has, blk != 1);
+        }
+        assert_eq!(total, 20);
+        // Blocks still decode, and a file with no summaries has none.
+        let r = FileReader::open(&file).unwrap();
+        assert_eq!(r.meta().rows, 30);
+        assert!(FileReader::open(&write_file(&[(1, b"a".to_vec())], 1)).unwrap().summaries().is_none());
     }
 
     #[test]

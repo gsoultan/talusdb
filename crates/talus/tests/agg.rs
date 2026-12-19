@@ -372,3 +372,37 @@ fn averages_and_empty_results() {
         assert_eq!(a.buckets().count(), 0);
     }
 }
+
+#[test]
+fn block_summaries_answer_filtered_counts_without_reading_blocks() {
+    let env = SimEnv::new(34);
+    let db = Talus::open_with(env, &PathBuf::from("/db"), opts(false)).unwrap();
+    let mut rows = gen_rows(34, 4000);
+    // Severities of 8 and up do not fit a summary: those blocks are read.
+    for (i, r) in rows.iter_mut().enumerate().skip(3000) {
+        r.2 = if i % 2 == 0 { 9 } else { 1 };
+    }
+    write_all(&db, &rows, 100);
+    db.flush().unwrap();
+    let mut a = db.aggregator();
+    let all = Spec {
+        start: 0,
+        end: u64::MAX,
+        source: None,
+        min_severity: 0,
+        window: 0,
+        group: G::Nothing,
+        msg: None,
+    };
+    for q in [
+        Spec { group: G::Severity, ..all },
+        Spec { group: G::Source, min_severity: 4, ..all },
+        Spec { source: Some(b"svc-1"), min_severity: 5, ..all },
+        Spec { window: 1_000_000_000, group: G::Source, ..all },
+    ] {
+        let (got, st) = run(&db, &mut a, &q);
+        assert_eq!(got, brute(&rows, &q), "{q:?}");
+        assert!(st.blocks_skipped > 0, "summaries should answer whole blocks: {q:?} {st:?}");
+        assert!(st.blocks_read > 0, "blocks with severity 9 have no summary: {q:?} {st:?}");
+    }
+}
