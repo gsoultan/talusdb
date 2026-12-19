@@ -994,6 +994,62 @@ A `talus-bench` binary and `criterion` micro-benchmarks:
 Data sets: synthetic generators with realistic templates plus public log
 corpora (for example the Loghub collection) for compression numbers.
 
+### 15.1 Head-to-head comparison
+
+The goal is for TalusDB to beat general-purpose engines (RocksDB, Pebble) and
+log databases on log workloads, on the same machine and the same data, with
+the results and scripts published in the repository so anyone can rerun them.
+
+**Contenders**
+
+| Group | Systems | How they run in the harness |
+|---|---|---|
+| Embedded LSM engines | RocksDB (`rust-rocksdb`), Pebble (small Go driver), Badger (Go), fjall (Rust) | Library calls in-process, same thread counts |
+| Log / analytics databases | ClickHouse (MergeTree), Grafana Loki, VictoriaLogs, Elasticsearch / OpenSearch, Quickwit | Docker on the same host, bulk ingest API, same CPU and memory limits |
+| Metrics / time-series databases | Prometheus (TSDB), VictoriaMetrics, InfluxDB 3 | Docker on the same host, remote-write ingest; compared once the numeric series type (13.1) exists |
+
+**Fairness rules**
+
+- Same hardware, same disk, same CPU and memory limits, page cache dropped
+  before each cold-read run.
+- Same durability: every system runs once with WAL + group fsync and once
+  with its fastest "no sync" setting; results are reported side by side.
+- Each engine uses the key layout its own docs recommend for time-series logs
+  (for RocksDB / Pebble: `(ts, source, seq)` big-endian keys, body as value,
+  zstd compression, bloom filters, tuned block cache). Tuning is in the repo
+  and maintainers of each project are invited to improve it.
+- Every number is a median of 5 runs, with p99 / p99.9 for latency, and the
+  run configuration is committed with the result.
+
+**Workloads**
+
+| Workload | Metric | What "beating" means |
+|---|---|---|
+| Ingest 1B records (200-byte lines) | records/s, CPU-seconds, bytes written to disk | Higher throughput **and** lower CPU and write amplification |
+| Final storage size | bytes on disk per record | Smaller |
+| Time-range scan (1 hour out of 30 days) | time to first row, rows/s | Faster |
+| Latest 100 records for one source | p50 / p99 latency | Faster |
+| Field filter (`status >= 500 and host = X`) over 1 day | latency, bytes read | Faster (RocksDB / Pebble need a full range scan + decode for this) |
+| Text search for one request id over 7 days | latency | Faster |
+| Retention: delete the oldest day | time, write amplification, impact on ingest p99 | Faster, no ingest stall |
+| Mixed: ingest at 80% of max while queries run | ingest p99.9, query p99 | Lower tail latency |
+| Metrics: 1M active series, 10 s scrape interval (vs Prometheus and others) | samples/s ingested, bytes per sample, memory per series, `rate()` / `avg over 5m` query latency | Higher ingest, ≤ Prometheus's ~1.3 bytes/sample, less memory per series |
+
+**Why TalusDB should win, and where it may not.** On log workloads the
+general LSM engines pay for features logs do not use: per-key skiplist
+inserts, leveled compaction (10–30x write amplification), row-oriented blocks
+and tombstone-based deletes. TalusDB avoids all of these by design. RocksDB and
+Pebble will still be strong on random point lookups by key and on updates,
+which TalusDB does not target; the report will show those cases honestly
+rather than leave them out. Against ClickHouse and VictoriaLogs, the expected
+edge is lower ingest CPU, zero freshness delay and smaller memory use; their
+query engines are mature, so query results there will be the real test.
+
+**When.** The ingest and storage comparisons run as soon as the write path is
+end to end (build step 3); query comparisons follow step 6; the full report
+is build step 9.
+
+
 ---
 
 ## 16. Crates and project layout
@@ -1051,7 +1107,8 @@ inside TalusDB.
 8. Extensions (section 13): numeric series, entity index and latest-value
    table, standing queries, then SIEM (hash chain, WORM, encryption) and IoT
    (small mode, file adoption for sync).
-9. Benchmarks at the 1B and 10B record scale; tune block size, arena size,
+9. Head-to-head report against RocksDB, Pebble and log databases (15.1), and
+   benchmarks at the 1B and 10B record scale; tune block size, arena size,
    compression levels.
 
 ---

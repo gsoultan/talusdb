@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/talus-format", "crates/talus-env", "crates/talus-testkit"]
+members = ["crates/talus-format", "crates/talus-env", "crates/talus-testkit", "crates/talus-wal"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,6 +18,7 @@ criterion = { version = "0.5", default-features = false }
 talus-format = { path = "crates/talus-format" }
 talus-env = { path = "crates/talus-env" }
 talus-testkit = { path = "crates/talus-testkit" }
+talus-wal = { path = "crates/talus-wal" }
 
 # No-panic policy (DESIGN.md 11.2): these lints fail the build.
 [workspace.lints.clippy]

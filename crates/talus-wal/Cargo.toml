@@ -1,0 +1,24 @@
+[package]
+name = "talus-wal"
+description = "Segmented write-ahead log with group commit for TalusDB."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+crc32c.workspace = true
+talus-env.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+criterion.workspace = true
+talus-testkit.workspace = true
+
+[[bench]]
+name = "wal"
+harness = false
+
+[lints]
+workspace = true
