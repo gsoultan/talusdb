@@ -44,7 +44,9 @@ fn kill_child() {
     let mut b = WriteBatch::new();
     let mut id = start;
     let mut rng = Rng::new(start);
-    for round in 0u64.. {
+    let mut round = 0u64;
+    loop {
+        round += 1;
         b.clear();
         let n = 1 + rng.below(60);
         for _ in 0..n {
@@ -57,7 +59,7 @@ fn kill_child() {
         db.write_with(&b, Durability::Synced).unwrap();
         writeln!(out.lock(), "A {}", id - 1).unwrap();
         out.lock().flush().unwrap();
-        if round % 40 == 39 {
+        if round % 40 == 0 {
             let cutoff = ts_of(id.saturating_sub(2000));
             writeln!(out.lock(), "D {cutoff}").unwrap();
             out.lock().flush().unwrap();
