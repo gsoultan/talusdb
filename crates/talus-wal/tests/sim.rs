@@ -1,0 +1,197 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+//! Crash and fault tests on the simulated disk.
+
+use std::path::{Path, PathBuf};
+
+use proptest::prelude::*;
+use talus_env::{Faults, SimEnv};
+use talus_wal::{Durability, Error, Lsn, Options, Wal, replay};
+
+fn dir() -> PathBuf {
+    PathBuf::from("/db/wal")
+}
+
+fn opts(segment_size: u64) -> Options {
+    Options { segment_size, recycle: 2, buffer_capacity: 64 }
+}
+
+fn payload(i: u32, len: usize) -> Vec<u8> {
+    let mut p = i.to_le_bytes().to_vec();
+    p.resize(len.max(4), (i % 251) as u8);
+    p
+}
+
+fn read_all(env: &SimEnv, dir: &Path) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    replay(env, dir, Lsn::default(), &mut Vec::new(), |_, p| {
+        out.push(p.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    out
+}
+
+#[test]
+fn round_trip_across_segments_with_reuse() {
+    let env = SimEnv::new(1);
+    let wal = Wal::open(env.clone(), &dir(), opts(512)).unwrap();
+    let mut all = Vec::new();
+    for i in 0..500u32 {
+        let p = payload(i, 10 + (i as usize % 40));
+        wal.append(&p, Durability::Synced).unwrap();
+        all.push(p);
+        if i % 100 == 99 {
+            // Pretend everything so far was flushed to data files.
+            let keep = wal.current_segment();
+            wal.release_before(keep).unwrap();
+            all.clear();
+        }
+    }
+    wal.close().unwrap();
+    let st = wal.stats();
+    assert!(st.rotations > 10, "{st:?}");
+    assert!(st.reused > 0, "segments should be reused: {st:?}");
+    // Records released earlier are gone; recycled files never replay stale data.
+    let got = read_all(&env, &dir());
+    assert!(got.ends_with(&all), "replay must end with the unreleased records");
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Op {
+    Append(usize, Durability),
+    Flush,
+    Release,
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        6 => (1usize..120, prop_oneof![Just(Durability::Buffered), Just(Durability::Written), Just(Durability::Synced)])
+            .prop_map(|(n, d)| Op::Append(n, d)),
+        1 => Just(Op::Flush),
+        1 => Just(Op::Release),
+    ]
+}
+
+/// Runs ops; returns (records appended in order, how many were acknowledged as
+/// synced, the first released record index).
+fn run(env: &SimEnv, ops: &[Op], start: u32) -> (Vec<Vec<u8>>, usize, Result<(), Error>) {
+    let wal = match Wal::open(env.clone(), &dir(), opts(400)) {
+        Ok(w) => w,
+        Err(e) => return (Vec::new(), 0, Err(e)),
+    };
+    let mut appended = Vec::new();
+    let mut synced = 0;
+    for (i, op) in ops.iter().enumerate() {
+        let r = match *op {
+            Op::Append(n, d) => {
+                let p = payload(start + i as u32, n);
+                let r = wal.append(&p, d);
+                if r.is_ok() || !matches!(r, Err(Error::BadRecordSize)) {
+                    appended.push(p);
+                }
+                if r.is_ok() && d == Durability::Synced {
+                    synced = appended.len();
+                }
+                r.map(|_| ())
+            }
+            Op::Flush => {
+                let r = wal.flush(true);
+                if r.is_ok() {
+                    synced = appended.len();
+                }
+                r
+            }
+            Op::Release => Ok(()),
+        };
+        if let Err(e) = r {
+            // After any error the log must refuse more writes.
+            assert!(matches!(wal.append(b"x", Durability::Written), Err(Error::Poisoned(_))));
+            return (appended, synced, Err(e));
+        }
+    }
+    (appended, synced, Ok(()))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 300, ..ProptestConfig::default() })]
+
+    /// After a crash, replay returns exactly a prefix of what was appended,
+    /// and that prefix includes every record acknowledged as synced. Then the
+    /// log can be reopened and appended to, and the same holds again.
+    #[test]
+    fn crash_recovery(seed: u64, ops1 in proptest::collection::vec(op(), 1..60), ops2 in proptest::collection::vec(op(), 1..30)) {
+        let env = SimEnv::new(seed);
+        let (a1, s1, r1) = run(&env, &ops1, 0);
+        prop_assert!(r1.is_ok());
+        env.crash();
+        let got1 = read_all(&env, &dir());
+        prop_assert!(got1.len() >= s1, "lost synced records: got {} want >= {}", got1.len(), s1);
+        prop_assert_eq!(&got1[..], &a1[..got1.len()]);
+
+        let (a2, s2, r2) = run(&env, &ops2, 10_000);
+        prop_assert!(r2.is_ok());
+        env.crash();
+        let got2 = read_all(&env, &dir());
+        let mut want = got1.clone();
+        want.extend(a2.iter().cloned());
+        prop_assert!(got2.len() >= got1.len() + s2);
+        prop_assert_eq!(&got2[..], &want[..got2.len()]);
+    }
+
+    /// With random I/O failures: every operation either succeeds or poisons
+    /// the log, and after a crash nothing acknowledged as synced is lost and
+    /// nothing unexpected appears.
+    #[test]
+    fn faults_never_lose_acknowledged_records(seed: u64, ops in proptest::collection::vec(op(), 1..80)) {
+        let env = SimEnv::new(seed);
+        env.set_faults(Faults { write_error: 0.03, sync_error: 0.03, read_error: 0.0, capacity: None });
+        let (appended, synced, _) = run(&env, &ops, 0);
+        env.set_faults(Faults::default());
+        env.crash();
+        let got = read_all(&env, &dir());
+        prop_assert!(got.len() >= synced, "lost synced records: got {} want >= {}", got.len(), synced);
+        prop_assert!(got.len() <= appended.len());
+        prop_assert_eq!(&got[..], &appended[..got.len()]);
+    }
+
+    /// A full disk is reported as an error, never a panic or a lost
+    /// acknowledged record.
+    #[test]
+    fn disk_full(seed: u64, cap in 200u64..3000, ops in proptest::collection::vec(op(), 1..80)) {
+        let env = SimEnv::new(seed);
+        env.set_faults(Faults { capacity: Some(cap), ..Faults::default() });
+        let (appended, synced, _) = run(&env, &ops, 0);
+        env.crash();
+        let got = read_all(&env, &dir());
+        prop_assert!(got.len() >= synced);
+        prop_assert_eq!(&got[..], &appended[..got.len().min(appended.len())]);
+    }
+}
+
+#[test]
+fn rejects_bad_sizes() {
+    let env = SimEnv::new(3);
+    let wal = Wal::open(env, &dir(), opts(128)).unwrap();
+    assert_eq!(wal.append(b"", Durability::Buffered), Err(Error::BadRecordSize));
+    assert_eq!(wal.append(&[0; 100], Durability::Buffered), Err(Error::BadRecordSize));
+    assert!(wal.append(&[0; 80], Durability::Synced).is_ok());
+}
+
+#[test]
+fn replay_from_a_position_skips_earlier_records() {
+    let env = SimEnv::new(4);
+    let wal = Wal::open(env.clone(), &dir(), opts(300)).unwrap();
+    let mut lsns = Vec::new();
+    for i in 0..50u32 {
+        lsns.push(wal.append(&payload(i, 20), Durability::Synced).unwrap());
+    }
+    let from = lsns[30];
+    let mut got = Vec::new();
+    replay(&env, &dir(), from, &mut Vec::new(), |lsn, p| {
+        got.push((lsn, p.to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(got.len(), 20);
+    assert_eq!(got[0], (from, payload(30, 20)));
+}
