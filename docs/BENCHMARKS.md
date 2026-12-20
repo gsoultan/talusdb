@@ -233,31 +233,37 @@ for this work:
 
 All three returned the same counts and sums. Best of three; "one thread"
 is ClickHouse with `max_threads=1`, VictoriaLogs with `GOMAXPROCS=1`, and
-TalusDB with `RACE_AGG_THREADS=1`. This TalusDB run includes the block
-summaries (below). Raw output in
+TalusDB with `RACE_AGG_THREADS=1`. All engines were rerun in one session
+(the machine was faster than for the RocksDB and Pebble table above, so
+compare within this table). Raw output in
 [step5c-logdbs.jsonl](../bench/race/results/step5c-logdbs.jsonl).
 
 | Engine | Disk per row | count | hist | errors | latency |
 |---|---|---|---|---|---|
-| **TalusDB, recent data** | 19.6 B | **0.1 ms** | **23 ms** | **17 ms** | 285 ms |
-| **TalusDB, cold tier** | **11.0 B** | **0.1 ms** | **18 ms** | **17 ms** | **143 ms** |
-| ClickHouse | 33.0 B | 3.5 ms | 45 ms | 54 ms | 261 ms |
-| VictoriaLogs | 20.7 B | 29 ms | 72 ms | 80 ms | 397 ms |
+| **TalusDB, recent data** | 19.6 B | **0.1 ms** | **15 ms** | **12 ms** | **134 ms** |
+| **TalusDB, cold tier** | **11.0 B** | **0.1 ms** | **12 ms** | **10 ms** | **85 ms** |
+| ClickHouse | 33.0 B | 3.1 ms | 29 ms | 37 ms | 164 ms |
+| VictoriaLogs | 20.7 B | 23 ms | 59 ms | 61 ms | 293 ms |
 | *One thread:* | | | | | |
-| TalusDB, recent / cold | | **0.2 ms** | **68 / 62 ms** | **44 ms** | 883 / **432 ms** |
-| ClickHouse | | 3.9 ms | 170 ms | 193 ms | 746 ms |
-| VictoriaLogs | | 146 ms | 321 ms | 223 ms | 1,206 ms |
+| TalusDB, recent / cold | | **0.1 ms** | **60 / 45 ms** | **39 / 35 ms** | **530 / 332 ms** |
+| ClickHouse | | 2.6 ms | 99 ms | 118 ms | 578 ms |
+| VictoriaLogs | | 73 ms | 169 ms | 165 ms | 899 ms |
 
-- **count** is 35x faster than ClickHouse and 290x faster than VictoriaLogs:
-  TalusDB counts whole blocks from the file index.
-- **hist** is 2 to 4x faster, and **errors** 3 to 5x faster: block
-  summaries hold the rows per source and severity of each block, so whole
-  blocks are counted without being read.
-- **latency** in the cold tier is 1.7 to 2.8x faster than both (numbers
-  come straight from template columns). On recent data ClickHouse is
-  ahead, by 9% with threads and 18% on one thread: recent TalusDB files
-  are zstd (1.7x smaller than ClickHouse's LZ4), and zstd takes longer to
-  decompress. TalusDB still beats VictoriaLogs there.
+TalusDB is fastest on every query, with threads and on one thread:
+
+- **count** is 26 to 31x faster than ClickHouse and over 200x faster than
+  VictoriaLogs: whole blocks are counted from the file index.
+- **hist** is 1.6 to 2.4x faster than ClickHouse, and **errors** 3x faster:
+  block summaries hold the rows per source and severity of each block, so
+  whole blocks are counted without being read.
+- **latency** on recent data is 1.2x faster than ClickHouse with threads,
+  9% faster on one thread, and 1.7 to 2.2x faster than VictoriaLogs; the
+  cold tier, which reads numbers straight from template columns, is 1.7 to
+  1.9x faster than ClickHouse. Recent TalusDB files are zstd, which takes
+  longer to decompress than ClickHouse's LZ4; TalusDB makes up for it by
+  searching the longest fixed piece of the pattern (here
+  ` - - "GET /api/v1/users HTTP/1.1" 200 `, numbers included) across a
+  whole block, so only the lines that contain it are looked at.
 - **Storage:** TalusDB's recent files take 41% less disk than ClickHouse
   and about the same as VictoriaLogs; the cold tier takes 47% less than
   VictoriaLogs and 67% less than ClickHouse.

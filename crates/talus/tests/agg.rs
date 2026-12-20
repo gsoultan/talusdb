@@ -353,6 +353,8 @@ fn averages_and_empty_results() {
         b.push(1000 + i as u64, b"api", 3, line.as_bytes()).unwrap();
     }
     b.push(2000, b"api", 3, b"request 9 took slow").unwrap();
+    b.push(2001, b"api", 3, b"request 07 took 50ms").unwrap();
+    b.push(2002, b"api", 3, b"request 7 took 70ms").unwrap();
     db.write(&b).unwrap();
     let mut a = db.aggregator();
     for flushed in [false, true] {
@@ -363,11 +365,15 @@ fn averages_and_empty_results() {
         db.aggregate(&Aggregate::count(Query::all()).message("request {*} took {}ms"), &mut a).unwrap();
         let got: Vec<_> = a.buckets().collect();
         assert_eq!(got.len(), 1);
-        assert_eq!((got[0].count, got[0].sum, got[0].min, got[0].max), (4, 100, 10, 40));
-        assert_eq!(got[0].avg(), Some(25.0));
+        assert_eq!((got[0].count, got[0].sum, got[0].min, got[0].max), (6, 220, 10, 70));
         // Literal numbers must be equal.
         db.aggregate(&Aggregate::count(Query::all()).message("request 2 took {}ms"), &mut a).unwrap();
         assert_eq!(a.buckets().map(|b| b.sum).collect::<Vec<_>>(), vec![20]);
+        // ... as written: leading zeros count.
+        db.aggregate(&Aggregate::count(Query::all()).message("request 02 took {}ms"), &mut a).unwrap();
+        assert_eq!(a.buckets().count(), 0);
+        db.aggregate(&Aggregate::count(Query::all()).message("request 7 took {}ms"), &mut a).unwrap();
+        assert_eq!(a.buckets().map(|b| b.sum).collect::<Vec<_>>(), vec![70]);
         db.aggregate(&Aggregate::count(Query::range(0, 1000)), &mut a).unwrap();
         assert_eq!(a.buckets().count(), 0);
     }

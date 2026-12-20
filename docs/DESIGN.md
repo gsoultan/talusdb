@@ -655,7 +655,7 @@ Built in step 5c (`Talus::aggregate`, `crates/talus/src/agg.rs`):
 - Filters: time range, source, minimum severity, and a **message pattern**.
   A pattern is split into words and numbers like a log line (7.5): `{}` marks
   the number to measure, `{*}` matches any value, and other numbers must be
-  equal. `GET /api {*} took {}ms` counts those lines and sums their duration.
+  equal as written. `GET /api {*} took {}ms` counts those lines and sums their duration.
 - Grouping: a time window (aligned to multiples of its width), and nothing,
   source or severity. Buckets carry `count`, `sum`, `min`, `max` and `avg`.
 - Whole blocks inside the range and inside one window, with no row filter,
@@ -677,9 +677,11 @@ Built in step 5c (`Talus::aggregate`, `crates/talus/src/agg.rs`):
   from it for any source or severity filter and grouping. Blocks with a
   severity of 8 or more, or source ids of 2^16 or more, have none and are
   read. The section sits before the name tables, so older readers skip it.
-- Plain blocks: the pattern's longest literal is searched across all the
-  block's lines at once, and only lines containing it are matched, in one
-  pass that walks the template and the line together.
+- Plain blocks: numbers in a pattern match as written, so every piece of
+  the pattern between `{}` and `{*}` appears verbatim in a matching line.
+  The longest piece is searched across all the block's lines at once, and
+  only lines containing it are matched, in one pass that walks the
+  template and the line together.
 - Not yet: `top N`, percentiles, and group by fields (steps 6 and 7).
 
 ### 8.6 Cost and zero allocation
@@ -1243,9 +1245,10 @@ inside TalusDB.
    the queries that read rows are 2 to 40x faster. Then block summaries
    (rows per source and severity, per block, in each file) and a race
    against ClickHouse 26.11 and VictoriaLogs 1.121 on the same queries:
-   TalusDB is faster on count (35x and up), histograms (2 to 4x) and
-   errors by source (3 to 5x), and on latency in the cold tier; on recent
-   zstd data ClickHouse's LZ4 is 9 to 18% faster on latency.
+   TalusDB is fastest on every query, with threads and on one thread:
+   count (26x and up), histograms (1.6x and up), errors by source (3x and
+   up) and latency (1.1 to 1.9x over ClickHouse, 1.7x and up over
+   VictoriaLogs).
 6. Field columns, filters (field, source, token), the query compiler and
    vectorized evaluation, reverse scans, block cache.
 7. Aggregations (count, count by, histogram, top N) and the text query syntax.
