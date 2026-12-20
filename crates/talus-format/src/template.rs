@@ -170,8 +170,12 @@ fn slot_kinds(tmpl: &[u8], out: &mut Vec<u8>) {
 ///
 /// - `{}` marks the number to measure (at most one);
 /// - `{*}` matches any value;
-/// - any other number must be equal (`200` matches `200` and `0200`, not
-///   `201`). Hex runs longer than 16 characters match any value.
+/// - any other number must be equal as written (`200` matches `200`, not
+///   `201` or `0200`). Hex runs longer than 16 characters match any value.
+///
+/// So every piece of the pattern between `{}` and `{*}` (other than such
+/// long hex runs) appears verbatim in a matching line: the longest one is
+/// searched first, and only lines containing it are matched.
 ///
 /// Compile once with [`Pattern::compile`] and reuse: matching does not
 /// allocate after warm-up.
@@ -180,13 +184,14 @@ pub struct Pattern {
     /// The text last compiled, if that succeeded.
     text: Vec<u8>,
     compiled: bool,
-    /// Longest literal piece of the template: a line without it cannot
-    /// match, which is cheaper to rule out than splitting the line.
+    /// Longest fixed piece of the pattern: a line without it cannot match,
+    /// which is cheaper to rule out than matching the line.
     needle: Option<memchr::memmem::Finder<'static>>,
     tmpl: Vec<u8>,
     measure: Option<usize>,
-    /// (slot, kind, value) a matching line must have.
-    checks: Vec<(usize, u8, u64)>,
+    /// (slot, kind, value, width) a matching line must have; the width is
+    /// the digit count of a number written with leading zeros, else 0.
+    checks: Vec<(usize, u8, u64, u8)>,
     line: Vec<u8>,
     vals: Vec<u64>,
     widths: Vec<u8>,
@@ -270,14 +275,28 @@ impl Pattern {
         }
         for (slot, (&kind, &v)) in kinds.iter().zip(&self.vals).enumerate() {
             if kind != PH_STR && !is_marker.get(slot).copied().unwrap_or(true) {
-                self.checks.push((slot, kind, v));
+                let width = self.widths.get(slot).copied().unwrap_or(0);
+                self.checks.push((slot, kind, v, width));
             }
         }
         self.kinds = kinds;
-        let longest =
-            self.tmpl.split(|&b| is_placeholder(b)).max_by_key(|piece| piece.len()).unwrap_or_default();
-        if longest.len() >= 3 {
-            self.needle = Some(memchr::memmem::Finder::new(longest).into_owned());
+        // The longest fixed piece: text between markers, cut at long hex
+        // runs (which match any value).
+        let mut best = (0usize, 0usize);
+        let mut start = 0usize;
+        let ends = markers.get(..nm).unwrap_or_default().iter().map(|m| m.0).chain([self.line.len()]);
+        for end in ends {
+            let seg = self.line.get(start..end).unwrap_or_default();
+            for (a, b) in fixed_pieces(seg) {
+                if b - a > best.1 - best.0 {
+                    best = (start + a, start + b);
+                }
+            }
+            start = end + 1;
+        }
+        if best.1 - best.0 >= 3 {
+            let piece = self.line.get(best.0..best.1).unwrap_or_default();
+            self.needle = Some(memchr::memmem::Finder::new(piece).into_owned());
         }
         self.compiled = true;
         Ok(())
@@ -343,10 +362,11 @@ impl Pattern {
             } else {
                 (PH_STR, 0)
             };
-            if let Some(&&(s, k, want)) = checks.peek()
+            if let Some(&&(s, k, want, w)) = checks.peek()
                 && s == slot
             {
-                if k != kind || want != v {
+                let width = if run.len() > 1 && run.first() == Some(&b'0') { run.len() as u8 } else { 0 };
+                if k != kind || want != v || w != width {
                     return None;
                 }
                 checks.next();
@@ -361,6 +381,44 @@ impl Pattern {
         }
         (i == line.len()).then_some(measured)
     }
+}
+
+/// Ranges of `seg` that appear verbatim in every matching line: `seg` cut
+/// around runs that tokenize as long hex strings (any value matches those).
+fn fixed_pieces(seg: &[u8]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut i = 0usize;
+    let mut piece = 0usize;
+    let mut done = false;
+    core::iter::from_fn(move || {
+        while !done {
+            if i >= seg.len() {
+                done = true;
+                return Some((piece, seg.len()));
+            }
+            let start = i;
+            let (mut digits, mut letters) = (false, false);
+            while let Some(&c) = seg.get(i) {
+                match class(c) {
+                    DIGIT => digits = true,
+                    HEX_LETTER => letters = true,
+                    _ => break,
+                }
+                i += 1;
+            }
+            if i == start {
+                i += 1;
+                continue;
+            }
+            let len = i - start;
+            let long = digits && ((letters && len > 16) || len > 19);
+            if long {
+                let out = (piece, start);
+                piece = i;
+                return Some(out);
+            }
+        }
+        None
+    })
 }
 
 /// Number of variables in `text` (a prefix of a line).
@@ -866,7 +924,7 @@ impl TemplateDecoder {
             }
             slot_kinds(tmpl, &mut self.kinds);
             let kinds = &self.kinds;
-            let fits = pat.checks.iter().all(|&(slot, kind, _)| kinds.get(slot) == Some(&kind))
+            let fits = pat.checks.iter().all(|&(slot, kind, _, _)| kinds.get(slot) == Some(&kind))
                 && pat.measure.is_none_or(|slot| kinds.get(slot) == Some(&PH_DEC));
             if let (true, Some(x)) = (fits, self.pick.get_mut(t)) {
                 *x = true;
@@ -889,9 +947,15 @@ impl TemplateDecoder {
                 let base = self.slot_base.get(first + slot).copied().ok_or(Error::Corrupt("slot"))?;
                 self.vals.get(base + row).copied().ok_or(Error::Corrupt("slot value"))
             };
+            let width = |slot: usize| -> Result<u8> {
+                match self.slot_wbase.get(first + slot).copied().ok_or(Error::Corrupt("slot"))? {
+                    NO_WIDTHS => Ok(0),
+                    wb => self.widths.get(wb + row).copied().ok_or(Error::Corrupt("slot width")),
+                }
+            };
             let mut ok = true;
-            for &(slot, _, v) in &pat.checks {
-                if value(slot)? != v {
+            for &(slot, _, v, w) in &pat.checks {
+                if value(slot)? != v || width(slot)? != w {
                     ok = false;
                     break;
                 }

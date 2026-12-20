@@ -49,11 +49,12 @@ bytes per row in the race (RocksDB and Pebble: 46 to 49). Race against RocksDB a
 million log rows, compaction included: 2 to 8x faster ingest with 1.6 to 3.5x
 less CPU, 2.4x less disk (19.6 bytes per row against 46 to 49), and 1.9 to 4.5x
 faster time-range scans. Aggregations on the same data, against
-ClickHouse and VictoriaLogs too: a count over 1 M rows in 0.1 ms from the
-file index (ClickHouse 3.5 ms, VictoriaLogs 29 ms), a per-second histogram
-of all 10 M rows in 23 ms (45 and 72 ms), errors by source in 17 ms (54
-and 80 ms). Average request time per minute takes 143 ms on data older
-than a day (261 and 397 ms); on recent data ClickHouse is about 9% faster.
+ClickHouse and VictoriaLogs too, where TalusDB is fastest on every query: a
+count over 1 M rows in 0.1 ms from the file index (ClickHouse 3.1 ms,
+VictoriaLogs 23 ms), a per-second histogram of all 10 M rows in 15 ms (29
+and 59 ms), errors by source in 12 ms (37 and 61 ms), and average request
+time per minute in 134 ms on recent data and 85 ms on data older than a
+day (164 and 293 ms).
 Details and caveats in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ```rust
