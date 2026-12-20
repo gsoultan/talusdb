@@ -205,6 +205,106 @@ impl Agg {
     }
 }
 
+// Field queries (step 6). Every row gets four fields, derived from its
+// index so every engine stores the same values:
+//
+// - `status` (integer: 200 most often, 4xx and 5xx sometimes),
+// - `host` (one of 200 names),
+// - `latency_ms` (integer, 0..2000),
+// - `trace_id` (16 hex digits, shared by 4 consecutive rows).
+//
+// Queries, each reporting (rows, sum of latency_ms):
+//
+// - `trace`: every row of one trace (`trace_id = X`) over everything;
+// - `last_errors`: the newest 100 rows with `status >= 500` from `host-007`;
+// - `text`: rows whose line contains `timeout`, over everything;
+// - `slow`: rows with `status = 200` and `latency_ms > 1900` in the 10% span.
+#[derive(Clone, Copy)]
+struct RowFields {
+    status: u16,
+    host: [u8; 8],
+    latency: u32,
+    trace: [u8; 16],
+}
+
+fn mix(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn fields_of(i: usize) -> RowFields {
+    let h = mix(i as u64);
+    let status = match h % 100 {
+        0..=69 => 200,
+        70..=79 => 201,
+        80..=84 => 301,
+        85..=92 => 404,
+        93..=97 => 500,
+        _ => 503,
+    };
+    let mut host = *b"host-000";
+    let n = (h >> 8) % 200;
+    host[5] = b'0' + (n / 100) as u8;
+    host[6] = b'0' + (n / 10 % 10) as u8;
+    host[7] = b'0' + (n % 10) as u8;
+    let t = mix((i as u64 / 4) ^ 0x5DEE_CE66);
+    let mut trace = [0u8; 16];
+    for (k, c) in trace.iter_mut().enumerate() {
+        *c = b"0123456789abcdef"[((t >> (60 - 4 * k)) & 15) as usize];
+    }
+    RowFields { status, host, latency: ((h >> 20) % 2000) as u32, trace }
+}
+
+/// The trace the `trace` query looks up.
+fn trace_query(rows: usize) -> [u8; 16] {
+    fields_of(rows / 2 + 3).trace
+}
+
+const ERR_HOST: &[u8] = b"host-007";
+const TEXT: &[u8] = b"timeout";
+
+/// Field queries for engines without fields: the application decodes the
+/// fields it stored next to each row and filters.
+#[derive(Default)]
+struct FieldAgg {
+    n: u64,
+    sum: u64,
+}
+
+impl FieldAgg {
+    fn add(&mut self, f: &RowFields) {
+        self.n += 1;
+        self.sum += u64::from(f.latency);
+    }
+    fn result(&self) -> (u64, u64) {
+        (self.n, self.sum)
+    }
+}
+
+fn put_fields(out: &mut Vec<u8>, f: &RowFields) {
+    out.extend_from_slice(&f.status.to_le_bytes());
+    out.extend_from_slice(&f.latency.to_le_bytes());
+    out.extend_from_slice(&f.host);
+    out.extend_from_slice(&f.trace);
+}
+
+const FIELDS_LEN: usize = 2 + 4 + 8 + 16;
+
+fn get_fields(b: &[u8]) -> RowFields {
+    RowFields {
+        status: u16::from_le_bytes([b[0], b[1]]),
+        latency: u32::from_le_bytes(b[2..6].try_into().unwrap()),
+        host: b[6..14].try_into().unwrap(),
+        trace: b[14..30].try_into().unwrap(),
+    }
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
 fn report(
     engine: &str,
     threads: usize,
@@ -269,6 +369,8 @@ fn run_talus(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
     if cold {
         opts.templates_after = Some(std::time::Duration::ZERO);
     }
+    // RACE_FIELDS=0 writes no fields (the step 5 data set).
+    let fields = std::env::var("RACE_FIELDS").map_or(true, |v| v != "0");
     let db = Talus::open_with(talus::RealEnv::new(), dir, opts).unwrap();
     let batches: Vec<&[RowRef<'_>]> = rows.chunks(BATCH).collect();
     let (ingest_s, ingest_cpu) = ingest(batches.len(), threads, |i| {
@@ -276,8 +378,15 @@ fn run_talus(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
         B.with(|b| {
             let mut b = b.borrow_mut();
             b.clear();
-            for r in batches[i] {
+            for (j, r) in batches[i].iter().enumerate() {
                 b.push(r.ts + shift, r.source, r.severity, r.body).unwrap();
+                if fields {
+                    let f = fields_of(i * BATCH + j);
+                    b.field("status", f.status).unwrap();
+                    b.field("host", &f.host).unwrap();
+                    b.field("latency_ms", f.latency).unwrap();
+                    b.field("trace_id", &f.trace).unwrap();
+                }
             }
             db.write(&b).unwrap();
         });
@@ -308,8 +417,8 @@ fn run_talus(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
     let s2 = best(|| scan(Query::range(q.source.0 + shift, q.source.1 + shift).source(&q.source.2)));
     let s3 = best(|| scan(Query::all()));
 
-    // RACE_AGG_THREADS=n caps the threads one aggregation uses (default:
-    // the whole looma pool).
+    // RACE_AGG_THREADS=n caps the threads one aggregation or field query
+    // uses (default: the whole looma pool).
     let agg_threads: usize = std::env::var("RACE_AGG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let abest = |f: &dyn Fn() -> (u64, u64)| {
         if agg_threads == 0 { best(f) } else { looma::with_max_threads(agg_threads, || best(f)) }
@@ -344,6 +453,39 @@ fn run_talus(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
         let a = a.borrow();
         (a.buckets().map(|b| b.count).sum(), a.buckets().map(|b| b.sum as u64).sum())
     });
+    // Field queries.
+    let lo_span = (q.source.0 + shift, q.source.1 + shift);
+    // Like the SQL engines, read only what the answer needs: the latency
+    // field, not the log line or the other fields.
+    let fscan = |query: Query<'_>| {
+        let (mut n, mut sum) = (0u64, 0u64);
+        let query = query.select(&["latency_ms"]).without_body();
+        db.scan(&query, &mut s.borrow_mut(), |r| {
+            n += 1;
+            if let Some(talus::Value::Int(v)) = r.fields.get("latency_ms") {
+                sum += v as u64;
+            }
+            true
+        })
+        .unwrap();
+        (n, sum)
+    };
+    let tq = trace_query(rows.len());
+    let f_trace = talus::field("trace_id").eq(&tq);
+    let f_err = talus::field("status").ge(500) & talus::field("host").eq(ERR_HOST);
+    let f_text = talus::text(TEXT);
+    let f_slow = talus::field("status").eq(200) & talus::field("latency_ms").gt(1900);
+    let trace = abest(&|| fscan(Query::all().filter(&f_trace)));
+    let last_errors = abest(&|| fscan(Query::all().filter(&f_err).newest_first().limit(100)));
+    let text = abest(&|| fscan(Query::all().filter(&f_text)));
+    let slow = abest(&|| fscan(Query::range(lo_span.0, lo_span.1).filter(&f_slow)));
+    if std::env::var_os("RACE_DEBUG").is_some() {
+        for (name, f) in [("trace", &f_trace), ("err", &f_err), ("text", &f_text)] {
+            let st = db.scan(&Query::all().filter(f), &mut s.borrow_mut(), |_| true).unwrap();
+            eprintln!("{name}: {st:?}");
+        }
+    }
+
     let name = match (cold, agg_threads) {
         (false, 0) => "talusdb".to_string(),
         (true, 0) => "talusdb-cold".to_string(),
@@ -366,6 +508,10 @@ fn run_talus(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
             ("hist", hist),
             ("errors", errors),
             ("latency", latency),
+            ("trace", trace),
+            ("last_errors", last_errors),
+            ("text", text),
+            ("slow", slow),
         ],
     );
     db.close().unwrap();
@@ -402,6 +548,7 @@ fn run_rocksdb(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
             val.push(r.severity);
             val.extend_from_slice(&(r.source.len() as u16).to_le_bytes());
             val.extend_from_slice(r.source);
+            put_fields(&mut val, &fields_of(i * BATCH + j));
             val.extend_from_slice(r.body);
             b.put(key, &val);
         }
@@ -428,7 +575,7 @@ fn run_rocksdb(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
                 continue;
             }
             n += 1;
-            sum += (v.len() - 3 - sl) as u64;
+            sum += (v.len() - 3 - sl - FIELDS_LEN) as u64;
             it.next();
         }
         it.status().unwrap();
@@ -439,6 +586,73 @@ fn run_rocksdb(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
     let s3 = best(|| scan(0, u64::MAX, None));
 
     // No aggregations in RocksDB: iterate and aggregate in the application.
+    let each_f = |start: u64, end: u64, rev: bool, f: &mut dyn FnMut(u64, &RowFields, &[u8]) -> bool| {
+        let mut ro = ReadOptions::default();
+        ro.set_iterate_upper_bound(end.to_be_bytes().to_vec());
+        let mut it = db.raw_iterator_opt(ro);
+        if rev {
+            it.seek_to_last();
+        } else {
+            it.seek(start.to_be_bytes());
+        }
+        while it.valid() {
+            let k = it.key().unwrap();
+            let ts = u64::from_be_bytes(k[..8].try_into().unwrap());
+            let v = it.value().unwrap();
+            let sl = u16::from_le_bytes([v[1], v[2]]) as usize;
+            let fl = get_fields(&v[3 + sl..]);
+            if !f(ts, &fl, &v[3 + sl + FIELDS_LEN..]) {
+                break;
+            }
+            if rev {
+                it.prev();
+            } else {
+                it.next();
+            }
+        }
+        it.status().unwrap();
+    };
+    let tq = trace_query(rows.len());
+    let trace = best(|| {
+        let mut a = FieldAgg::default();
+        each_f(0, u64::MAX, false, &mut |_, f, _| {
+            if f.trace == tq {
+                a.add(f);
+            }
+            true
+        });
+        a.result()
+    });
+    let last_errors = best(|| {
+        let mut a = FieldAgg::default();
+        each_f(0, u64::MAX, true, &mut |_, f, _| {
+            if f.status >= 500 && f.host == ERR_HOST {
+                a.add(f);
+            }
+            a.n < 100
+        });
+        a.result()
+    });
+    let text = best(|| {
+        let mut a = FieldAgg::default();
+        each_f(0, u64::MAX, false, &mut |_, f, body| {
+            if contains(body, TEXT) {
+                a.add(f);
+            }
+            true
+        });
+        a.result()
+    });
+    let slow = best(|| {
+        let mut a = FieldAgg::default();
+        each_f(q.source.0, q.source.1, false, &mut |_, f, _| {
+            if f.status == 200 && f.latency > 1900 {
+                a.add(f);
+            }
+            true
+        });
+        a.result()
+    });
     let each = |start: u64, end: u64, f: &mut dyn FnMut(u64, u8, &[u8], &[u8])| {
         let mut ro = ReadOptions::default();
         ro.set_iterate_upper_bound(end.to_be_bytes().to_vec());
@@ -449,7 +663,7 @@ fn run_rocksdb(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
             let ts = u64::from_be_bytes(k[..8].try_into().unwrap());
             let v = it.value().unwrap();
             let sl = u16::from_le_bytes([v[1], v[2]]) as usize;
-            f(ts, v[0], &v[3..3 + sl], &v[3 + sl..]);
+            f(ts, v[0], &v[3..3 + sl], &v[3 + sl + FIELDS_LEN..]);
             it.next();
         }
         it.status().unwrap();
@@ -490,6 +704,10 @@ fn run_rocksdb(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
             ("hist", hist),
             ("errors", errors),
             ("latency", latency),
+            ("trace", trace),
+            ("last_errors", last_errors),
+            ("text", text),
+            ("slow", slow),
         ],
     );
 }
@@ -511,7 +729,8 @@ fn export(rows: &[RowRef<'_>], dir: &Path, parts: usize) {
         out.push(b | 0x80);
     };
     let mut buf = Vec::new();
-    for r in rows {
+    for (i, r) in rows.iter().enumerate() {
+        let f = fields_of(i);
         buf.clear();
         buf.extend_from_slice(&r.ts.to_le_bytes());
         buf.push(r.severity);
@@ -519,18 +738,49 @@ fn export(rows: &[RowRef<'_>], dir: &Path, parts: usize) {
         buf.extend_from_slice(r.source);
         varint(&mut buf, r.body.len());
         buf.extend_from_slice(r.body);
+        buf.extend_from_slice(&f.status.to_le_bytes());
+        varint(&mut buf, 8);
+        buf.extend_from_slice(&f.host);
+        buf.extend_from_slice(&f.latency.to_le_bytes());
+        varint(&mut buf, 16);
+        buf.extend_from_slice(&f.trace);
         rb.write_all(&buf).unwrap();
     }
     rb.flush().unwrap();
+    // Query parameters for the scripts in others/.
+    let q = queries(rows);
+    let tq = trace_query(rows.len());
+    std::fs::write(
+        dir.join("queries.json"),
+        format!(
+            "{{\"trace_id\":\"{}\",\"span_lo\":{},\"span_hi\":{},\"host\":\"{}\",\"text\":\"{}\"}}\n",
+            std::str::from_utf8(&tq).unwrap(),
+            q.source.0,
+            q.source.1,
+            std::str::from_utf8(ERR_HOST).unwrap(),
+            std::str::from_utf8(TEXT).unwrap()
+        ),
+    )
+    .unwrap();
     let per = rows.len().div_ceil(parts * BATCH) * BATCH;
     for (k, chunk) in rows.chunks(per).enumerate() {
         let mut out =
             std::io::BufWriter::new(std::fs::File::create(dir.join(format!("part-{k}.jsonl"))).unwrap());
-        for r in chunk {
+        for (j, r) in chunk.iter().enumerate() {
+            let f = fields_of(k * per + j);
             buf.clear();
             write!(&mut buf, "{{\"_time\":\"{}\",\"source\":\"", r.ts).unwrap();
             buf.extend_from_slice(r.source);
-            write!(&mut buf, "\",\"severity\":\"{}\",\"_msg\":\"", r.severity).unwrap();
+            write!(
+                &mut buf,
+                "\",\"status\":\"{}\",\"host\":\"{}\",\"latency_ms\":\"{}\",\"trace_id\":\"{}\"",
+                f.status,
+                std::str::from_utf8(&f.host).unwrap(),
+                f.latency,
+                std::str::from_utf8(&f.trace).unwrap()
+            )
+            .unwrap();
+            write!(&mut buf, ",\"severity\":\"{}\",\"_msg\":\"", r.severity).unwrap();
             for &c in r.body {
                 match c {
                     b'"' => buf.extend_from_slice(b"\\\""),

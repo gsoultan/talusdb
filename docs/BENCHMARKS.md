@@ -280,14 +280,93 @@ severity count whole blocks from them. The errors-by-source query went
 from 56 ms to 17 ms. Files written before this change have no summaries
 and are read as before; older readers skip the section.
 
+### Field queries (step 6)
+
+Step 6 adds structured fields, filters and the indexes behind them
+(DESIGN.md 8.4.1). Every row of the race data now also carries four
+fields: `status` (200 most often, 4xx and 5xx sometimes), `host` (one of
+200), `latency_ms` (0 to 2,000) and `trace_id` (16 hex digits, shared by 4
+rows in a row). The race adds four queries, each returning the row count
+and the sum of `latency_ms`:
+
+- **trace**: every row of one trace (`trace_id = X`), over all data.
+- **last_errors**: the newest 100 rows with `status >= 500` from
+  `host-007`.
+- **text**: rows whose log line contains `timeout` (10% of rows), over
+  all data.
+- **slow**: rows with `status = 200` and `latency_ms > 1900`, in 10% of
+  the time span.
+
+TalusDB stores the fields as columns and keeps its default indexes: value
+filters per block, `trace_id` as an id field (a filter per file too), and
+token filters of log lines in compacted files. Its queries read only the
+`latency_ms` field and no log lines (`Query::select`, `without_body`),
+like the SQL below, and return rows in time order through the scan API.
+ClickHouse gets the skip indexes of the OpenTelemetry exporter (a bloom
+filter on `trace_id`, a token bloom filter on the body) and plain columns
+for the fields; VictoriaLogs indexes every field by itself. RocksDB keeps
+the fields in the value and filters in the application. All returned the
+same counts and sums. Best of three, one session, raw output in
+[step6-fields.jsonl](../bench/race/results/step6-fields.jsonl).
+
+| Engine | Disk per row | trace | last_errors | text | slow |
+|---|---|---|---|---|---|
+| **TalusDB, recent data** | 27.8 B | **2.3 ms** | **5.0 ms** | 232 ms | **7.8 ms** |
+| **TalusDB, cold tier** | **17.9 B** | 3.5 ms | 5.1 ms | 761 ms | 11.9 ms |
+| ClickHouse | 47.0 B | 4.1 ms | 10.5 ms | **108 ms** | 10.0 ms |
+| VictoriaLogs | 35.7 B | 3.4 ms | 82 ms | 223 ms | 45 ms |
+| RocksDB | 63.6 B | 1,897 ms | 40 ms | 2,194 ms | 258 ms |
+| *One thread:* | | | | | |
+| TalusDB, recent / cold | | **2.5 / 3.5 ms** | **6.9 / 8.3 ms** | 609 / 1,382 ms | 21.8 / **19.0 ms** |
+| ClickHouse | | 3.6 ms | 9.0 ms | **414 ms** | 20.0 ms |
+
+- **trace** is the fastest of all: the file-level id sets rule out 13 of
+  the 14 files and the block value filters 817 of the remaining file's
+  821 blocks, so 4 blocks are read. 1.5 to 1.8x faster than ClickHouse
+  and VictoriaLogs, 800x faster than RocksDB.
+- **last_errors** reads the newest blocks first and stops at 100 rows; a
+  file is not touched until the merge reaches it. 2x faster than
+  ClickHouse, 16x faster than VictoriaLogs.
+- **slow** decodes only the `status` and `latency_ms` columns (`status`
+  takes 3 bits a row as ids into a list of its 6 values). Faster than
+  ClickHouse with threads (1.3x), about the same on one thread (9%
+  behind on recent data, 5% ahead in the cold tier).
+- **text** is where TalusDB loses: ClickHouse is 2.1x faster with threads
+  and 1.5x on one thread; VictoriaLogs is 4% faster. A tenth of the rows
+  match, so every block holds some and no index can skip any: the cost
+  is decompressing every log line. TalusDB's compacted files are zstd,
+  which decompresses at about a third of the speed of ClickHouse's LZ4
+  (TalusDB's data is 41% smaller for it), and the scan API returns each
+  matching row in time order, while ClickHouse only counts. The cold
+  tier also rebuilds the matching lines from templates. Counting with a
+  text filter inside `Talus::aggregate`, without ordering rows, comes with
+  step 7.
+- **Storage:** 41% less than ClickHouse and 22% less than VictoriaLogs on
+  recent data; the cold tier 62% and 50% less. The fields add 7 to 8
+  bytes a row to TalusDB: 5.6 to 6.2 for the field columns (half of it
+  the random `trace_id`) and 0.7 to 0.8 for the index entries.
+- **Ingest** with fields: 4.0 to 4.9 M rows/s with 4 writers (RocksDB
+  1.9 M).
+
+Changes found by this race: token filters skip short tokens starting with
+a digit (numbers, `830ms`; 4x smaller filters), integer columns with few
+values are stored as ids, string columns use a dictionary only when values
+repeat (8 times on average) or are few, files are opened lazily, index
+entries are read in batches, and scans load blocks on all cores. It also
+found a bug: binary fuse filter construction could fail for some set sizes
+(about 11,500 keys), which stopped compaction; a filter is now grown until
+it builds, and a set that cannot be built is stored as "matches
+everything" (DESIGN.md 8.4.1).
+
 ## Caveats (read these)
 
 - **Compaction.** The first tables are from before step 5a, when TalusDB
   had no compaction. The "after compaction" table includes it; RocksDB and
   Pebble include theirs in every table.
-- **No indexes yet on either side.** The source query scans the time range
-  and filters in all three engines. TalusDB's planned filters (8.x) should
-  make it much faster; a key-value store would need a second index.
+- **Indexes.** The first tables predate TalusDB's field indexes (step 6):
+  the source query scans the time range and filters in all three engines.
+  The field queries above use them; a key-value store would need a second
+  index.
 - **Write-ahead log space.** In this run TalusDB preallocated 64 MiB log
   segments and kept up to 4 released ones per shard, so its directory was 610
   to 814 MB against 271 MB of data. Step 4 cut the default to 16 MiB segments
@@ -315,7 +394,8 @@ for t in 1 4; do
 done
 # RACE_SYNC=1 makes every write wait for fsync. RACE_COLD=1 puts every
 # TalusDB file in the template tier. RACE_AGG_THREADS=1 runs TalusDB's
-# aggregations on one thread.
+# aggregations and field queries on one thread. RACE_FIELDS=0 writes no
+# fields. RACE_DEBUG=1 prints scan statistics.
 # ClickHouse and VictoriaLogs (see bench/race/others):
 $R export /tmp/race/data.bin /tmp/race/export 4
 pip install chdb && python others/clickhouse.py /tmp/race/export /tmp/race/chdb   # add 1 for one thread
@@ -325,7 +405,7 @@ for f in /tmp/race/export/part-*.jsonl; do      # in parts of 100k lines
     'http://127.0.0.1:9428/insert/jsonline?_stream_fields=source&_time_field=_time&_msg_field=_msg'
 done
 curl http://127.0.0.1:9428/internal/force_flush
-python others/victorialogs.py /tmp/race/data.bin
+python others/victorialogs.py /tmp/race/data.bin http://127.0.0.1:9428 victorialogs /tmp/race/export
 ```
 
 For TalusDB alone: `cargo bench -p talus --bench ingest`.
