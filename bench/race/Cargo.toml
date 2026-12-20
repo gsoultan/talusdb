@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 talus = { path = "../../crates/talus" }
 talus-testkit = { path = "../../crates/talus-testkit" }
+looma = "0.3"
 rocksdb = { version = "0.25", default-features = false, features = ["lz4", "zstd", "bindgen-runtime"] }
 
 [profile.release]

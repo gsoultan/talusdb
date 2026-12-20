@@ -40,18 +40,25 @@ Not a fit for data that is updated or edited (users, orders, balances) or for
 joins across tables. Use a general database such as Postgres for those.
 
 Status: early. Writes, crash recovery, time-range scans, retention (by age
-and by disk size), background compaction into zstd files, and log templates
-for data older than a day work end to end (build steps 3 to 5b of
-[docs/DESIGN.md](docs/DESIGN.md)); fast aggregations, field filters and
-queries come next. Data older than a day takes 11 bytes per row in the race
-(RocksDB and Pebble: 46 to 49). Race against RocksDB and Pebble on 10
+and by disk size), background compaction into zstd files, log templates
+for data older than a day, and fast aggregations (counts, histograms, group
+by source or severity, sum / min / max / avg of a number in a message) work
+end to end (build steps 3 to 5c of [docs/DESIGN.md](docs/DESIGN.md)); field
+filters and the query language come next. Data older than a day takes 11
+bytes per row in the race (RocksDB and Pebble: 46 to 49). Race against RocksDB and Pebble on 10
 million log rows, compaction included: 2 to 8x faster ingest with 1.6 to 3.5x
 less CPU, 2.4x less disk (19.6 bytes per row against 46 to 49), and 1.9 to 4.5x
-faster time-range scans. Details and caveats in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+faster time-range scans. Aggregations on the same data, against
+ClickHouse and VictoriaLogs too, where TalusDB is fastest on every query: a
+count over 1 M rows in 0.1 ms from the file index (ClickHouse 3.1 ms,
+VictoriaLogs 23 ms), a per-second histogram of all 10 M rows in 15 ms (29
+and 59 ms), errors by source in 12 ms (37 and 61 ms), and average request
+time per minute in 134 ms on recent data and 85 ms on data older than a
+day (164 and 293 ms).
+Details and caveats in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ```rust
-use talus::{Query, Talus, WriteBatch};
+use talus::{Aggregate, Query, Talus, WriteBatch};
 
 let db = Talus::open("/var/lib/myapp/logs")?;
 let mut batch = WriteBatch::new();
@@ -63,6 +70,18 @@ db.scan(&Query::range(start, end).source(b"web-1"), &mut scanner, |row| {
     println!("{} {}", row.ts, String::from_utf8_lossy(row.body));
     true // keep going
 })?;
+
+// Errors per minute and source, and the average request time per minute.
+let minute = 60_000_000_000;
+let mut agg = db.aggregator();
+db.aggregate(&Aggregate::count(Query::range(start, end)).min_severity(5).window(minute).by_source(), &mut agg)?;
+for b in agg.buckets() {
+    println!("{} {:?} {}", b.window, b.key, b.count);
+}
+db.aggregate(&Aggregate::count(Query::range(start, end)).window(minute).message("GET /api {*} took {}ms"), &mut agg)?;
+for b in agg.buckets() {
+    println!("{} {} requests, avg {:?} ms", b.window, b.count, b.avg());
+}
 ```
 
 ## Building and testing
@@ -73,7 +92,7 @@ cargo clippy --workspace --all-targets     # includes the no-panic lints
 cargo bench -p talus --bench ingest         # end-to-end ingest and scan throughput
 cargo bench -p talus-format --bench format # block encode/decode/seek throughput
 cargo bench -p talus-wal --bench wal       # write-ahead log throughput (TALUS_BENCH_DIR picks the disk)
-cd fuzz && cargo +nightly fuzz run block_decode   # fuzzing (needs cargo-fuzz)
+cd fuzz && cargo +nightly fuzz run pattern_match  # fuzzing (needs cargo-fuzz; also block_decode, file_open, ...)
 ```
 
 Head-to-head against RocksDB and Pebble: see `bench/race` and
@@ -81,7 +100,7 @@ Head-to-head against RocksDB and Pebble: see `bench/race` and
 
 Crates so far:
 
-- `talus`: the engine (sharded writes, background flush, recovery, scans, retention)
+- `talus`: the engine (sharded writes, background flush, recovery, scans, aggregations, retention, compaction)
 - `talus-format`: column encoders, blocks and data files (no I/O)
 - `talus-wal`: segmented write-ahead log with group commit and crash-safe replay
 - `talus-env`: file/clock layer with a simulated environment for crash and fault tests

@@ -13,7 +13,8 @@ use crate::bytescol::{self, Codec, Codecs};
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
 use crate::intcol;
-use crate::template::{TemplateDecoder, TemplateEncoder};
+use crate::summary::SummaryBuilder;
+use crate::template::{Pattern, TemplateDecoder, TemplateEncoder};
 use crate::tscol::{self, TsScratch};
 
 const MAGIC: [u8; 4] = *b"TBK1";
@@ -95,6 +96,9 @@ pub struct BlockBuilder {
     body: Vec<u8>,
     scratch: Vec<u64>,
     templates: Option<TemplateEncoder>,
+    summary: SummaryBuilder,
+    /// Summary entry of the last finished block (see [`crate::summary`]).
+    last_summary: Vec<u8>,
 }
 
 impl BlockBuilder {
@@ -136,6 +140,7 @@ impl BlockBuilder {
             return Err(Error::Unsorted);
         }
         self.ts.push(ts);
+        self.summary.add(source, severity);
         self.source.push(u64::from(source));
         self.severity.push(u64::from(severity));
         self.lens.push(body.len() as u64);
@@ -201,7 +206,16 @@ impl BlockBuilder {
         self.severity.clear();
         self.lens.clear();
         self.body.clear();
+        self.last_summary.clear();
+        self.summary.finish(&mut self.last_summary);
         Ok(meta)
+    }
+
+    /// Summary entry (rows per source and severity) of the block the last
+    /// [`BlockBuilder::finish`] wrote; pass it to
+    /// [`crate::FileWriter::add_block_with`].
+    pub fn summary(&self) -> &[u8] {
+        &self.last_summary
     }
 }
 
@@ -395,6 +409,50 @@ impl DecodedBlock {
         }
         self.cols = Some(cols.with(COL_BODY));
         Ok(())
+    }
+
+    /// After [`DecodedBlock::decode_bodies`] of a block that is not
+    /// templated: all bodies back to back, and `rows + 1` start offsets.
+    pub fn bodies(&self) -> Option<(&[u8], &[u64])> {
+        let decoded = self.cols.is_some_and(|c| c.has(COL_BODY));
+        (decoded && !self.body_at.3).then_some((self.body.as_slice(), self.offs.as_slice()))
+    }
+
+    /// Whether the last decoded block stores bodies as log templates.
+    pub fn is_templated(&self) -> bool {
+        self.body_at.3
+    }
+
+    /// For a templated block (see [`DecodedBlock::is_templated`]) after a
+    /// [`DecodedBlock::decode`] of the same `block`: calls `f(row, measured)`
+    /// for each row matching `pat`, without rebuilding lines. Does nothing
+    /// for other blocks.
+    pub fn template_matches(
+        &mut self,
+        block: &[u8],
+        pat: &Pattern,
+        codecs: &mut Codecs,
+        f: impl FnMut(usize, Option<u64>),
+    ) -> Result<()> {
+        let (at, len, total, templated) = self.body_at;
+        if !templated {
+            return Ok(());
+        }
+        if block.len() != total || self.cols.is_none() {
+            return Err(Error::Corrupt("not the decoded block"));
+        }
+        let col = block.get(at..at + len).ok_or(Error::Corrupt("body column"))?;
+        self.templates.matches(col, self.meta.rows as usize, codecs, pat, f)
+    }
+
+    /// Severity of row `i` (0 if not decoded).
+    pub fn severity(&self, i: usize) -> u8 {
+        self.severity.get(i).copied().unwrap_or(0) as u8
+    }
+
+    /// Source id of row `i` (0 if not decoded).
+    pub fn source(&self, i: usize) -> u32 {
+        self.source.get(i).copied().unwrap_or(0) as u32
     }
 
     /// Replaces each source id with `remap[id]` (see

@@ -42,6 +42,10 @@ pub(crate) struct DataFile<E: Env> {
     names: Vec<u8>,
     /// By source id: (offset, len) in `names`, or `ABSENT`.
     spans: Vec<(u32, u32)>,
+    /// Block summaries section (without its checksum) and each block's
+    /// start in it, if the file has one.
+    summaries: Vec<u8>,
+    summary_at: Vec<u32>,
 }
 
 impl<E: Env> DataFile<E> {
@@ -75,7 +79,12 @@ impl<E: Env> DataFile<E> {
                 *s = (off, name.len() as u32);
             }
         }
-        Ok(Self { no, bytes: len, file, meta, entries, names, spans })
+        let (mut summaries, mut summary_at) = (Vec::new(), Vec::new());
+        if let Some(sec) = r.summaries() {
+            talus_format::summary::split(sec, meta.blocks as usize, &mut summary_at)?;
+            summaries.extend_from_slice(sec.get(..sec.len().saturating_sub(4)).unwrap_or_default());
+        }
+        Ok(Self { no, bytes: len, file, meta, entries, names, spans, summaries, summary_at })
     }
 
     /// Blocks that may hold rows with `start <= ts < end`.
@@ -86,6 +95,22 @@ impl<E: Env> DataFile<E> {
         let first = self.entries.partition_point(|e| e.meta.max_ts < start);
         let last = self.entries.partition_point(|e| e.meta.min_ts < end);
         first..last.max(first)
+    }
+
+    /// Index summary of block `i`.
+    pub fn block_meta(&self, i: usize) -> Option<talus_format::BlockMeta> {
+        self.entries.get(i).map(|e| e.meta)
+    }
+
+    /// Calls `f(source, severity, rows)` for each (source, severity) pair in
+    /// block `i`. Returns `false` (calling nothing) if the block has no
+    /// summary.
+    pub fn block_summary(&self, i: usize, f: impl FnMut(u32, u8, u64)) -> Result<bool> {
+        let (Some(&a), Some(&b)) = (self.summary_at.get(i), self.summary_at.get(i + 1)) else {
+            return Ok(false);
+        };
+        let entry = self.summaries.get(a as usize..b as usize).ok_or(Error::Corrupt("block summary"))?;
+        Ok(talus_format::summary::for_each(entry, f)?)
     }
 
     /// Number of blocks.
@@ -158,13 +183,13 @@ pub(crate) fn encode(
         if builder.rows() >= block_rows || builder.body_bytes() >= (1 << 20) {
             block.clear();
             builder.finish(codec, codecs, block)?;
-            w.add_block(block)?;
+            w.add_block_with(block, builder.summary())?;
         }
     }
     if builder.rows() > 0 {
         block.clear();
         builder.finish(codec, codecs, block)?;
-        w.add_block(block)?;
+        w.add_block_with(block, builder.summary())?;
     }
     let dict = arena.dict();
     let sources: Vec<(u32, &[u8])> =

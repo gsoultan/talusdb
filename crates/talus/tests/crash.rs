@@ -195,6 +195,34 @@ fn check(
     .unwrap();
     let lost: Vec<_> = must.difference(&seen).take(5).collect();
     assert!(lost.is_empty(), "durable rows lost: {lost:?}");
+
+    // Aggregations over the recovered files count the same rows, by source
+    // and severity too.
+    let mut a = db.aggregator();
+    db.aggregate(&talus::Aggregate::count(Query::all()), &mut a).unwrap();
+    assert_eq!(a.buckets().map(|b| b.count).sum::<u64>(), seen.len() as u64, "aggregate count");
+    let mut by_sev = [0u64; 7];
+    for id in &seen {
+        by_sev[(id % 7) as usize] += 1;
+    }
+    db.aggregate(&talus::Aggregate::count(Query::all()).by_severity(), &mut a).unwrap();
+    for b in a.buckets() {
+        let talus::Key::Severity(s) = b.key else { panic!("severity key") };
+        assert_eq!(b.count, by_sev[s as usize], "severity {s}");
+    }
+    let mut by_src: BTreeMap<&[u8], u64> = BTreeMap::new();
+    for id in &seen {
+        *by_src.entry(attempted[id].1.as_slice()).or_default() += 1;
+    }
+    db.aggregate(&talus::Aggregate::count(Query::all()).by_source(), &mut a).unwrap();
+    let got: BTreeMap<&[u8], u64> = a
+        .buckets()
+        .map(|b| match b.key {
+            talus::Key::Source(s) => (s, b.count),
+            _ => panic!("source key"),
+        })
+        .collect();
+    assert_eq!(got, by_src, "counts by source");
 }
 
 #[test]

@@ -298,6 +298,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "looma"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a47855f5ca6c158eea9c7be7c41401f76a210ef65ce892563b5089fbccd21d5"
+
+[[package]]
 name = "lz4"
 version = "1.28.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -604,6 +610,7 @@ dependencies = [
 name = "talus"
 version = "0.1.0"
 dependencies = [
+ "looma",
  "proptest",
  "talus-env",
  "talus-format",
@@ -625,6 +632,7 @@ dependencies = [
  "crc32c",
  "criterion",
  "lz4",
+ "memchr",
  "proptest",
  "talus-testkit",
  "zstd",

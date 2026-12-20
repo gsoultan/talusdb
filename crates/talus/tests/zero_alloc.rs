@@ -1,7 +1,7 @@
 #![allow(missing_docs, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 //! Steady-state writes and repeated scans allocate nothing (DESIGN.md 10).
 
-use talus::{Durability, Options, Query, RealEnv, Talus, WriteBatch};
+use talus::{Aggregate, Durability, Options, Query, RealEnv, Talus, WriteBatch};
 use talus_testkit::{CountingAllocator, LogGen};
 
 #[global_allocator]
@@ -77,6 +77,24 @@ fn writes_and_scans_do_not_allocate() {
     let (st, allocs) = ALLOC.count(|| db.scan(&q, &mut s, |_| true).unwrap());
     assert!(st.rows > 50_000, "{st:?}");
     assert_eq!(allocs, 0, "repeated scan of compacted files allocated");
+
+    // Repeated aggregations reuse their tables and buffers.
+    let mut a = db.aggregator();
+    let minute = 60_000_000_000;
+    let pattern = "10.0.{*}.{*} - - \"GET /health HTTP/1.1\" 200 {*} {}ms";
+    let aggs = [
+        Aggregate::count(q),
+        Aggregate::count(q).window(minute).by_source(),
+        Aggregate::count(q).min_severity(5).by_severity(),
+        Aggregate::count(q).window(minute).message(pattern),
+    ];
+    for agg in &aggs {
+        db.aggregate(agg, &mut a).unwrap();
+        db.aggregate(agg, &mut a).unwrap();
+        let (st, allocs) = ALLOC.count(|| db.aggregate(agg, &mut a).unwrap());
+        assert!(st.rows > 0, "{agg:?} {st:?}");
+        assert_eq!(allocs, 0, "repeated aggregation {agg:?} allocated");
+    }
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }

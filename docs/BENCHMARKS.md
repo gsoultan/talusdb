@@ -171,6 +171,115 @@ The last three gain little because their variable parts are words
 (Drain-style clustering) are the next step there. These samples are small;
 the full Loghub sets come with step 9.
 
+### Aggregations (step 5c)
+
+Step 5c adds aggregations that return counts instead of rows:
+`count`, histograms by time window, group by source or severity, and
+`sum / min / max / avg` of a number inside a message (DESIGN.md 8.5). The
+race runs four queries in the style of ClickHouse and VictoriaLogs on the
+same 10 M rows:
+
+- **count**: rows in 10% of the time span (`SELECT count() WHERE ts BETWEEN ...`).
+- **hist**: rows per second over all data (1,001 buckets).
+- **errors**: severity 5 and up, per 10 seconds and source (5,031 buckets).
+- **latency**: count and sum of the `ms` of `GET /api/v1/users` lines with
+  status 200, per minute. TalusDB takes the pattern
+  `10.0.{*}.{*} - - "GET /api/v1/users HTTP/1.1" 200 {*} {}ms`.
+
+RocksDB and Pebble have no aggregations, so their side iterates the range
+and aggregates in the application, with a hand-written matcher for the
+latency line. Every engine returned the same counts and sums. Best of three
+runs, 4-writer databases; raw output in
+[step5c-aggregations.jsonl](../bench/race/results/step5c-aggregations.jsonl).
+
+| Engine | count | hist | errors | latency |
+|---|---|---|---|---|
+| **TalusDB, recent data** | **0.3 ms** | **20 ms** | **56 ms** | **335 ms** |
+| **TalusDB, cold tier** | **0.4 ms** | **15 ms** | **45 ms** | **118 ms** |
+| TalusDB, recent, one thread | 0.2 ms | 69 ms | 190 ms | 1,121 ms |
+| TalusDB, cold, one thread | 0.1 ms | 51 ms | 189 ms | 551 ms |
+| RocksDB | 235 to 242 ms | 2.7 to 2.8 s | 2.4 to 2.8 s | 3.1 to 3.5 s |
+| Pebble | 179 to 184 ms | 1.9 to 2.2 s | 1.9 to 2.2 s | 2.3 to 2.5 s |
+
+- **count** reads only the file index: whole blocks inside the range are
+  counted from their row count, so it does not depend on how many rows
+  match (about 600x faster than Pebble).
+- **hist** and **errors** decode only the timestamp, source and severity
+  columns, never the log lines: 34 to 140x faster than RocksDB and Pebble
+  with the thread pool, 10 to 40x on one thread.
+- **latency** in the cold tier reads the number straight from its template
+  column without rebuilding a line (19x faster than Pebble). Recent data is
+  plain LZ4, so each line is decompressed; a literal from the pattern is
+  searched first, and only lines containing it are split (7x faster than
+  Pebble with the pool, 2x on one thread).
+- TalusDB spreads blocks over the looma pool (4 threads here), while the
+  RocksDB and Pebble loops run on one thread. The one-thread rows
+  (`RACE_AGG_THREADS=1`) are the like-for-like comparison.
+
+### Aggregations against ClickHouse and VictoriaLogs
+
+The same four queries, on the same 10 M rows, against two databases built
+for this work:
+
+- **ClickHouse** 26.11 (the engine run in process through chdb 4.5.1): a
+  MergeTree table ordered by time, ClickHouse's default LZ4, loaded in one
+  `INSERT ... SELECT` from a RowBinary file, then `OPTIMIZE FINAL`. Queries
+  in SQL; the latency query uses `startsWith`, `position` and `extract`.
+  Script: [clickhouse.py](../bench/race/others/clickhouse.py).
+- **VictoriaLogs** v1.121.0 (built from source), sources as log streams,
+  loaded as JSON lines over HTTP by 4 clients, then flushed and merged.
+  Queries in LogsQL (`stats by (_time:1s) count()`, `extract`, ...).
+  Script: [victorialogs.py](../bench/race/others/victorialogs.py).
+
+All three returned the same counts and sums. Best of three; "one thread"
+is ClickHouse with `max_threads=1`, VictoriaLogs with `GOMAXPROCS=1`, and
+TalusDB with `RACE_AGG_THREADS=1`. All engines were rerun in one session
+(the machine was faster than for the RocksDB and Pebble table above, so
+compare within this table). Raw output in
+[step5c-logdbs.jsonl](../bench/race/results/step5c-logdbs.jsonl).
+
+| Engine | Disk per row | count | hist | errors | latency |
+|---|---|---|---|---|---|
+| **TalusDB, recent data** | 19.6 B | **0.1 ms** | **15 ms** | **12 ms** | **134 ms** |
+| **TalusDB, cold tier** | **11.0 B** | **0.1 ms** | **12 ms** | **10 ms** | **85 ms** |
+| ClickHouse | 33.0 B | 3.1 ms | 29 ms | 37 ms | 164 ms |
+| VictoriaLogs | 20.7 B | 23 ms | 59 ms | 61 ms | 293 ms |
+| *One thread:* | | | | | |
+| TalusDB, recent / cold | | **0.1 ms** | **60 / 45 ms** | **39 / 35 ms** | **530 / 332 ms** |
+| ClickHouse | | 2.6 ms | 99 ms | 118 ms | 578 ms |
+| VictoriaLogs | | 73 ms | 169 ms | 165 ms | 899 ms |
+
+TalusDB is fastest on every query, with threads and on one thread:
+
+- **count** is 26 to 31x faster than ClickHouse and over 200x faster than
+  VictoriaLogs: whole blocks are counted from the file index.
+- **hist** is 1.6 to 2.4x faster than ClickHouse, and **errors** 3x faster:
+  block summaries hold the rows per source and severity of each block, so
+  whole blocks are counted without being read.
+- **latency** on recent data is 1.2x faster than ClickHouse with threads,
+  9% faster on one thread, and 1.7 to 2.2x faster than VictoriaLogs; the
+  cold tier, which reads numbers straight from template columns, is 1.7 to
+  1.9x faster than ClickHouse. Recent TalusDB files are zstd, which takes
+  longer to decompress than ClickHouse's LZ4; TalusDB makes up for it by
+  searching the longest fixed piece of the pattern (here
+  ` - - "GET /api/v1/users HTTP/1.1" 200 `, numbers included) across a
+  whole block, so only the lines that contain it are looked at.
+- **Storage:** TalusDB's recent files take 41% less disk than ClickHouse
+  and about the same as VictoriaLogs; the cold tier takes 47% less than
+  VictoriaLogs and 67% less than ClickHouse.
+- **Ingest** is not compared here: ClickHouse loaded one big file in bulk
+  (3.6 M rows/s, plus 3.9 s for `OPTIMIZE FINAL`) and VictoriaLogs parsed
+  JSON over HTTP (0.9 M rows/s), while TalusDB's 8 to 10 M rows/s above
+  come from its embedded batch API. A fair ingest race against servers
+  comes with `talus-server`.
+
+**Block summaries.** Data files now keep, per block, the row count of each
+(source, severity) pair (DESIGN.md 8.5), about 100 bytes per block of
+a few thousand rows. Aggregations that filter or group by source or
+severity count whole blocks from them. The errors-by-source query went
+from 56 ms to 17 ms. Files written before this change have no summaries
+and are read as before; older readers skip the section.
+
 ## Caveats (read these)
 
 - **Compaction.** The first tables are from before step 5a, when TalusDB
@@ -188,6 +297,9 @@ the full Loghub sets come with step 9.
 - **Small machine, short runs.** 4 vCPU and 10 M rows. The 1 B and 10 B row
   runs come with step 9.
 - **Pebble compression.** Pebble has no LZ4; it used its default.
+- **ClickHouse and VictoriaLogs** run here on one small machine, on one
+  data set, with default settings and no tuning for this workload. Their
+  strengths (SQL, many fields, servers, clusters) are not measured.
 
 ## Reproduce
 
@@ -201,7 +313,19 @@ for t in 1 4; do
   $R rocksdb /tmp/race/data.bin /tmp/race/db $t
   target/pebble-race /tmp/race/data.bin /tmp/race/db $t
 done
-# RACE_SYNC=1 makes every write wait for fsync.
+# RACE_SYNC=1 makes every write wait for fsync. RACE_COLD=1 puts every
+# TalusDB file in the template tier. RACE_AGG_THREADS=1 runs TalusDB's
+# aggregations on one thread.
+# ClickHouse and VictoriaLogs (see bench/race/others):
+$R export /tmp/race/data.bin /tmp/race/export 4
+pip install chdb && python others/clickhouse.py /tmp/race/export /tmp/race/chdb   # add 1 for one thread
+victoria-logs -storageDataPath=/tmp/race/vl -retentionPeriod=100y &
+for f in /tmp/race/export/part-*.jsonl; do      # in parts of 100k lines
+  curl -H 'Content-Type: application/stream+json' --data-binary @$f \
+    'http://127.0.0.1:9428/insert/jsonline?_stream_fields=source&_time_field=_time&_msg_field=_msg'
+done
+curl http://127.0.0.1:9428/internal/force_flush
+python others/victorialogs.py /tmp/race/data.bin
 ```
 
 For TalusDB alone: `cargo bench -p talus --bench ingest`.
