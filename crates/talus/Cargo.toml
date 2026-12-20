@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+looma.workspace = true
 talus-env.workspace = true
 talus-format.workspace = true
 talus-wal.workspace = true

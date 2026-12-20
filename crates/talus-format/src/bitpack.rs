@@ -66,11 +66,7 @@ pub fn unpack(input: &[u8], width: u8, out: &mut Frame) -> Result<usize> {
         return Ok(0);
     }
     let m = mask(w);
-    let mut words = src.chunks_exact(8).map(|c| {
-        let mut a = [0u8; 8];
-        a.copy_from_slice(c);
-        u64::from_le_bytes(a)
-    });
+    let mut words = src.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c));
     let mut acc: u128 = 0;
     let mut bits: u32 = 0;
     for slot in out.iter_mut() {

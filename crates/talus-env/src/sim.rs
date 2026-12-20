@@ -212,10 +212,10 @@ impl File for SimFile {
         }
         let len = s.node(self.id)?.data.len() as u64;
         let growth = (offset + buf.len() as u64).saturating_sub(len);
-        if let Some(cap) = s.faults.capacity {
-            if s.used() + growth > cap {
-                return Err(io::Error::new(io::ErrorKind::StorageFull, "simulated disk full"));
-            }
+        if let Some(cap) = s.faults.capacity
+            && s.used() + growth > cap
+        {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, "simulated disk full"));
         }
         let node = s.node(self.id)?;
         apply(&mut node.data, offset, buf, u64::MAX);
