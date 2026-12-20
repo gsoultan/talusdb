@@ -15,7 +15,7 @@ use talus_wal::{Durability, Lsn, RECORD_HEADER_LEN, Wal};
 use crate::arena::Arena;
 use crate::batch::{self, WriteBatch};
 use crate::compact::{self, CompactScratch, EnvWriter};
-use crate::datafile::{self, DataFile, FlushScratch};
+use crate::datafile::{self, DataFile, FlushScratch, WriteOpts};
 use crate::error::{Error, Result};
 use crate::manifest::{self, Record};
 
@@ -72,6 +72,20 @@ pub struct Options {
     /// Compact in a background thread after flushes. If false, compaction
     /// runs only when [`Talus::compact`] is called. Default true.
     pub background_compaction: bool,
+    /// Store a token set of each block's log lines (DESIGN.md 7.4) in
+    /// compacted files, so a text search skips blocks that cannot contain
+    /// its words. About 1 byte per distinct word per block. Default true.
+    pub token_sets: bool,
+    /// Also store token sets in the small files flushes write. Costs
+    /// flusher CPU on the write path; recent data is small, so scanning it
+    /// is cheap. Default false.
+    pub token_sets_on_flush: bool,
+    /// String fields whose values go into a set per data file, kept in
+    /// memory (about 9 bits per distinct value per file), so a lookup like
+    /// `trace_id = X` opens only the files and blocks that can hold it.
+    /// Every string field also gets a value set per block, read on demand.
+    /// Default `trace_id`, `span_id` and `request_id`.
+    pub id_fields: &'static [&'static str],
 }
 
 impl Default for Options {
@@ -94,6 +108,9 @@ impl Default for Options {
             compaction_codec: Codec::Zstd(3),
             templates_after: Some(Duration::from_secs(24 * 3600)),
             background_compaction: true,
+            token_sets: true,
+            token_sets_on_flush: false,
+            id_fields: &["trace_id", "span_id", "request_id"],
         }
     }
 }
@@ -642,15 +659,13 @@ impl<E: Env> Inner<E> {
         let written = (|| -> Result<()> {
             let f = self.env.open(&tmp, OpenMode::CreateNew)?;
             let mut buf = core::mem::take(&mut scratch.write_buf);
-            let res = compact::merge(
-                &inputs,
-                EnvWriter::new(&f, &mut buf),
-                self.opts.compaction_codec,
-                templates,
-                self.opts.block_rows,
-                no,
-                &mut scratch,
-            );
+            let o = WriteOpts {
+                codec: self.opts.compaction_codec,
+                block_rows: self.opts.block_rows,
+                tokens: self.opts.token_sets,
+                id_fields: self.opts.id_fields,
+            };
+            let res = compact::merge(&inputs, EnvWriter::new(&f, &mut buf), o, templates, no, &mut scratch);
             scratch.write_buf = buf;
             res?;
             f.sync_data()?;
@@ -962,7 +977,13 @@ impl<E: Env> Inner<E> {
             return Ok(None);
         }
         let no = self.next_file.fetch_add(1, Ordering::Relaxed);
-        datafile::encode(arena, self.opts.codec, self.opts.block_rows, no, scratch)?;
+        let o = WriteOpts {
+            codec: self.opts.codec,
+            block_rows: self.opts.block_rows,
+            tokens: self.opts.token_sets && self.opts.token_sets_on_flush,
+            id_fields: self.opts.id_fields,
+        };
+        datafile::encode(arena, o, no, scratch)?;
         let path = self.data_dir.join(datafile::file_name(no));
         let tmp = path.with_extension("tmp");
         {

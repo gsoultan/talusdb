@@ -131,6 +131,10 @@ fn run(seed: u64) {
                     for &id in &ids {
                         let (ts, src, body) = row(id, &mut rng);
                         b.push(ts, &src, (id % 7) as u8, &body).unwrap();
+                        if id % 3 != 0 {
+                            b.field("id", id as i64).unwrap();
+                            b.field("tag", if id % 2 == 0 { "even" } else { "odd" }).unwrap();
+                        }
                         attempted.insert(id, (ts, src));
                     }
                     let d = match rng.below(3) {
@@ -190,9 +194,22 @@ fn check(
         let (ts, src) = attempted.get(&id).unwrap_or_else(|| panic!("row {id} was never written"));
         assert_eq!((r.ts, r.source), (*ts, src.as_slice()), "row {id} changed");
         assert_eq!(r.severity, (id % 7) as u8);
+        let want = (!id.is_multiple_of(3)).then_some(talus::Value::Int(id as i64));
+        assert_eq!(r.fields.get("id"), want, "row {id} fields");
         true
     })
     .unwrap();
+    // Filters see the same fields.
+    let f = talus::field("tag").eq("even") & talus::field("id").lt(1_000_000);
+    let mut n = 0u64;
+    db.scan(&Query::all().filter(&f), &mut s, |r| {
+        let id = id_of(r.body);
+        assert!(id.is_multiple_of(2) && !id.is_multiple_of(3), "row {id} should not match");
+        n += 1;
+        true
+    })
+    .unwrap();
+    assert_eq!(n, seen.iter().filter(|&&id| id % 2 == 0 && id % 3 != 0).count() as u64, "filtered rows");
     let lost: Vec<_> = must.difference(&seen).take(5).collect();
     assert!(lost.is_empty(), "durable rows lost: {lost:?}");
 

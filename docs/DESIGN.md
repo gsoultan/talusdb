@@ -385,6 +385,12 @@ A block covers a target of 1 MiB of uncompressed body data or 64K rows,
 whichever comes first. Large blocks compress better; the block index and filters
 keep reads selective.
 
+**Format version 3 (step 6)** adds a fields section between the blocks and
+the block summaries: one index entry per block (8.4.1) with its own
+checksum, then a tail with the entry offsets and the file's id sets. The
+footer's old index-offset slot holds the section and tail lengths instead.
+Version 2 files (no fields) still open; older readers refuse version 3.
+
 **Self-describing files.** Source, field-key and template ids are interned per
 database, so a file also stores the name of every id it uses and the node and
 sequence number that wrote it. A hub collecting files from many nodes adopts a
@@ -636,6 +642,84 @@ Bare words and quoted strings are token searches on the body. `| count`,
 6. **Limit and order.** With `newest_first().limit(n)`, blocks are visited from
    the newest, and the query stops as soon as `n` rows are found, so "last 100
    errors" reads a handful of blocks however large the database is.
+
+### 8.4.1 Built in step 6
+
+What exists now (`talus-format/src/fields.rs`, `fuse.rs`,
+`talus/src/filter.rs`, `scan.rs`):
+
+- **Fields.** `batch.field(key, value)` adds a field to the row just
+  pushed. Values are `Int` (i64), `Float` (f64), `Bool` and `Str` (bytes;
+  `&str`, `&[u8]` and the integer and float types convert). Keys up to 255
+  bytes, strings up to 64 KiB, up to 1 MiB of fields per row; a key that is
+  set twice with the same type keeps the last value. Fields travel through
+  the write-ahead log with the row and can be read back from scan results
+  (`row.fields.get("status")`, `row.fields.iter()`).
+- **Columns.** Each block has one column per (key, type), with a presence
+  bitmap or row list when not every row has the key. Integers are stored as
+  ids into a sorted list when a block has at most 16 distinct values
+  (status codes: 3 bits a row), otherwise frame-of-reference bit-packed.
+  Strings use a block dictionary when values are few (at most 256) or
+  repeat often (8 times on average), otherwise length + bytes, compressed
+  with the block codec.
+- **Block index entries.** Per block, kept in a new fields section of the
+  data file (format version 3): min / max of every integer and float
+  column, the count of trues of a bool column, a binary fuse filter (or an
+  exact list for 16 values or fewer) of the values of every string column,
+  and optionally a token filter of the log lines (on by default for
+  compacted files: `Options::token_sets`; `token_sets_on_flush` adds them
+  to flush files too). Tokens are runs of letters, digits, `_` and
+  non-ASCII bytes of 3 bytes or more; tokens that start with a digit are
+  indexed only from 8 bytes, since short numbers make most of the distinct
+  tokens of a log block and are searched as fields, not text (this cut
+  token filters about 4x on the race data).
+- **Id sets.** For the fields named in `Options::id_fields` (default
+  `trace_id`, `span_id`, `request_id`), each file also stores a filter of
+  every value in the file, so `trace_id = X` skips whole files and then
+  whole blocks: in the race, a trace lookup over 10 M rows opens 1 of 14
+  files and reads 4 of 821 blocks.
+- **Filters.** `field("status").ge(500) & field("host").eq("api-1")`,
+  `ne`, `lt`, `le`, `gt`, `between`, `is_in`, `exists`, `missing`,
+  `starts_with`, `text("timeout")` (substring of the log line),
+  `severity_at_least / at_most / is`, `source_is / source_in`, combined
+  with `&`, `|`, `!` (or `and`, `or`, `not`). `Query::filter(&f)`.
+- **Pruning** returns none / some / all per block from the block summary
+  (sources, severities) and the index entry (min / max, value filters,
+  token filter), and per file from the name tables (a key or source the
+  file never saw) and the id sets.
+- **Evaluation** runs one filter node at a time over the whole block, into
+  64-row bitmaps, with the rows still possible passed down so `and`
+  branches look only at surviving rows. String equality on a dictionary
+  column compares ids. Text runs last, with a `memchr` substring search
+  over the whole body buffer of a plain block, and only on candidate rows.
+  Bodies are decompressed only for blocks with rows left; in the cold tier,
+  only the selected rows are rebuilt from templates.
+- **Newest first and limits.** `Query::newest_first()` walks blocks from
+  the end, and `limit(n)` stops after `n` rows. Files are opened lazily: a
+  file's first block is read only when the merge reaches its time range,
+  so "the last 100 errors" reads the newest few blocks. Index entries are
+  read up to 256 KiB at a time in the scan direction.
+- **Projection.** `Query::select(&["latency_ms"])` decodes only those
+  field columns (plus the ones the filter reads); the others are skipped
+  without decoding. `Query::without_body()` leaves log lines compressed
+  unless a text filter needs them.
+- **Parallel loading.** Scans load blocks on the looma pool: each file
+  cursor loads 1, then 2, 4, ... blocks at a time (up to one per thread),
+  so small limits read few blocks and large scans use every core, while
+  rows still come out in time order. The scanner holds two slots per
+  thread, at most one thread's worth per cursor, so two files that
+  overlap in time both load in parallel; a cursor with no free slot loads
+  one block at a time.
+- **Cost.** Scans with filters allocate nothing after warm-up (tested,
+  both directions), and a filter is a flat node vector, at most
+  `MAX_DEPTH` (256) deep, so evaluation never recurses without bound.
+
+Not yet: filters in aggregations (step 7; `Talus::aggregate` refuses a
+query with a filter rather than ignore it), the text query syntax (step
+7), regular expressions, group by fields (step 7), JSON body parsing,
+per-field index settings, and a block cache (DESIGN 9: the OS page
+cache already holds compressed blocks; a cache of decompressed blocks will
+be measured with the server, where the same queries repeat).
 
 ### 8.5 Aggregations
 
@@ -1251,7 +1335,21 @@ inside TalusDB.
    VictoriaLogs).
 6. Field columns, filters (field, source, token), the query compiler and
    vectorized evaluation, reverse scans, block cache.
-7. Aggregations (count, count by, histogram, top N) and the text query syntax.
+   Done in 6: everything in 8.4.1. Typed field columns, block index
+   entries with min / max and value filters, token filters of log lines,
+   file-level id sets, filters with pruning per file and block and
+   vectorized evaluation, newest-first scans with limits, and file format
+   version 3 (version 2 files still open). The block cache is deferred
+   (8.4.1). Raced on 10 M rows with four
+   fields against ClickHouse, VictoriaLogs and RocksDB (BENCHMARKS.md):
+   fastest on trace lookups (2.3 ms; 1.5 to 1.8x), the last 100 errors of
+   a host (5 ms; 2x ClickHouse) and a field range filter (7.8 ms; 1.3x
+   ClickHouse), with 41% less disk than ClickHouse; substring search over
+   all rows is 2.1x slower than ClickHouse (zstd against LZ4, rows
+   returned in order against a count) and level with VictoriaLogs.
+7. Aggregations (count, count by, histogram, top N) and the text query syntax,
+   with step 6 filters inside aggregations (counted in parallel, without
+   ordering rows).
 8. Extensions (section 13): numeric series, entity index and latest-value
    table, standing queries, then SIEM (hash chain, WORM, encryption) and IoT
    (small mode, file adoption for sync).

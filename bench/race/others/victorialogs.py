@@ -1,11 +1,13 @@
-"""VictoriaLogs side of the aggregation race (BENCHMARKS.md, step 5c).
+"""VictoriaLogs side of the aggregation and field races (BENCHMARKS.md,
+steps 5c and 6).
 
 Start VictoriaLogs, load the JSON lines from `talus-race export` (see
 BENCHMARKS.md), then run:
 
-    python victorialogs.py <data.bin> [url] [label]
+    python victorialogs.py <data.bin> [url] [label] [export dir]
 
-Prints one JSON line with the four aggregation queries in LogsQL; each
+Prints one JSON line with the four aggregation queries in LogsQL, plus the
+four field queries when <export dir> (with its queries.json) is given; each
 reports (n, sum) checksums like ../src/main.rs.
 """
 
@@ -57,6 +59,31 @@ QUERIES = {
         lambda rs: (sum(int(r["c"]) for r in rs), sum(int(float(r["s"])) for r in rs)),
     ),
 }
+
+if len(sys.argv) > 4:
+    P = json.load(open(sys.argv[4] + "/queries.json"))
+    SUM = "| stats count() c, sum(latency_ms) s"
+
+    def total(rs):
+        return (int(rs[0]["c"]), int(float(rs[0]["s"] or 0))) if rs else (0, 0)
+
+    QUERIES.update(
+        {
+            "trace": (f'trace_id:="{P["trace_id"]}" {SUM}', total),
+            "last_errors": (
+                f'status:>=500 host:="{P["host"]}" | sort by (_time desc) limit 100 {SUM}',
+                total,
+            ),
+            # Substring, like TalusDB's text filter; text_token is the
+            # whole-word (phrase) filter.
+            "text": (f'*{P["text"]}* {SUM}', total),
+            "text_token": (f'"{P["text"]}" {SUM}', total),
+            "slow": (
+                f"_time:[{rfc3339(P['span_lo'])}, {rfc3339(P['span_hi'])}) status:=200 latency_ms:>1900 {SUM}",
+                total,
+            ),
+        }
+    )
 
 out = {"engine": label}
 for name, (q, check) in QUERIES.items():
