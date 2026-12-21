@@ -45,6 +45,7 @@ mod db;
 mod error;
 mod filter;
 mod manifest;
+mod ql;
 mod scan;
 
 pub use agg::{AggStats, Aggregate, Aggregator, Bucket, GroupBy, Key, MAX_BUCKETS};
@@ -55,6 +56,7 @@ pub use filter::{
     FieldRef, Filter, MAX_DEPTH, field, severity_at_least, severity_at_most, severity_is, source_in,
     source_is, text,
 };
+pub use ql::{MAX_QUERY_LEN, ParseError, TextAggregate, TextQuery, parse_query, parse_query_at};
 pub use scan::{FieldIter, Fields, Query, Row, ScanStats, Scanner};
 pub use talus_env::{Env, Faults, RealEnv, SimEnv};
 pub use talus_format::Codec;

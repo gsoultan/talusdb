@@ -623,6 +623,51 @@ range=1h  level>=warn  status>=500  host in (api-1, api-2)  "timeout"
 Bare words and quoted strings are token searches on the body. `| count`,
 `| count by host`, `| histogram 1m` and `| top 10 path` add an aggregation.
 
+**Built in step 7** (`talus/src/ql.rs`): the text syntax above, parsed by
+`parse_query` / `parse_query_at(text, now)` into a `TextQuery` that holds
+the very `Filter`, `Query` and `Aggregate` the builder makes, so typed
+queries and built ones run the same plan. `Talus::scan_text` and
+`Talus::aggregate_text` run it.
+
+```text
+query  = [filter] { "|" stage }
+filter = and { "or" and }
+and    = unary { ["and"] unary }              -- terms side by side are and-ed
+unary  = ("not" | "!" | "-") unary | "(" filter ")" | term
+term   = "*" | word | "string" | -word
+       | key op value                         -- = != < <= > >= ^= (prefix) ~ (body only)
+       | key "in" "(" value {"," value} ")" | key "in" lo..hi
+       | "exists(" key ")" | "missing(" key ")"
+stage  = "sort" ("-ts" | "ts") | ("limit" | "head") n | "fields" name {"," name}
+       | ("count" | "histogram" duration) ["by" ("source" | "level")]
+       | "match" "pattern"
+```
+
+- **Values** are typed as written: `true` / `false`, integers, floats,
+  else strings; a quoted value is always a string (`host = "500"`).
+- **Special keys**: `level` / `severity` (names `trace`..`fatal` = 1..6, or
+  numbers), `source`, `ts` / `time`, `range`, `since`, `until`, and `body` /
+  `message` with `~`. A quoted key (`"level" = 3`) is a plain field.
+- **Time** takes RFC 3339 (`2026-12-01T10:00:00.5+07:00`), dates
+  (midnight UTC), nanoseconds, or a duration ago (`15m`, `1h30m`, which
+  needs `parse_query_at`). Time terms must apply to the whole query (not
+  under `or` / `not`); they become the query's range, intersected. Named
+  time zones, `today` and calendar filters (8.7) are not in yet.
+- **Lifting.** A top-level `source = x` becomes `Query::source`; in an
+  aggregation a top-level `level >= x` becomes `min_severity`. Everything
+  else goes into the filter, which aggregations refuse until filtered
+  aggregations land.
+- **Shape.** `and` / `or` chains and `in` lists become balanced trees, so a
+  2000-term `or` is 12 levels deep, inside `MAX_DEPTH`; parentheses and
+  `not` nest at most 128 deep, and texts are at most 64 KiB, so parsing
+  never recurses without bound. Errors carry the byte offset.
+- **Not yet:** `top N`, group by fields, `=~` regular expressions, `sort`
+  on anything but time.
+- **Tests:** a table of texts against builder filters, error positions, a
+  property test that prints random condition trees and checks they parse
+  to the builder's filter, typed scans and aggregations against a model and
+  the builder API, and a `query_parse` fuzz target.
+
 ### 8.4 Query execution
 
 1. **Compile.** The filter is normalized (`not` pushed down, constant terms
@@ -715,8 +760,7 @@ What exists now (`talus-format/src/fields.rs`, `fuse.rs`,
   `MAX_DEPTH` (256) deep, so evaluation never recurses without bound.
 
 Not yet: filters in aggregations (step 7; `Talus::aggregate` refuses a
-query with a filter rather than ignore it), the text query syntax (step
-7), regular expressions, group by fields (step 7), JSON body parsing,
+query with a filter rather than ignore it), regular expressions, group by fields (step 7), JSON body parsing,
 per-field index settings, and a block cache (DESIGN 9: the OS page
 cache already holds compressed blocks; a cache of decompressed blocks will
 be measured with the server, where the same queries repeat).
@@ -1350,6 +1394,8 @@ inside TalusDB.
 7. Aggregations (count, count by, histogram, top N) and the text query syntax,
    with step 6 filters inside aggregations (counted in parallel, without
    ordering rows).
+   Done in 7: the text query syntax (8.3), compiled to the builder's
+   filters, queries and aggregations.
 8. Extensions (section 13): numeric series, entity index and latest-value
    table, standing queries, then SIEM (hash chain, WORM, encryption) and IoT
    (small mode, file adoption for sync).
@@ -1361,8 +1407,8 @@ inside TalusDB.
 
 ## 18. Open questions
 
-- **Text query syntax:** the syntax in 8.3 is a proposal. Alternatives are a
-  LogQL-like or SQL-like syntax for familiarity.
+- **Text query syntax:** built as proposed in 8.3. A LogQL- or SQL-like
+  front end could compile to the same `TextQuery` later if users ask.
 - **Default partition width:** 1 hour suits 1M–100M records/hour. Very high or
   very low volume may want auto-sizing.
 - **Platform:** Linux first (fallocate, io_uring via kinetio). macOS and
