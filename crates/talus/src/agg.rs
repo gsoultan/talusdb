@@ -42,9 +42,11 @@ pub enum GroupBy {
 }
 
 /// An aggregation: which rows, how to bucket them, and what to measure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Aggregate<'a> {
-    /// Time range and source filter.
+    /// Time range and source filter. A [`Query::filter`] is refused for
+    /// now (`Error::InvalidQuery`); ordering, limits and projections are
+    /// ignored.
     pub query: Query<'a>,
     /// Only rows with at least this severity.
     pub min_severity: u8,
@@ -677,6 +679,11 @@ impl<E: Env> Talus<E> {
         a.file_src.clear();
         a.units.clear();
         let q = agg.query;
+        if q.filter.is_some() {
+            // Counted wrong rather than refused would be worse: filtered
+            // aggregations come with step 7. Use `Talus::scan` meanwhile.
+            return Err(Error::InvalidQuery("aggregations do not take a filter yet"));
+        }
         if q.start >= q.end {
             return Ok(AggStats::default());
         }

@@ -1,4 +1,5 @@
-"""ClickHouse side of the aggregation race (BENCHMARKS.md, step 5c).
+"""ClickHouse side of the aggregation and field races (BENCHMARKS.md, steps
+5c and 6).
 
 Runs the ClickHouse engine in process with chdb (`pip install chdb`), on a
 MergeTree table ordered by time with ClickHouse's default LZ4 compression.
@@ -6,8 +7,11 @@ MergeTree table ordered by time with ClickHouse's default LZ4 compression.
     python clickhouse.py <export dir> <db dir> [max_threads]
 
 <export dir> comes from `talus-race export <data.bin> <dir> 4`. Prints one
-JSON line with ingest time, disk use and the four aggregation queries; each
-query reports (n, sum) checksums like ../src/main.rs.
+JSON line with ingest time, disk use, the four aggregation queries and the
+four field queries; each query reports (n, sum) checksums like
+../src/main.rs. The field columns get the skip indexes the OpenTelemetry
+ClickHouse exporter uses: a bloom filter on trace_id and a token bloom
+filter on the body.
 """
 
 import json
@@ -31,13 +35,17 @@ def q(sql):
 
 q("CREATE DATABASE IF NOT EXISTS race")
 q(
-    "CREATE TABLE race.logs (ts UInt64, severity UInt8, source LowCardinality(String), body String) "
+    "CREATE TABLE race.logs (ts UInt64, severity UInt8, source LowCardinality(String), body String, "
+    "status UInt16, host LowCardinality(String), latency_ms UInt32, trace_id String, "
+    "INDEX idx_trace trace_id TYPE bloom_filter(0.001) GRANULARITY 1, "
+    "INDEX idx_body body TYPE tokenbf_v1(32768, 3, 0) GRANULARITY 1) "
     "ENGINE = MergeTree ORDER BY ts"
 )
 t0 = time.perf_counter()
 q(
     f"INSERT INTO race.logs SELECT * FROM file('{os.path.abspath(export)}/data.rowbinary', RowBinary, "
-    "'ts UInt64, severity UInt8, source String, body String')"
+    "'ts UInt64, severity UInt8, source String, body String, status UInt16, host String, "
+    "latency_ms UInt32, trace_id String')"
 )
 ingest = time.perf_counter() - t0
 t1 = time.perf_counter()
@@ -60,6 +68,21 @@ QUERIES = {
     "WHERE startsWith(body, '10.0.') AND position(body, '\"GET /api/v1/users HTTP/1.1\" 200 ') > 0 "
     "AND match(body, ' [0-9]+ [0-9]+ms$') GROUP BY w)".format(w=60 * SEC),
 }
+P = json.load(open(os.path.join(export, "queries.json")))
+FIELD = "SELECT count(), sum(latency_ms) FROM "
+QUERIES.update(
+    {
+        "trace": f"{FIELD}race.logs WHERE trace_id = '{P['trace_id']}'",
+        "last_errors": f"{FIELD}(SELECT latency_ms FROM race.logs WHERE status >= 500 AND host = '{P['host']}' "
+        "ORDER BY ts DESC LIMIT 100)",
+        # Substring, like TalusDB's text filter; text_token is the
+        # whole-word form the token index serves.
+        "text": f"{FIELD}race.logs WHERE position(body, '{P['text']}') > 0",
+        "text_token": f"{FIELD}race.logs WHERE hasToken(body, '{P['text']}')",
+        "slow": f"{FIELD}race.logs WHERE ts >= {P['span_lo']} AND ts < {P['span_hi']} "
+        "AND status = 200 AND latency_ms > 1900",
+    }
+)
 
 out = {
     "engine": "clickhouse" if not threads else f"clickhouse-{threads}t",

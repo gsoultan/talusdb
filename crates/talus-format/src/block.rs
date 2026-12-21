@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! magic "TBK1" | version u8 | rows u32 | min_ts u64 | max_ts u64 | columns u8
-//! columns: (id u8 | len u32 | bytes)*
+//! columns: (id u8 | len u32 | bytes)*   (ts, source, severity, body, then fields if any)
 //! crc32c u32 over everything above
 //! ```
 //!
@@ -12,6 +12,7 @@
 use crate::bytescol::{self, Codec, Codecs};
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
+use crate::fields::{DecodedFields, FieldsBuilder, Value};
 use crate::intcol;
 use crate::summary::SummaryBuilder;
 use crate::template::{Pattern, TemplateDecoder, TemplateEncoder};
@@ -36,6 +37,9 @@ pub const COL_BODY: u8 = 4;
 /// [`crate::template`]). A block has either this or [`COL_BODY`]; readers
 /// ask for bodies with [`COL_BODY`] either way.
 pub const COL_TBODY: u8 = 5;
+/// Column id: structured fields (see [`crate::fields`]). Present only in
+/// blocks with fields.
+pub const COL_FIELDS: u8 = 6;
 
 /// Which columns [`DecodedBlock::decode`] should decode (bit set of
 /// `1 << COL_*`).
@@ -50,6 +54,8 @@ impl Columns {
     /// Everything but bodies; load those later with
     /// [`DecodedBlock::decode_bodies`].
     pub const NO_BODY: Columns = Columns((1 << COL_TS) | (1 << COL_SOURCE) | (1 << COL_SEVERITY));
+    /// Everything but bodies and fields.
+    pub const META: Columns = Columns::NO_BODY;
 
     /// Adds a column id to the set.
     pub const fn with(self, col: u8) -> Columns {
@@ -99,6 +105,10 @@ pub struct BlockBuilder {
     summary: SummaryBuilder,
     /// Summary entry of the last finished block (see [`crate::summary`]).
     last_summary: Vec<u8>,
+    fields: FieldsBuilder,
+    fields_col: Vec<u8>,
+    /// Index entry of the last finished block (see [`crate::fields`]).
+    last_index: Vec<u8>,
 }
 
 impl BlockBuilder {
@@ -117,14 +127,50 @@ impl BlockBuilder {
         }
     }
 
+    /// Builds a token set of the log lines of each block (see
+    /// [`crate::fields`]), stored in its index entry. Off by default.
+    pub fn set_tokens(&mut self, on: bool) {
+        self.fields.set_tokens(on);
+    }
+
+    /// Key ids whose string values are collected for file-level id sets
+    /// (see [`BlockBuilder::ids`]).
+    pub fn set_id_keys(&mut self, keys: &[u32]) {
+        self.fields.set_id_keys(keys);
+    }
+
+    /// Drops the rows added since the last finish. Call it before reusing
+    /// a builder whose last use ended in an error.
+    pub fn reset(&mut self) {
+        self.ts.clear();
+        self.source.clear();
+        self.severity.clear();
+        self.lens.clear();
+        self.body.clear();
+        self.last_summary.clear();
+        self.summary.finish(&mut self.last_summary);
+        self.last_summary.clear();
+        self.fields.reset();
+        self.fields_col.clear();
+        self.last_index.clear();
+    }
+
     /// Rows added so far.
     pub fn rows(&self) -> usize {
         self.ts.len()
     }
 
-    /// Uncompressed body bytes added so far.
+    /// Uncompressed body and field bytes added so far.
     pub fn body_bytes(&self) -> usize {
-        self.body.len()
+        self.body.len() + self.fields.bytes() as usize
+    }
+
+    /// Adds a field to the last row added. Same key and kind twice in a row:
+    /// the last value wins.
+    #[inline]
+    pub fn field(&mut self, key: u32, v: Value<'_>) -> Result<()> {
+        let row = self.ts.len().checked_sub(1).ok_or(Error::Corrupt("field before any row"))?;
+        self.fields.add(row as u32, key, v)
     }
 
     /// Adds a row. Rows must be added in non-decreasing timestamp order.
@@ -145,6 +191,7 @@ impl BlockBuilder {
         self.severity.push(u64::from(severity));
         self.lens.push(body.len() as u64);
         self.body.extend_from_slice(body);
+        self.fields.add_body(body);
         Ok(())
     }
 
@@ -161,7 +208,10 @@ impl BlockBuilder {
         out.extend_from_slice(&meta.rows.to_le_bytes());
         out.extend_from_slice(&meta.min_ts.to_le_bytes());
         out.extend_from_slice(&meta.max_ts.to_le_bytes());
-        out.push(4);
+        self.fields_col.clear();
+        self.last_index.clear();
+        self.fields.finish(self.ts.len(), codec, codecs, &mut self.fields_col, &mut self.last_index)?;
+        out.push(if self.fields_col.is_empty() { 4 } else { 5 });
 
         let col = |out: &mut Vec<u8>, id: u8| -> usize {
             out.push(id);
@@ -197,6 +247,11 @@ impl BlockBuilder {
             bytescol::encode(&self.lens, &self.body, codec, codecs, out)?;
         }
         patch(out, at)?;
+        if !self.fields_col.is_empty() {
+            let at = col(out, COL_FIELDS);
+            out.extend_from_slice(&self.fields_col);
+            patch(out, at)?;
+        }
 
         let crc = crc32c::crc32c(out.get(start..).unwrap_or(&[]));
         out.extend_from_slice(&crc.to_le_bytes());
@@ -217,6 +272,18 @@ impl BlockBuilder {
     pub fn summary(&self) -> &[u8] {
         &self.last_summary
     }
+
+    /// Index entry (field statistics and value sets, token set) of the block
+    /// the last [`BlockBuilder::finish`] wrote (see [`crate::fields`]). A
+    /// block with neither fields nor tokens has a 2-byte entry.
+    pub fn index_entry(&self) -> &[u8] {
+        &self.last_index
+    }
+
+    /// `(key, value hash)` of the id fields of the last finished block.
+    pub fn ids(&self) -> &[(u32, u64)] {
+        self.fields.ids()
+    }
 }
 
 /// Column slices of a verified block.
@@ -227,6 +294,7 @@ struct Parts<'a> {
     source: &'a [u8],
     severity: &'a [u8],
     body: &'a [u8],
+    fields: &'a [u8],
     templated: bool,
 }
 
@@ -277,11 +345,13 @@ fn parts(block: &[u8]) -> Result<Parts<'_>> {
                 p.body = bytes;
                 p.templated = true;
             }
+            COL_FIELDS => p.fields = bytes,
             _ => continue,
         }
         seen |= 1 << id;
     }
     let base = (1 << COL_TS) | (1 << COL_SOURCE) | (1 << COL_SEVERITY);
+    let seen = seen & !(1 << COL_FIELDS);
     if seen != base | (1 << COL_BODY) && seen != base | (1 << COL_TBODY) {
         return Err(Error::Corrupt("block is missing a column"));
     }
@@ -317,9 +387,13 @@ pub struct DecodedBlock {
     body: Vec<u8>,
     scratch: TsScratch,
     templates: TemplateDecoder,
+    fields: DecodedFields,
     /// Where the body column sits in the last decoded block, its length, and
     /// whether it is templated.
     body_at: (usize, usize, usize, bool),
+    /// Where the field column sits in the last decoded block, and its
+    /// length (0 if none).
+    fields_at: (usize, usize),
 }
 
 impl DecodedBlock {
@@ -335,6 +409,10 @@ impl DecodedBlock {
         let n = p.meta.rows as usize;
         let at = p.body.as_ptr() as usize - block.as_ptr() as usize;
         self.body_at = (at, p.body.len(), block.len(), p.templated);
+        self.fields_at = match p.fields.is_empty() {
+            true => (0, 0),
+            false => (p.fields.as_ptr() as usize - block.as_ptr() as usize, p.fields.len()),
+        };
         self.meta = p.meta;
         self.ts.clear();
         self.source.clear();
@@ -356,6 +434,10 @@ impl DecodedBlock {
                 return Err(Error::Corrupt("severity above u8"));
             }
         }
+        self.fields.clear();
+        if cols.has(COL_FIELDS) && !p.fields.is_empty() {
+            self.fields.decode(p.fields, n, codecs)?;
+        }
         if cols.has(COL_BODY) && p.templated {
             self.templates.decode(p.body, n, codecs, &mut self.offs, &mut self.body, |_| true)?;
         } else if cols.has(COL_BODY) {
@@ -373,6 +455,26 @@ impl DecodedBlock {
         Ok(())
     }
 
+    /// Loads the field columns whose key `keep` accepts, after a
+    /// [`DecodedBlock::decode`] of the same `block` without them.
+    pub fn decode_fields_where(
+        &mut self,
+        block: &[u8],
+        keep: impl Fn(u32) -> bool,
+        codecs: &mut Codecs,
+    ) -> Result<()> {
+        if self.cols.is_none() || block.len() != self.body_at.2 {
+            return Err(Error::Corrupt("not the decoded block"));
+        }
+        self.fields.clear();
+        let (at, len) = self.fields_at;
+        if len > 0 {
+            let col = block.get(at..at + len).ok_or(Error::Corrupt("field column"))?;
+            self.fields.decode_where(col, self.meta.rows as usize, codecs, keep)?;
+        }
+        Ok(())
+    }
+
     /// Loads bodies after a [`DecodedBlock::decode`] of the same `block`
     /// without them: only rows in `range` and, if `source` is given, with
     /// that source id. Other rows read as empty. Templated bodies are rebuilt
@@ -384,6 +486,21 @@ impl DecodedBlock {
         source: Option<u32>,
         codecs: &mut Codecs,
     ) -> Result<()> {
+        let src = core::mem::take(&mut self.source);
+        let keep = |i: usize| range.contains(&i) && source.is_none_or(|s| src.get(i) == Some(&u64::from(s)));
+        let r = self.decode_bodies_where(block, keep, codecs);
+        self.source = src;
+        r
+    }
+
+    /// Like [`DecodedBlock::decode_bodies`], for the rows where `keep` is
+    /// true (templated blocks; plain ones are decompressed whole).
+    pub fn decode_bodies_where(
+        &mut self,
+        block: &[u8],
+        keep: impl Fn(usize) -> bool,
+        codecs: &mut Codecs,
+    ) -> Result<()> {
         let Some(cols) = self.cols else { return Err(Error::Corrupt("block not decoded")) };
         let (at, len, total, templated) = self.body_at;
         if block.len() != total {
@@ -393,9 +510,6 @@ impl DecodedBlock {
         let n = self.meta.rows as usize;
         self.cols = None;
         if templated {
-            let src = &self.source;
-            let keep =
-                |i: usize| range.contains(&i) && source.is_none_or(|s| src.get(i) == Some(&u64::from(s)));
             self.templates.decode(col, n, codecs, &mut self.offs, &mut self.body, keep)?;
         } else {
             bytescol::decode(&mut Cursor::new(col), n, codecs, &mut self.offs, &mut self.body)?;
@@ -443,6 +557,33 @@ impl DecodedBlock {
         }
         let col = block.get(at..at + len).ok_or(Error::Corrupt("body column"))?;
         self.templates.matches(col, self.meta.rows as usize, codecs, pat, f)
+    }
+
+    /// Field columns (empty unless decoded with [`COL_FIELDS`]).
+    pub fn fields(&self) -> &DecodedFields {
+        &self.fields
+    }
+
+    /// Field columns, mutable (to remap key ids).
+    pub fn fields_mut(&mut self) -> &mut DecodedFields {
+        &mut self.fields
+    }
+
+    /// All decoded bodies back to back and `rows + 1` start offsets, plain
+    /// or templated (rows not asked for read as empty).
+    pub fn body_buffer(&self) -> Option<(&[u8], &[u64])> {
+        let decoded = self.cols.is_some_and(|c| c.has(COL_BODY));
+        decoded.then_some((self.body.as_slice(), self.offs.as_slice()))
+    }
+
+    /// Source id of every row (empty if not decoded).
+    pub fn sources(&self) -> &[u64] {
+        &self.source
+    }
+
+    /// Severity of every row (empty if not decoded).
+    pub fn severities(&self) -> &[u64] {
+        &self.severity
     }
 
     /// Severity of row `i` (0 if not decoded).
@@ -601,6 +742,25 @@ mod tests {
         let mut b = BlockBuilder::new();
         b.push(10, 0, 0, b"a").unwrap();
         assert_eq!(b.push(9, 0, 0, b"b"), Err(Error::Unsorted));
+    }
+
+    /// A builder whose last use failed half way is reused cleanly after
+    /// `reset` (compaction and flush call it first).
+    #[test]
+    fn reset_drops_unfinished_rows() {
+        let mut b = BlockBuilder::new();
+        b.push(10, 0, 0, b"a").unwrap();
+        b.field(1, crate::fields::Value::Str(b"x")).unwrap();
+        b.reset();
+        assert_eq!(b.rows(), 0);
+        assert_eq!(b.body_bytes(), 0);
+        b.push(5, 0, 0, b"b").unwrap();
+        let mut out = Vec::new();
+        b.finish(Codec::None, &mut Codecs::new(), &mut out).unwrap();
+        let mut d = DecodedBlock::new();
+        d.decode(&out, Columns::ALL, &mut Codecs::new()).unwrap();
+        assert_eq!(d.rows(), 1);
+        assert!(d.fields().columns().is_empty());
     }
 
     #[test]

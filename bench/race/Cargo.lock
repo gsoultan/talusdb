@@ -354,6 +354,7 @@ name = "talus"
 version = "0.1.0"
 dependencies = [
  "looma",
+ "memchr",
  "talus-env",
  "talus-format",
  "talus-wal",

@@ -2,6 +2,7 @@
 //! write copies each row once into the log buffer and once into memory.
 
 use talus_format::cursor::Cursor;
+use talus_format::fields::{self, Value};
 
 use crate::error::{Error, Result};
 
@@ -10,8 +11,15 @@ pub const MAX_SOURCE: usize = u16::MAX as usize;
 /// Longest log line, in bytes.
 pub const MAX_BODY: usize = 16 << 20;
 
-/// Row layout: ts u64 | severity u8 | source len u16 | body len u32 | source | body.
+/// Longest run of fields of one row, in bytes.
+pub const MAX_FIELDS_BYTES: usize = 1 << 20;
+
+/// Row layout: ts u64 | severity u8 | source len u16 | body len u32 | source
+/// | body | [fields len u32 | fields]. Bit 31 of the body length says the
+/// row has fields (raw encoding in [`talus_format::fields`]); rows written
+/// before fields existed never set it.
 const ROW_HEADER: usize = 8 + 1 + 2 + 4;
+const HAS_FIELDS: u32 = 1 << 31;
 
 /// Rows to write together. Reuse one batch: [`WriteBatch::clear`] keeps its
 /// memory, so steady-state writes allocate nothing.
@@ -20,6 +28,9 @@ pub struct WriteBatch {
     buf: Vec<u8>,
     rows: u32,
     body_bytes: u64,
+    /// Offset of the last row's header, and of its fields length if it has
+    /// fields.
+    last: Option<(usize, Option<usize>)>,
 }
 
 impl WriteBatch {
@@ -30,7 +41,7 @@ impl WriteBatch {
 
     /// Creates an empty batch with room for `bytes` bytes of rows.
     pub fn with_capacity(bytes: usize) -> Self {
-        Self { buf: Vec::with_capacity(bytes), rows: 0, body_bytes: 0 }
+        Self { buf: Vec::with_capacity(bytes), rows: 0, body_bytes: 0, last: None }
     }
 
     /// Adds a row: timestamp (nanoseconds since the Unix epoch), source name
@@ -43,6 +54,7 @@ impl WriteBatch {
         }
         let rows = self.rows.checked_add(1).ok_or(Error::TooLarge("rows per batch"))?;
         self.buf.reserve(ROW_HEADER + source.len() + body.len());
+        self.last = Some((self.buf.len(), None));
         self.buf.extend_from_slice(&ts.to_le_bytes());
         self.buf.push(severity);
         self.buf.extend_from_slice(&src_len.to_le_bytes());
@@ -51,6 +63,58 @@ impl WriteBatch {
         self.buf.extend_from_slice(body);
         self.rows = rows;
         self.body_bytes += body.len() as u64;
+        Ok(())
+    }
+
+    /// Adds a field to the row pushed last: a key (for example `status`,
+    /// `host` or `trace_id`) and a value (an integer, float, bool or
+    /// string). Fields are stored as columns and can be filtered on (see
+    /// [`crate::Filter`]). The same key may have values of different kinds
+    /// in different rows; within one row, the last value of a key and kind
+    /// wins.
+    ///
+    /// ```
+    /// # fn main() -> talus::Result<()> {
+    /// let mut batch = talus::WriteBatch::new();
+    /// batch.push(1_766_000_000_000_000_000, b"api-1", 3, b"GET /users 200 12ms")?;
+    /// batch.field("status", 200)?;
+    /// batch.field("path", "/users")?;
+    /// batch.field("latency_ms", 12.5)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn field<'v>(&mut self, key: impl AsRef<[u8]>, value: impl Into<Value<'v>>) -> Result<()> {
+        let Some((row, fields_at)) = self.last else {
+            return Err(Error::InvalidQuery("field added before any row"));
+        };
+        let key = key.as_ref();
+        let value = value.into();
+        let at = match fields_at {
+            Some(at) => at,
+            None => {
+                let len_at = row + 8 + 1 + 2;
+                let len = self.buf.get_mut(len_at..len_at + 4).ok_or(Error::Corrupt("batch row"))?;
+                let mut b = [0u8; 4];
+                b.copy_from_slice(len);
+                len.copy_from_slice(&(u32::from_le_bytes(b) | HAS_FIELDS).to_le_bytes());
+                let at = self.buf.len();
+                self.buf.extend_from_slice(&[0; 4]);
+                self.last = Some((row, Some(at)));
+                at
+            }
+        };
+        let before = self.buf.len();
+        if let Err(e) = fields::put_raw(&mut self.buf, key, value) {
+            self.buf.truncate(before);
+            return Err(e.into());
+        }
+        let total = self.buf.len() - at - 4;
+        if total > MAX_FIELDS_BYTES {
+            self.buf.truncate(before);
+            return Err(Error::TooLarge("fields of one row"));
+        }
+        self.body_bytes += (self.buf.len() - before) as u64;
+        let len = self.buf.get_mut(at..at + 4).ok_or(Error::Corrupt("batch row"))?;
+        len.copy_from_slice(&(total as u32).to_le_bytes());
         Ok(())
     }
 
@@ -74,6 +138,7 @@ impl WriteBatch {
         self.buf.clear();
         self.rows = 0;
         self.body_bytes = 0;
+        self.last = None;
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -92,6 +157,8 @@ pub(crate) struct BatchRow<'a> {
     pub severity: u8,
     pub source: &'a [u8],
     pub body: &'a [u8],
+    /// Raw fields (see [`talus_format::fields`]); empty if none.
+    pub fields: &'a [u8],
 }
 
 /// Calls `f` for each row of an encoded batch.
@@ -103,18 +170,29 @@ pub(crate) fn for_each_row(bytes: &[u8], mut f: impl FnMut(BatchRow<'_>) -> Resu
         let src = c.array::<2>().map_err(|_| Error::Corrupt("batch row"))?;
         let body_len = c.u32().map_err(|_| Error::Corrupt("batch row"))?;
         let source = c.bytes(u16::from_le_bytes(src) as usize).map_err(|_| Error::Corrupt("batch row"))?;
-        let body = c.bytes(body_len as usize).map_err(|_| Error::Corrupt("batch row"))?;
-        f(BatchRow { ts, severity, source, body })?;
+        let body = c.bytes((body_len & !HAS_FIELDS) as usize).map_err(|_| Error::Corrupt("batch row"))?;
+        let fields = if body_len & HAS_FIELDS != 0 {
+            let n = c.u32().map_err(|_| Error::Corrupt("batch row"))?;
+            if n as usize > MAX_FIELDS_BYTES {
+                return Err(Error::Corrupt("batch row fields"));
+            }
+            c.bytes(n as usize).map_err(|_| Error::Corrupt("batch row"))?
+        } else {
+            &[]
+        };
+        f(BatchRow { ts, severity, source, body, fields })?;
     }
     Ok(())
 }
 
-/// Row count and body bytes of an encoded batch.
+/// Row count and body plus field bytes of an encoded batch. Checks the
+/// fields of every row.
 pub(crate) fn measure(bytes: &[u8]) -> Result<(usize, u64)> {
     let (mut rows, mut body) = (0usize, 0u64);
     for_each_row(bytes, |r| {
         rows += 1;
-        body += r.body.len() as u64;
+        body += (r.body.len() + r.fields.len()) as u64;
+        fields::check_raw(r.fields).map_err(|_| Error::Corrupt("batch row fields"))?;
         Ok(())
     })?;
     Ok((rows, body))
@@ -137,8 +215,24 @@ mod tests {
         .unwrap();
         assert_eq!(got, vec![(5, 3, b"web-1".to_vec(), b"GET /".to_vec()), (7, 0, vec![], vec![])]);
         assert_eq!(measure(b.bytes()).unwrap(), (2, 5));
+        b.push(9, b"x", 1, b"y").unwrap();
+        b.field("status", 500).unwrap();
+        b.field("host", "api-1").unwrap();
+        let mut seen = Vec::new();
+        for_each_row(b.bytes(), |r| {
+            seen.push((r.body.to_vec(), talus_format::fields::RawIter::new(r.fields).count()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, vec![(b"GET /".to_vec(), 0), (vec![], 0), (b"y".to_vec(), 2)]);
+        assert!(b.field(vec![b'k'; 256], 1).is_err());
+        assert!(b.field("big", &vec![b'v'; 70_000][..]).is_err());
+        assert_eq!(measure(b.bytes()).unwrap().0, 3);
+        b.clear();
+        assert!(b.field("a", 1).is_err());
+        b.push(1, b"", 0, b"").unwrap();
         assert!(b.push(1, &vec![0; MAX_SOURCE + 1], 0, b"").is_err());
-        assert_eq!(b.len(), 2);
+        assert_eq!(b.len(), 1);
     }
 
     #[test]

@@ -165,6 +165,23 @@ impl DictColumn {
         self.bytes.get(off..off + len).unwrap_or(&[])
     }
 
+    /// Value of dictionary entry `id`.
+    pub fn entry_bytes(&self, id: usize) -> Option<&[u8]> {
+        let off = *self.offs.get(id)? as usize;
+        let len = *self.lens.get(id)? as usize;
+        self.bytes.get(off..off + len)
+    }
+
+    /// Number of distinct entries.
+    pub fn len(&self) -> usize {
+        self.lens.len()
+    }
+
+    /// True if the dictionary is empty.
+    pub fn is_empty(&self) -> bool {
+        self.lens.is_empty()
+    }
+
     /// Dictionary id of each row.
     pub fn ids(&self) -> &[u64] {
         &self.ids
