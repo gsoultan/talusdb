@@ -145,6 +145,44 @@ impl WriteBatch {
         &self.buf
     }
 
+    /// The batch as encoded bytes: the form it takes in the write-ahead
+    /// log, and what hub sync ships.
+    pub fn as_encoded(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// Appends the rows of `encoded` (bytes of another batch, see
+    /// [`WriteBatch::as_encoded`]), with their fields, adding the field
+    /// `tag` (key, value) to each row if given. Whenever the batch reaches
+    /// `max_bytes` or `max_rows` it is handed to `full`, which must write
+    /// it; it is cleared after. A hub uses this to store rows nodes ship, tagged with
+    /// the node they came from. Damaged input is an error; rows before it
+    /// stay in the batch.
+    pub fn append_encoded(
+        &mut self,
+        encoded: &[u8],
+        tag: Option<(&str, &str)>,
+        max_bytes: usize,
+        max_rows: usize,
+        mut full: impl FnMut(&WriteBatch) -> Result<()>,
+    ) -> Result<()> {
+        for_each_row(encoded, |r| {
+            fields::check_raw(r.fields).map_err(|_| Error::Corrupt("batch row fields"))?;
+            self.push(r.ts, r.source, r.severity, r.body)?;
+            for (k, v) in fields::RawIter::new(r.fields) {
+                self.field(k, v)?;
+            }
+            if let Some((k, v)) = tag {
+                self.field(k, v)?;
+            }
+            if self.buf.len() >= max_bytes || self.len() >= max_rows {
+                full(self)?;
+                self.clear();
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn body_bytes(&self) -> u64 {
         self.body_bytes
     }
@@ -233,6 +271,51 @@ mod tests {
         b.push(1, b"", 0, b"").unwrap();
         assert!(b.push(1, &vec![0; MAX_SOURCE + 1], 0, b"").is_err());
         assert_eq!(b.len(), 1);
+    }
+
+    #[test]
+    fn append_encoded_copies_rows_and_tags_them() {
+        let mut a = WriteBatch::new();
+        a.push(5, b"web-1", 3, b"GET /").unwrap();
+        a.field("status", 200).unwrap();
+        a.field("node", "spoofed").unwrap();
+        a.push(6, b"web-2", 4, b"POST /").unwrap();
+        let mut b = WriteBatch::new();
+        let mut flushed = Vec::new();
+        b.append_encoded(a.as_encoded(), Some(("node", "edge-1")), 1 << 20, 100, |w| {
+            flushed.push(w.len());
+            Ok(())
+        })
+        .unwrap();
+        assert!(flushed.is_empty());
+        let mut rows = Vec::new();
+        for_each_row(b.as_encoded(), |r| {
+            let f: Vec<_> =
+                fields::RawIter::new(r.fields).map(|(k, v)| (k.to_vec(), format!("{v:?}"))).collect();
+            rows.push((r.ts, r.source.to_vec(), r.body.to_vec(), f));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].3.len(), 3);
+        let tag = (b"node".to_vec(), format!("{:?}", Value::from("edge-1")));
+        assert_eq!(rows[0].3.last(), Some(&tag));
+        assert_eq!(rows[1].3, vec![tag]);
+        assert_eq!(
+            (rows[1].0, rows[1].1.as_slice(), rows[1].2.as_slice()),
+            (6, &b"web-2"[..], &b"POST /"[..])
+        );
+        // Splits when full; the tag is the last value of its key.
+        let mut c = WriteBatch::new();
+        let mut parts = 0;
+        c.append_encoded(a.as_encoded(), Some(("node", "edge-1")), 1 << 20, 1, |w| {
+            assert_eq!(w.len(), 1);
+            parts += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((parts, c.len()), (2, 0));
+        assert!(c.append_encoded(&a.as_encoded()[..10], None, 1 << 20, 100, |_| Ok(())).is_err());
     }
 
     #[test]

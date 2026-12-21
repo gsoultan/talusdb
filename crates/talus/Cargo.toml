@@ -13,6 +13,7 @@ memchr.workspace = true
 talus-env.workspace = true
 talus-format.workspace = true
 talus-wal.workspace = true
+talus-ship.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

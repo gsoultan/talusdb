@@ -1182,6 +1182,15 @@ How it works:
 | Transport | A `Shipper` trait in the engine; the network implementation lives in a separate `talus-ship` crate (kinetio, TLS, the native protocol), so the core engine keeps no network or async dependencies. |
 | Cost | One background thread, sequential reads of data that is usually still in the page cache, no extra encoding. Zero allocation per record still holds on the write path. |
 
+**As built.** Live streaming, checkpoints, the offline backlog and the hub
+are in place; see [SYNC.md](SYNC.md) for use. Differences from the plan
+above: the transport (`talus-ship`) is plain blocking TCP, not kinetio and
+TLS; the checkpoint is kept in its own small log (`ship/acks`) rather than
+the manifest, so sync never touches manifest records; the hub
+(`talus-hub`) re-encodes shipped rows into its own database and tags them
+with a `node` field; and file sync, pushed settings and the backpressure
+policy are not built yet.
+
 
 ---
 
