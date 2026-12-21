@@ -792,6 +792,9 @@ pub struct TemplateDecoder {
     lits: Vec<u8>,
     /// Per template: its range in `ops`.
     tops: Vec<(usize, usize)>,
+    /// `slot0` and `slot_base` hold template text ranges
+    /// ([`TemplateDecoder::text_prepare`]).
+    text_ready: bool,
 }
 
 impl TemplateDecoder {
@@ -804,25 +807,11 @@ impl TemplateDecoder {
     /// lines. Returns the template count, where template text starts in the
     /// payload, and where raw rows start.
     fn parse(&mut self, col: &[u8], rows: usize, codecs: &mut Codecs) -> Result<(usize, usize, usize)> {
-        let mut c = Cursor::new(col);
-        let tag = c.u8()?;
-        let raw = c.varint_len(MAX_RAW_BYTES)?;
-        let comp_len = c.varint_len(c.remaining().len())?;
-        let comp = c.bytes(comp_len)?;
-        if !c.is_empty() {
-            return Err(Error::Corrupt("trailing bytes in template column"));
-        }
-        codecs.decompress(tag, comp, raw, &mut self.payload)?;
-
+        let (nt, tstart, rest) = self.parse_head(col, rows, codecs)?;
         let p = self.payload.as_slice();
         let pos = |c: &Cursor<'_>| p.len() - c.remaining().len();
         let mut c = Cursor::new(p);
-        let nt = c.varint_len(rows)?;
-        intcol::decode(&mut c, nt, &mut self.tlens)?;
-        let ttotal = sum(&self.tlens)?;
-        let tstart = pos(&c);
-        c.bytes(ttotal)?;
-        intcol::decode(&mut c, rows, &mut self.ids)?;
+        c.bytes(rest)?;
         self.counts.clear();
         self.counts.resize(nt + 1, 0);
         for &id in &self.ids {
@@ -834,6 +823,7 @@ impl TemplateDecoder {
         let raw_start = pos(&c);
         c.bytes(raw_total)?;
 
+        self.text_ready = false;
         self.slot0.clear();
         self.slot_base.clear();
         self.vals.clear();
@@ -893,6 +883,121 @@ impl TemplateDecoder {
         }
 
         Ok((nt, tstart, raw_start))
+    }
+
+    /// Decompresses the payload and decodes the template texts and each
+    /// row's template id. Returns the template count, where the template
+    /// texts start in the payload, and where the rest starts.
+    fn parse_head(&mut self, col: &[u8], rows: usize, codecs: &mut Codecs) -> Result<(usize, usize, usize)> {
+        let mut c = Cursor::new(col);
+        let tag = c.u8()?;
+        let raw = c.varint_len(MAX_RAW_BYTES)?;
+        let comp_len = c.varint_len(c.remaining().len())?;
+        let comp = c.bytes(comp_len)?;
+        if !c.is_empty() {
+            return Err(Error::Corrupt("trailing bytes in template column"));
+        }
+        codecs.decompress(tag, comp, raw, &mut self.payload)?;
+
+        let p = self.payload.as_slice();
+        let pos = |c: &Cursor<'_>| p.len() - c.remaining().len();
+        let mut c = Cursor::new(p);
+        let nt = c.varint_len(rows)?;
+        intcol::decode(&mut c, nt, &mut self.tlens)?;
+        let ttotal = sum(&self.tlens)?;
+        let tstart = pos(&c);
+        c.bytes(ttotal)?;
+        intcol::decode(&mut c, rows, &mut self.ids)?;
+        if self.ids.iter().any(|&id| id > nt as u64) {
+            return Err(Error::Corrupt("template id"));
+        }
+        Ok((nt, tstart, pos(&c)))
+    }
+
+    /// Text search, template first: decodes only the template texts and
+    /// ids of a templated column. For each needle afterwards,
+    /// [`TemplateDecoder::text_rows`] tells most rows apart without
+    /// rebuilding lines.
+    pub fn text_prepare(&mut self, col: &[u8], rows: usize, codecs: &mut Codecs) -> Result<()> {
+        let (nt, tstart, _) = self.parse_head(col, rows, codecs)?;
+        // Per template: its text's range in the payload, kept in `slot0`
+        // and `slot_base` (rebuilt by the next full parse).
+        self.slot0.clear();
+        self.slot_base.clear();
+        let mut at = tstart;
+        for &len in self.tlens.iter().take(nt) {
+            self.slot0.push(at);
+            at += len as usize;
+            self.slot_base.push(at);
+        }
+        self.text_ready = true;
+        Ok(())
+    }
+
+    /// After [`TemplateDecoder::text_prepare`]: among the rows set in
+    /// `cand`, sets in `hits` those whose line surely contains `needle`
+    /// and in `unsure` those that must be rebuilt to tell (both sized like
+    /// `cand`); the others surely do not contain it.
+    ///
+    /// Variables are maximal runs of `[0-9a-f]` with a digit, so a needle
+    /// with no digit that neither starts nor ends with `[0-9a-f]` can only
+    /// lie inside the literal text of a template: every line of a template
+    /// whose text contains it matches, and no line of the other templates
+    /// does. Other needles, and rows stored raw, are unsure.
+    pub fn text_rows(
+        &mut self,
+        needle: &[u8],
+        cand: &[u64],
+        hits: &mut Vec<u64>,
+        unsure: &mut Vec<u64>,
+    ) -> Result<()> {
+        if !self.text_ready {
+            return Err(Error::Corrupt("templates not prepared"));
+        }
+        let hexy = |b: &u8| b.is_ascii_digit() || (b'a'..=b'f').contains(b);
+        let literal_only = !needle.is_empty()
+            && !needle.iter().any(|b| b.is_ascii_digit() || is_placeholder(*b))
+            && !needle.first().is_some_and(hexy)
+            && !needle.last().is_some_and(hexy);
+        let nt = self.tlens.len();
+        // Per template (and the raw id `nt`): 0 no, 1 yes, 2 unsure.
+        self.kinds.clear();
+        if literal_only {
+            let finder = memchr::memmem::Finder::new(needle);
+            let p = self.payload.as_slice();
+            for t in 0..nt {
+                let (a, b) =
+                    (self.slot0.get(t).copied().unwrap_or(0), self.slot_base.get(t).copied().unwrap_or(0));
+                let text = p.get(a..b).ok_or(Error::Corrupt("template bytes"))?;
+                self.kinds.push(u8::from(finder.find(text).is_some()));
+            }
+        } else {
+            self.kinds.resize(nt, 2);
+        }
+        self.kinds.push(2);
+        hits.clear();
+        hits.resize(cand.len(), 0);
+        unsure.clear();
+        unsure.resize(cand.len(), 0);
+        for (w, &word) in cand.iter().enumerate() {
+            let (mut h, mut u) = (0u64, 0u64);
+            let mut bits = word;
+            while bits != 0 {
+                let j = bits.trailing_zeros();
+                bits &= bits - 1;
+                // Bits past the last row are not rows.
+                let Some(&id) = self.ids.get(w * 64 + j as usize) else { break };
+                match self.kinds.get(id as usize) {
+                    Some(1) => h |= 1 << j,
+                    Some(2) => u |= 1 << j,
+                    _ => {}
+                }
+            }
+            if let (Some(x), Some(y)) = (hits.get_mut(w), unsure.get_mut(w)) {
+                (*x, *y) = (h, u);
+            }
+        }
+        Ok(())
     }
 
     /// Calls `f(row, measured)` for each row matching `pat` (see
@@ -1254,6 +1359,112 @@ mod tests {
             assert_eq!(&got[offs[i] as usize..offs[i + 1] as usize], l.as_slice());
         }
         Some(out.len())
+    }
+
+    /// Template-first text search never misses a line and never claims
+    /// one that lacks the needle.
+    fn check_text(lines: &[Vec<u8>], needles: &[Vec<u8>]) {
+        let lens: Vec<u64> = lines.iter().map(|l| l.len() as u64).collect();
+        let body: Vec<u8> = lines.concat();
+        let mut codecs = Codecs::new();
+        let mut out = Vec::new();
+        if !TemplateEncoder::new().encode(&lens, &body, Codec::Lz4, &mut codecs, &mut out).unwrap() {
+            return;
+        }
+        let mut d = TemplateDecoder::new();
+        let n = lines.len();
+        // Every other row is a candidate.
+        let mut cand = vec![0u64; n.div_ceil(64)];
+        for i in (0..n).step_by(2) {
+            cand[i / 64] |= 1 << (i % 64);
+        }
+        d.text_prepare(&out, n, &mut codecs).unwrap();
+        let (mut hits, mut unsure) = (Vec::new(), Vec::new());
+        for needle in needles {
+            d.text_rows(needle, &cand, &mut hits, &mut unsure).unwrap();
+            for (i, l) in lines.iter().enumerate() {
+                let (h, u) = (hits[i / 64] >> (i % 64) & 1 == 1, unsure[i / 64] >> (i % 64) & 1 == 1);
+                let has = needle.is_empty() || l.windows(needle.len()).any(|w| w == needle.as_slice());
+                if i % 2 == 1 {
+                    assert!(!h && !u, "row {i} is not a candidate");
+                } else if has {
+                    assert!(
+                        h || u,
+                        "{:?} in {:?} missed",
+                        String::from_utf8_lossy(needle),
+                        String::from_utf8_lossy(l)
+                    );
+                } else {
+                    assert!(
+                        !h,
+                        "{:?} not in {:?}",
+                        String::from_utf8_lossy(needle),
+                        String::from_utf8_lossy(l)
+                    );
+                }
+                assert!(!(h && u));
+            }
+        }
+    }
+
+    #[test]
+    fn text_search_from_templates() {
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        for i in 0..300u64 {
+            lines.push(
+                format!(
+                    "ERROR timeout after 30000ms calling payments-svc request_id={:016x} attempt={}",
+                    i * 7919,
+                    i % 3
+                )
+                .into_bytes(),
+            );
+            lines.push(format!("GET /api/v1/users 200 {}ms deadbeef cafe{}", i, i % 5).into_bytes());
+            lines.push(format!("user e{}e logged in x{}timeoutz", i, i).into_bytes());
+            lines.push(b"plain words only, connection refused".to_vec());
+        }
+        let needles: Vec<Vec<u8>> = [
+            "timeout",
+            "GET",
+            "connection refused",
+            "ms deadbeef",
+            "e1e",
+            "cafe",
+            "ERROR",
+            "e",
+            "x1",
+            "logged in",
+            "s, c",
+            "zz",
+            "",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        check_text(&lines, &needles);
+        // The common case is decided from templates alone.
+        let lens: Vec<u64> = lines.iter().map(|l| l.len() as u64).collect();
+        let body: Vec<u8> = lines.concat();
+        let mut codecs = Codecs::new();
+        let mut out = Vec::new();
+        assert!(TemplateEncoder::new().encode(&lens, &body, Codec::Lz4, &mut codecs, &mut out).unwrap());
+        let mut d = TemplateDecoder::new();
+        d.text_prepare(&out, lines.len(), &mut codecs).unwrap();
+        let cand = vec![u64::MAX; lines.len().div_ceil(64)];
+        let (mut hits, mut unsure) = (Vec::new(), Vec::new());
+        d.text_rows(b"timeout", &cand, &mut hits, &mut unsure).unwrap();
+        assert!(unsure.iter().all(|&w| w == 0));
+        assert_eq!(hits.iter().map(|w| w.count_ones()).sum::<u32>(), 600);
+    }
+
+    proptest! {
+        #[test]
+        fn text_search_never_misses(
+            lines in proptest::collection::vec(proptest::collection::vec(prop_oneof![Just(b'a'), Just(b'e'), Just(b'1'), Just(b'0'), Just(b' '), Just(b'x'), Just(b'='), Just(b't')], 0..24), 1..80),
+            needles in proptest::collection::vec(proptest::collection::vec(prop_oneof![Just(b'a'), Just(b'e'), Just(b'1'), Just(b' '), Just(b'x'), Just(b't')], 0..4), 1..6),
+        ) {
+            check_text(&lines, &needles);
+        }
     }
 
     #[test]

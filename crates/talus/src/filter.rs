@@ -16,6 +16,7 @@ use talus_format::fields::{
     self, BlockIndex, DecodedFields, FieldCol, KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_STR, RawIter, Value,
 };
 use talus_format::fuse::HashSet;
+use talus_format::{Codecs, DecodedBlock};
 
 use crate::error::{Error, Result};
 
@@ -175,6 +176,11 @@ impl Filter {
     /// Whether the filter has field conditions.
     pub(crate) fn has_fields(&self) -> bool {
         self.fields
+    }
+
+    /// Whether the filter reads the source or severity of rows.
+    pub(crate) fn has_meta(&self) -> bool {
+        self.nodes.iter().any(|n| matches!(n, Node::Severity { .. } | Node::Source { .. }))
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -491,8 +497,15 @@ pub(crate) struct Program {
     /// Per node: index into `finders` for text nodes.
     finder_of: Vec<u32>,
     finders: Vec<(Vec<u8>, Finder<'static>)>,
+    /// Text nodes of the prepared filter (the first entries of `finders`).
+    texts: usize,
     pool: Vec<Vec<u64>>,
     dict_hits: Vec<u64>,
+    /// Per text node: rows of the current templated block that contain
+    /// its needle, and rows to rebuild to tell ([`Program::texts_templated`]).
+    text_hits: Vec<Vec<u64>>,
+    unsure: Vec<Vec<u64>>,
+    any_unsure: Vec<u64>,
 }
 
 impl fmt::Debug for Program {
@@ -529,10 +542,69 @@ impl Program {
                 k += 1;
             }
         }
+        self.texts = k;
         while self.pool.len() < f.depth + 2 {
             self.pool.push(Vec::new());
         }
+        while self.text_hits.len() < k {
+            self.text_hits.push(Vec::new());
+            self.unsure.push(Vec::new());
+        }
         Ok(())
+    }
+
+    /// For a templated block after `block.decode(buf, ..)`: finds, for each
+    /// text condition, the rows of `cand` whose line contains its needle,
+    /// from the templates first, rebuilding only the rows the templates
+    /// cannot tell (see [`talus_format::template::TemplateDecoder::text_rows`]).
+    /// Then evaluate with [`BlockRows::texts`] set. Returns `false`, doing
+    /// nothing, for blocks that are not templated.
+    pub fn texts_templated(
+        &mut self,
+        block: &mut DecodedBlock,
+        buf: &[u8],
+        cand: &[u64],
+        codecs: &mut Codecs,
+    ) -> Result<bool> {
+        if !block.text_prepare(buf, codecs)? {
+            return Ok(false);
+        }
+        let Program { finders, texts, text_hits, unsure, any_unsure, .. } = self;
+        any_unsure.clear();
+        any_unsure.resize(cand.len(), 0);
+        for ((needle, _), (hits, uns)) in
+            finders.iter().zip(text_hits.iter_mut().zip(unsure.iter_mut())).take(*texts)
+        {
+            block.text_rows(needle, cand, hits, uns)?;
+            for (a, u) in any_unsure.iter_mut().zip(uns.iter()) {
+                *a |= u;
+            }
+        }
+        if any_unsure.iter().all(|&w| w == 0) {
+            return Ok(true);
+        }
+        let au: &[u64] = any_unsure;
+        block.decode_bodies_where(buf, |i| au.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1), codecs)?;
+        let Some((body, offs)) = block.body_buffer() else { return Err(Error::Corrupt("bodies")) };
+        for ((_, fd), (hits, uns)) in finders.iter().zip(text_hits.iter_mut().zip(unsure.iter())).take(*texts)
+        {
+            for (w, &word) in uns.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let j = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let r = w * 64 + j;
+                    let a = offs.get(r).copied().unwrap_or(0) as usize;
+                    let b = offs.get(r + 1).copied().unwrap_or(0) as usize;
+                    if fd.find(body.get(a..b).unwrap_or_default()).is_some()
+                        && let Some(h) = hits.get_mut(w)
+                    {
+                        *h |= 1 << j;
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Binds field keys and source names of `f` to `r`'s ids, into `out`
@@ -749,8 +821,8 @@ impl Program {
         exact: bool,
         out: &mut Vec<u64>,
     ) -> Result<()> {
-        let Program { pool, finders, finder_of, dict_hits } = self;
-        let mut ctx = Eval { f, rows, finders, finder_of, bound, dict_hits, exact };
+        let Program { pool, finders, finder_of, dict_hits, text_hits, .. } = self;
+        let mut ctx = Eval { f, rows, finders, finder_of, bound, dict_hits, exact, text_hits };
         let words = cand.len();
         for p in pool.iter_mut() {
             p.clear();
@@ -800,7 +872,7 @@ impl Program {
 }
 
 /// Values of `key` in raw fields, the last one of each kind.
-fn last_per_kind<'a>(raw: &'a [u8], key: &'a [u8]) -> impl Iterator<Item = Value<'a>> + 'a {
+pub(crate) fn last_per_kind<'a>(raw: &'a [u8], key: &'a [u8]) -> impl Iterator<Item = Value<'a>> + 'a {
     let mut last: [Option<Value<'a>>; 4] = [None; 4];
     for (k, v) in RawIter::new(raw) {
         if k == key
@@ -860,6 +932,9 @@ pub(crate) struct BlockRows<'a> {
     pub fields: &'a DecodedFields,
     /// Bodies back to back and `n + 1` offsets, if decoded.
     pub bodies: Option<(&'a [u8], &'a [u64])>,
+    /// Text conditions read the rows found by
+    /// [`Program::texts_templated`] instead of `bodies`.
+    pub texts: bool,
 }
 
 struct Eval<'a, 'b> {
@@ -870,6 +945,7 @@ struct Eval<'a, 'b> {
     bound: &'a [u32],
     dict_hits: &'a mut Vec<u64>,
     exact: bool,
+    text_hits: &'a [Vec<u64>],
 }
 
 /// Sets bit `j` of `out` for each `j` where `pred(vals[j])` (for `j < n`).
@@ -1025,6 +1101,14 @@ impl Eval<'_, '_> {
                 }
                 out.fill(0);
                 let k = self.finder_of.get(i as usize).copied().unwrap_or(UNBOUND);
+                if self.rows.texts {
+                    if let Some(h) = self.text_hits.get(k as usize) {
+                        for (o, x) in out.iter_mut().zip(h) {
+                            *o = *x;
+                        }
+                    }
+                    return Ok(());
+                }
                 let (Some((needle, fd)), Some((buf, offs))) =
                     (self.finders.get(k as usize), self.rows.bodies)
                 else {
@@ -1139,9 +1223,13 @@ fn text_mask(
     let end = offs.get(n).copied().unwrap_or(0) as usize;
     let hay = buf.get(..end).unwrap_or_default();
     let mut at = 0usize;
+    let mut r = 0usize;
     while let Some(p) = hay.get(at..).and_then(|h| fd.find(h)).map(|p| p + at) {
         // The row holding byte p: the last row starting at or before it.
-        let r = offs.partition_point(|&o| o as usize <= p).saturating_sub(1);
+        // Matches come in order, so walk on from the last one.
+        while offs.get(r + 1).is_some_and(|&o| o as usize <= p) {
+            r += 1;
+        }
         let row_end = offs.get(r + 1).copied().unwrap_or(0) as usize;
         if p + nlen > row_end {
             // The match runs into the next line: look again one byte on.
