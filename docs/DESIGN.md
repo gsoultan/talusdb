@@ -391,6 +391,10 @@ checksum, then a tail with the entry offsets and the file's id sets. The
 footer's old index-offset slot holds the section and tail lengths instead.
 Version 2 files (no fields) still open; older readers refuse version 3.
 
+**Format version 4** is version 3 with series-ordered blocks (13.2.1).
+Only compaction with `Options::series_fields` writes it; older readers
+refuse it, and version 3 files still open.
+
 **Self-describing files.** Source, field-key and template ids are interned per
 database, so a file also stores the name of every id it uses and the node and
 sequence number that wrote it. A hub collecting files from many nodes adopts a
@@ -1212,6 +1216,41 @@ building blocks, so they are designed together and built after the core
 - Storage target: ~1–2 bytes per sample for regular series.
 - Retention classes apply: for example raw samples 15 days, 1-minute rollups 1
   year.
+
+#### 13.2.1 Series-ordered compaction
+
+Metrics are stored as ordinary rows (source = host, fields such as
+`metric` and `value`); `Options::series_fields` names the fields that,
+with the source, identify a series. Compaction then writes **series
+files** (format version 4) instead of rows in time order:
+
+- **Stretches sorted by series.** Compaction holds up to 64 blocks of
+  input rows (at most 1M rows, 32 MiB of log lines), sorts them by
+  (source, series fields, time), and cuts them into blocks. A block ends
+  when it is full, or at a new source once it is a quarter full, so a
+  query for one host reads blocks that hold mostly that host.
+- **Lanes.** The blocks of one stretch overlap in time, and stretches
+  follow each other. Each block therefore extends a *lane*: a chain of
+  blocks in time order (`file::Lanes`, at most 1024 per file). Scans and
+  compaction read each lane like a file in time order and merge them;
+  aggregations need no order across blocks. Finding the blocks of a time
+  range uses the running maximum and minimum of block bounds.
+- **Blocks** (block version 2) hold rows grouped by series, each series a
+  run in time order. Timestamps are encoded run by run: run lengths, then
+  delta-of-delta within each run in units of the greatest common step (10
+  s steps cost nothing; a missing sample costs a few bits, not a 64-bit
+  jump). Source and series fields become long runs, so they cost almost
+  nothing.
+- **Reads.** A query whose filter requires one source (`source_is(..) &
+  ...`) narrows like a query source: blocks without it are skipped by
+  their summary, and within a block only the source's stretch is read.
+  Aggregations go window by window across the runs of a block.
+
+On the metrics race (BENCHMARKS.md) this takes TalusDB from 3.24 to about
+1.3 bytes per sample (Prometheus: 1.89) and one series' per-minute sums
+from 22–34 ms to 1–2.6 ms (Prometheus: 1.8 ms) on the same machine,
+while scans across all series stay about as fast as with blocks in time
+order.
 
 ### 13.3 SIEM
 

@@ -56,6 +56,9 @@ use crate::varint;
 
 const MAGIC: [u8; 4] = *b"TSST";
 const VERSION: u8 = 3;
+/// Version 3 with series-ordered blocks (DESIGN.md 13.2.1): older readers
+/// refuse these files rather than read their rows out of time order.
+const VERSION_SERIES: u8 = 4;
 const VERSION_V2: u8 = 2;
 const ENTRY_LEN: usize = 32;
 /// Size of the file footer.
@@ -76,6 +79,9 @@ pub struct FileMeta {
     pub cold: bool,
     /// Has a column map ([`crate::colmap`]).
     pub colmap: bool,
+    /// Its blocks are series-ordered ([`crate::block`]): rows grouped by
+    /// series, in time order only within each group.
+    pub series: bool,
 }
 
 const FLAG_COLD: u8 = 1;
@@ -109,6 +115,61 @@ pub struct FileWriter<W: Write> {
     colmap: Vec<u8>,
     colmap_starts: Vec<u32>,
     scratch: Vec<u64>,
+    /// Series files: the last block's largest timestamp in each lane.
+    lanes: Lanes,
+}
+
+/// Most lanes a series file may have.
+pub const MAX_LANES: usize = 1024;
+
+/// Splits the blocks of a series file into **lanes**: chains of blocks in
+/// time order (each block starts no earlier than the one before it in its
+/// lane ends). A block goes to the first lane it fits at the end of, else
+/// to a new lane. A file of blocks in time order has one lane.
+///
+/// Series files are written sorted by series a stretch of rows at a time
+/// and cut into blocks, so the blocks of one stretch overlap in time and
+/// stretches follow each other: each block of a stretch starts a lane or
+/// extends one. Readers that need time order merge the lanes.
+#[derive(Debug, Default, Clone)]
+pub struct Lanes {
+    ends: Vec<u64>,
+}
+
+impl Lanes {
+    /// Starts over.
+    pub fn clear(&mut self) {
+        self.ends.clear();
+    }
+
+    /// The lane of the next block, given its smallest and largest
+    /// timestamps.
+    pub fn place(&mut self, min_ts: u64, max_ts: u64) -> Result<u16> {
+        let at = match self.ends.iter().position(|&e| e <= min_ts) {
+            Some(i) => i,
+            None => {
+                if self.ends.len() >= MAX_LANES {
+                    return Err(Error::TooLarge("lanes"));
+                }
+                self.ends.push(0);
+                self.ends.len() - 1
+            }
+        };
+        if let Some(e) = self.ends.get_mut(at) {
+            *e = max_ts;
+        }
+        u16::try_from(at).map_err(|_| Error::TooLarge("lanes"))
+    }
+
+    /// Lanes so far.
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Whether no block was placed.
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
 }
 
 impl<W: Write> FileWriter<W> {
@@ -128,12 +189,19 @@ impl<W: Write> FileWriter<W> {
             colmap: Vec::new(),
             colmap_starts: vec![0],
             scratch: Vec::new(),
+            lanes: Lanes::default(),
         }
     }
 
     /// Marks the file as written for the cold tier (see [`FileMeta::cold`]).
     pub fn set_cold(&mut self, cold: bool) {
         self.meta.cold = cold;
+    }
+
+    /// Marks the file as holding series-ordered blocks (see
+    /// [`FileMeta::series`]); it is written as version 4.
+    pub fn set_series(&mut self, series: bool) {
+        self.meta.series = series;
     }
 
     /// Appends an encoded block. Blocks must be in time order and must not
@@ -195,7 +263,9 @@ impl<W: Write> FileWriter<W> {
         } else {
             self.summaries.push(0);
         }
-        if self.meta.blocks > 0 && meta.min_ts < self.meta.max_ts {
+        if self.meta.series {
+            self.lanes.place(meta.min_ts, meta.max_ts)?;
+        } else if self.meta.blocks > 0 && meta.min_ts < self.meta.max_ts {
             return Err(Error::Unsorted);
         }
         let len = u32::try_from(block.len()).map_err(|_| Error::TooLarge("block"))?;
@@ -209,8 +279,10 @@ impl<W: Write> FileWriter<W> {
         self.index.extend_from_slice(&meta.max_ts.to_le_bytes());
         if self.meta.blocks == 0 {
             self.meta.min_ts = meta.min_ts;
+            self.meta.max_ts = meta.max_ts;
         }
-        self.meta.max_ts = meta.max_ts;
+        self.meta.min_ts = self.meta.min_ts.min(meta.min_ts);
+        self.meta.max_ts = self.meta.max_ts.max(meta.max_ts);
         self.meta.blocks = self.meta.blocks.checked_add(1).ok_or(Error::TooLarge("blocks"))?;
         self.meta.rows += u64::from(meta.rows);
         self.offset += u64::from(len);
@@ -270,7 +342,7 @@ impl<W: Write> FileWriter<W> {
         self.w.write_all(&self.index)?;
         let mut f = Vec::with_capacity(FOOTER_LEN);
         f.extend_from_slice(&MAGIC);
-        f.push(VERSION);
+        f.push(if self.meta.series { VERSION_SERIES } else { VERSION });
         f.push(
             if self.meta.cold { FLAG_COLD } else { 0 }
                 | if self.summarized { FLAG_SUMMARY } else { 0 }
@@ -398,7 +470,7 @@ fn parse_footer(footer: &[u8]) -> Result<Footer> {
         return Err(Error::Corrupt("bad file magic"));
     }
     let v = c.u8()?;
-    if v != VERSION && v != VERSION_V2 {
+    if v != VERSION && v != VERSION_V2 && v != VERSION_SERIES {
         return Err(Error::UnsupportedVersion(v));
     }
     let flags = c.u8()?;
@@ -418,7 +490,8 @@ fn parse_footer(footer: &[u8]) -> Result<Footer> {
     let summaries_len = if flags & FLAG_SUMMARY != 0 { summaries_len } else { 0 };
     let cold = flags & FLAG_COLD != 0;
     let colmap = flags & FLAG_COLMAP != 0 && v != VERSION_V2;
-    let meta = FileMeta { blocks, rows: c.u64()?, min_ts: c.u64()?, max_ts: c.u64()?, cold, colmap };
+    let series = v == VERSION_SERIES;
+    let meta = FileMeta { blocks, rows: c.u64()?, min_ts: c.u64()?, max_ts: c.u64()?, cold, colmap, series };
     Ok(Footer {
         version: v,
         index_at,
@@ -530,10 +603,16 @@ impl<'a> FileReader<'a> {
         let tables_abs = blocks_end;
         let mut prev_max = 0u64;
         let mut rows = 0u64;
+        let mut lanes = Lanes::default();
         for i in 0..blocks as usize {
             let e = r.entry(i)?;
             let end = e.offset.checked_add(u64::from(e.len)).ok_or(Error::Corrupt("block range"))?;
-            if end > tables_abs || e.meta.min_ts > e.meta.max_ts || e.meta.min_ts < prev_max {
+            let unsorted = match meta.series {
+                true => lanes.place(e.meta.min_ts, e.meta.max_ts).is_err(),
+                false => e.meta.min_ts < prev_max,
+            };
+            let outside = e.meta.min_ts < meta.min_ts || e.meta.max_ts > meta.max_ts;
+            if end > tables_abs || e.meta.min_ts > e.meta.max_ts || unsorted || outside {
                 return Err(Error::Corrupt("bad index entry"));
             }
             prev_max = e.meta.max_ts;
@@ -657,6 +736,10 @@ impl<'a> FileReader<'a> {
     pub fn blocks_in_range(&self, start: u64, end: u64) -> Range<usize> {
         if start >= end || end <= self.meta.min_ts || start > self.meta.max_ts {
             return 0..0;
+        }
+        if self.meta.series {
+            // Blocks overlap; callers check each block's own range.
+            return 0..self.meta.blocks as usize;
         }
         let first = self.lower_bound(|e| e.meta.max_ts < start);
         let last = self.lower_bound(|e| e.meta.min_ts < end);

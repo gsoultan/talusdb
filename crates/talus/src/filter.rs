@@ -179,6 +179,31 @@ impl Filter {
         self.fields
     }
 
+    /// The source every matching row must come from, if the filter
+    /// requires one (`source_is(..)` alone or in a chain of `&`).
+    pub(crate) fn required_source(&self) -> Option<&[u8]> {
+        let mut stack = [self.root; MAX_DEPTH + 1];
+        let mut top = 1usize;
+        while top > 0 {
+            top -= 1;
+            let at = stack.get(top).copied()?;
+            match self.nodes.get(at as usize)? {
+                Node::Source { name } => return Some(self.span(*name)),
+                Node::And(a, b) => {
+                    if top + 2 > stack.len() {
+                        return None;
+                    }
+                    if let Some(s) = stack.get_mut(top..top + 2) {
+                        s.copy_from_slice(&[*b, *a]);
+                    }
+                    top += 2;
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Whether the filter reads the source or severity of rows.
     pub(crate) fn has_meta(&self) -> bool {
         self.nodes.iter().any(|n| matches!(n, Node::Severity { .. } | Node::Source { .. }))
