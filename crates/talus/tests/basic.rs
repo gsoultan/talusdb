@@ -381,7 +381,9 @@ fn compaction_keeps_every_row_and_shrinks_storage() {
     let before = db.stats();
     drop(db);
 
-    let o = compacting(3, 60_000);
+    // No background compaction: it could finish first and leave `compact`
+    // nothing to do.
+    let o = Options { background_compaction: false, ..compacting(3, 60_000) };
     let db = Talus::open_with(env.clone(), &dir(), o).unwrap();
     let n = db.compact().unwrap();
     let after = db.stats();
