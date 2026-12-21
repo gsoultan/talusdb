@@ -360,7 +360,8 @@ impl<E: Env + Clone> Setup<E> {
         shipper: Box<dyn Shipper>,
     ) -> Result<Self> {
         config.validate()?;
-        let sync_dir = dir.join("sync");
+        // Not "sync": on case-insensitive file systems (macOS) that is the SYNC file.
+        let sync_dir = dir.join("ship");
         env.create_dir_all(&sync_dir)?;
         let (node, incarnation) = identity(env, &sync_dir, config.node.as_deref())?;
         let ack_dir = sync_dir.join("acks");
