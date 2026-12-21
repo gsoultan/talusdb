@@ -226,7 +226,8 @@ for this work:
   `INSERT ... SELECT` from a RowBinary file, then `OPTIMIZE FINAL`. Queries
   in SQL; the latency query uses `startsWith`, `position` and `extract`.
   Script: [clickhouse.py](../bench/race/others/clickhouse.py).
-- **VictoriaLogs** v1.121.0 (built from source), sources as log streams,
+- **VictoriaLogs** v1.121.0 (built from source; v1.56.0, the official
+  binary, from step 8), sources as log streams,
   loaded as JSON lines over HTTP by 4 clients, then flushed and merged.
   Queries in LogsQL (`stats by (_time:1s) count()`, `extract`, ...).
   Script: [victorialogs.py](../bench/race/others/victorialogs.py).
@@ -493,6 +494,74 @@ best of each, same counts and sums from all. Raw output in
 - The other queries do not read the index and did not move (by_host
   11.0 ms, status_per_min 8.9 ms, slow 1.0 ms).
 
+### The wider race: logs against ClickHouse and VictoriaLogs, metrics against Prometheus (step 8)
+
+**Logs.** The step 7 log race once more, with VictoriaLogs now at its
+latest release (v1.56.0, the official binary) and TalusDB with column maps
+and word indexes. Four threads, best of each; all engines returned the
+same counts and sums. TalusDB and ClickHouse from step 7c; VictoriaLogs
+raw output in
+[step8-victorialogs.jsonl](../bench/race/results/step8-victorialogs.jsonl).
+
+| Query | TalusDB recent | TalusDB cold | ClickHouse 26.12 | VictoriaLogs 1.56 |
+|---|---|---|---|---|
+| count | **0.1 ms** | **0.1 ms** | 2.5 ms | 23 ms |
+| hist | **6.8 ms** | 10.2 ms | 10.9 ms | 51 ms |
+| errors | **6.4 ms** | 9.1 ms | 17.9 ms | 55 ms |
+| latency | 124 ms | **91 ms** | 166 ms | 297 ms |
+| trace | **2.5 ms** | 3.3 ms | 3.7 ms | 2.9 ms |
+| last_errors | **3.7 ms** | 3.8 ms | 7.6 ms | 62 ms |
+| slow | **1.0 ms** | 1.4 ms | 5.1 ms | 35 ms |
+| text | 29.5 ms | **18.7 ms** | 103 ms | 223 ms |
+| text_by_status | 34.5 ms | **25.8 ms** | 120 ms | 279 ms |
+| by_host | **11.0 ms** | 17.4 ms | 12.4 ms | 214 ms |
+| top_hosts | 10.7 ms | 16.2 ms | **10.6 ms** | 68 ms |
+| status_per_min | **8.9 ms** | 13.8 ms | 27.3 ms | 179 ms |
+| disk per row | 30.2 B | **21.2 B** | 40.1 B | 35.6 B |
+
+TalusDB is fastest or level on every query with threads; top_hosts is a
+tie with ClickHouse (10.7 against 10.6 ms). On one thread (VictoriaLogs
+with `GOMAXPROCS=1`: text 591 ms, by_host 678 ms, status_per_min 518 ms)
+ClickHouse still leads by_host and top_hosts, as in step 7b.
+
+**Metrics.** Prometheus is a metrics database, so it gets a metrics
+workload (`talus-race metrics`, `others/prometheus.py`): one day of
+samples every 10 seconds from 200 hosts and 5 gauges, 1,000 series and
+8.64 M samples. TalusDB stores each sample as a row (host as source,
+`metric` and `value` fields); Prometheus 3.8.1 gets the same samples as
+OpenMetrics through `promtool tsdb create-blocks-from openmetrics`, then
+serves them with compaction finished. Queries in PromQL over HTTP
+against `Talus::aggregate` and `scan`; both returned the same counts and
+sums. Best of three, three rounds; raw output in
+[step8-metrics.jsonl](../bench/race/results/step8-metrics.jsonl).
+
+| Query (PromQL) | TalusDB | TalusDB, one thread | Prometheus |
+|---|---|---|---|
+| last: `cpu{host="host-007"}` | **0.1 ms** | **0.1 ms** | 0.6 ms |
+| series_per_min: `sum_over_time(cpu{host="host-007"}[1m])`, 1 day, step 1m | 12.4 ms | 48 ms | **1.5 ms** |
+| sum_by_host: `sum by (host) (sum_over_time(requests[1d]))` | **10.0 ms** | 39 ms | 77 ms |
+| max_per_5min: `max(max_over_time(cpu[5m]))`, step 5m | **7.5 ms** | 29 ms | 84 ms |
+| total_per_min: `sum(sum_over_time(requests[1m]))`, step 1m | **8.7 ms** | 34 ms | 105 ms |
+| disk per sample | 3.24 B | | **1.89 B** |
+| load 8.64 M samples | **0.47 s** (1.7 s CPU) | | 28.3 s (promtool backfill) |
+
+- **Across many series** TalusDB is 7.7 to 12x faster than Prometheus
+  with threads and 2 to 3x on one thread: it reads two columns of
+  compact blocks, where PromQL decodes every series' chunks and builds
+  a step-by-step result for each before combining them.
+- **One series over a day** is where Prometheus leads, 8x: its index
+  goes straight to the one series' chunks, while TalusDB blocks hold
+  every host's samples of a time span and are read whole for those two
+  columns. Sorting rows by source within compacted files would close
+  this; it is not done.
+- **Disk**: Prometheus's Gorilla encoding (delta-of-delta times, XOR
+  floats) takes 42% less space than TalusDB's general columns.
+- **Load** is not a like-for-like number: Prometheus normally scrapes,
+  and its backfill tool is single-threaded. TalusDB's figure is its
+  ordinary write path with 4 writers.
+- Prometheus times include HTTP and JSON (under 0.5 ms for these small
+  results); TalusDB's are in-process calls.
+
 ## Caveats (read these)
 
 - **Compaction.** The first tables are from before step 5a, when TalusDB
@@ -541,6 +610,10 @@ for f in /tmp/race/export/part-*.jsonl; do      # in parts of 100k lines
 done
 curl http://127.0.0.1:9428/internal/force_flush
 python others/victorialogs.py /tmp/race/data.bin http://127.0.0.1:9428 victorialogs /tmp/race/export
+# Metrics against Prometheus (step 8): writes /tmp/met/metrics.om and
+# runs TalusDB, then backfills and queries Prometheus.
+$R metrics /tmp/met 4
+python others/prometheus.py /tmp/met <dir with prometheus and promtool>
 ```
 
 For TalusDB alone: `cargo bench -p talus --bench ingest`.
