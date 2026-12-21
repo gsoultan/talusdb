@@ -93,6 +93,14 @@ pub struct Options {
     /// Every string field also gets a value set per block, read on demand.
     /// Default `trace_id`, `span_id` and `request_id`.
     pub id_fields: &'static [&'static str],
+    /// Metrics: write compacted blocks **series-ordered** (DESIGN.md
+    /// 13.2.1), each block's rows grouped by source and the values of these
+    /// fields (say `&["metric"]`), each group in time order. A query for one
+    /// series then reads few blocks, and values of one series sit
+    /// together, so they pack tighter. Files written this way
+    /// cannot be read by versions before this option. Default `None`: rows
+    /// in time order.
+    pub series_fields: Option<&'static [&'static str]>,
 }
 
 impl Default for Options {
@@ -119,6 +127,7 @@ impl Default for Options {
             word_index: true,
             token_sets_on_flush: false,
             id_fields: &["trace_id", "span_id", "request_id"],
+            series_fields: None,
         }
     }
 }
@@ -743,6 +752,7 @@ impl<E: Env> Inner<E> {
                 tokens: self.opts.token_sets,
                 words: self.opts.word_index,
                 id_fields: self.opts.id_fields,
+                series: self.opts.series_fields,
             };
             let res = compact::merge(&inputs, EnvWriter::new(&f, &mut buf), o, templates, no, &mut scratch);
             scratch.write_buf = buf;
@@ -1062,6 +1072,7 @@ impl<E: Env> Inner<E> {
             tokens: self.opts.token_sets && self.opts.token_sets_on_flush,
             words: self.opts.word_index && self.opts.token_sets_on_flush,
             id_fields: self.opts.id_fields,
+            series: None,
         };
         datafile::encode(arena, o, no, scratch)?;
         let path = self.data_dir.join(datafile::file_name(no));

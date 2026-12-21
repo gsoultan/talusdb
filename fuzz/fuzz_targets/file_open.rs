@@ -22,7 +22,7 @@ fuzz_target!(|data: &[u8]| {
                 let bytes = |c: &ColRange| b.get(c.range()).filter(|x| c.check(x).is_ok());
                 let find = |id: u8| cols.iter().find(|c| c.col == id).and_then(bytes);
                 let fields = cols.iter().filter(|c| c.col == 6).filter_map(bytes);
-                let _ = d.decode_columns(e.meta, find(1), find(2), find(3), fields, &mut codecs);
+                let _ = d.decode_columns(e.meta, r.meta().series, find(1), find(2), find(3), fields, &mut codecs);
             }
         }
     }

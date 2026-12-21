@@ -109,6 +109,13 @@ pub(crate) struct DataFile<E: Env> {
     summary_at: Vec<u32>,
     /// Where each column of each block lies, if the file says.
     colmap: Option<ColumnMap>,
+    /// Series files: each block's lane ([`talus_format::file::Lanes`]),
+    /// the largest timestamp up to each block, and the smallest from each
+    /// block on. Empty for files in time order (one lane).
+    lane: Vec<u16>,
+    lanes: usize,
+    max_upto: Vec<u64>,
+    min_from: Vec<u64>,
 }
 
 /// Wanted column ranges closer than this are fetched in one read.
@@ -157,7 +164,28 @@ impl<E: Env> DataFile<E> {
             talus_format::summary::split(sec, meta.blocks as usize, &mut summary_at)?;
             summaries.extend_from_slice(sec.get(..sec.len().saturating_sub(4)).unwrap_or_default());
         }
+        let (mut lane, mut max_upto, mut min_from) = (Vec::new(), Vec::new(), Vec::new());
+        let mut lanes = 1;
+        if meta.series {
+            let mut l = talus_format::file::Lanes::default();
+            for e in &entries {
+                lane.push(l.place(e.meta.min_ts, e.meta.max_ts)?);
+                let m = max_upto.last().copied().unwrap_or(0);
+                max_upto.push(m.max(e.meta.max_ts));
+            }
+            min_from.resize(entries.len(), u64::MAX);
+            let mut m = u64::MAX;
+            for (slot, e) in min_from.iter_mut().zip(&entries).rev() {
+                m = m.min(e.meta.min_ts);
+                *slot = m;
+            }
+            lanes = l.len().max(1);
+        }
         Ok(Self {
+            lane,
+            lanes,
+            max_upto,
+            min_from,
             no,
             bytes: len,
             file,
@@ -179,9 +207,31 @@ impl<E: Env> DataFile<E> {
         if start >= end || end <= self.meta.min_ts || start > self.meta.max_ts {
             return 0..0;
         }
+        if self.meta.series {
+            // Blocks overlap, but stretches of them follow each other.
+            let first = self.max_upto.partition_point(|&t| t < start);
+            let last = self.min_from.partition_point(|&t| t < end);
+            return first..last.max(first);
+        }
         let first = self.entries.partition_point(|e| e.meta.max_ts < start);
         let last = self.entries.partition_point(|e| e.meta.min_ts < end);
         first..last.max(first)
+    }
+
+    /// Lanes of blocks in time order: 1 unless the file is series-ordered
+    /// ([`talus_format::file::Lanes`]).
+    pub fn lanes(&self) -> usize {
+        self.lanes
+    }
+
+    /// Lane of block `b`.
+    pub fn lane_of(&self, b: usize) -> usize {
+        self.lane.get(b).map_or(0, |&l| usize::from(l))
+    }
+
+    /// Whether block `b` may hold rows with `start <= ts < end`.
+    pub fn block_overlaps(&self, b: usize, start: u64, end: u64) -> bool {
+        self.entries.get(b).is_some_and(|e| e.meta.max_ts >= start && e.meta.min_ts < end)
     }
 
     /// Index summary of block `i`.
@@ -372,6 +422,7 @@ impl<E: Env> DataFile<E> {
                 .filter_map(|&(r, at)| b.get(at..at + r.len as usize));
             block.decode_columns(
                 meta,
+                self.meta.series,
                 col(COL_TS).filter(|_| cols.has(COL_TS)),
                 col(COL_SOURCE).filter(|_| cols.has(COL_SOURCE)),
                 col(COL_SEVERITY).filter(|_| cols.has(COL_SEVERITY)),
@@ -452,6 +503,9 @@ pub(crate) struct WriteOpts<'a> {
     pub words: bool,
     /// Fields whose values go into file-level id sets.
     pub id_fields: &'a [&'a str],
+    /// Series-ordered blocks (compaction only): rows of a block grouped by
+    /// source and these fields' values (DESIGN.md 13.2.1).
+    pub series: Option<&'a [&'a str]>,
 }
 
 /// Interns field `key` into `keys`, telling `builder` if it is an id field.

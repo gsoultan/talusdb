@@ -562,6 +562,39 @@ sums. Best of three, three rounds; raw output in
 - Prometheus times include HTTP and JSON (under 0.5 ms for these small
   results); TalusDB's are in-process calls.
 
+**Metrics with series-ordered files (step 9).** Compaction can now sort
+rows by series (DESIGN.md 13.2.1): `Options::series_fields` names the
+fields that, with the source, identify a series (here `metric`), and
+compacted files hold each series' samples together. Same workload and
+machine as above, but the machine ran slower on this day, so every engine
+was measured again in the same session. Medians of three rounds (best of
+three runs each); raw output in
+[step9-series-metrics.jsonl](../bench/race/results/step9-series-metrics.jsonl).
+All engines returned the same counts and sums.
+
+| Query | Series files | Series, one thread | Time order | Time order, one thread | Prometheus |
+|---|---|---|---|---|---|
+| last | 0.3 ms | **0.2 ms** | **0.2 ms** | **0.2 ms** | 0.7 ms |
+| series_per_min | **1.5 ms** | 3.5 ms | 32 ms | 79 ms | 1.8 ms |
+| sum_by_host | **17 ms** | 41 ms | 22 ms | 64 ms | 103 ms |
+| max_per_5min | 17.5 ms | 43 ms | **17.2 ms** | 44 ms | 108 ms |
+| total_per_min | 20 ms | 48 ms | **19.8 ms** | 53 ms | 133 ms |
+| disk per sample | **1.26 B** | | 3.24 B | | 1.89 B |
+
+- **One series over a day** now takes 1.5 ms against Prometheus's 1.8
+  ms (which includes about 0.5 ms of HTTP): the query's `source_is`
+  condition skips every block without that host, and a block holds
+  little else. Runs vary from 1.0 to 2.6 ms, depending on how many
+  small uncompacted files (in time order) are left after loading.
+- **Disk**: 1.26 bytes per sample, 33% less than Prometheus. Times are
+  stored per series in units of the 10 s step, so they cost almost
+  nothing; source and metric become long runs. What is left is the
+  values, which are random in this workload.
+- **Across many series** series files are as fast as files in time order
+  (sum_by_host faster), and 5 to 7x faster than Prometheus.
+- **Load** is unchanged (0.6 to 0.8 s for 8.64 M samples with 4 writers);
+  the series sort happens in background compaction.
+
 ## Caveats (read these)
 
 - **Compaction.** The first tables are from before step 5a, when TalusDB
@@ -610,8 +643,9 @@ for f in /tmp/race/export/part-*.jsonl; do      # in parts of 100k lines
 done
 curl http://127.0.0.1:9428/internal/force_flush
 python others/victorialogs.py /tmp/race/data.bin http://127.0.0.1:9428 victorialogs /tmp/race/export
-# Metrics against Prometheus (step 8): writes /tmp/met/metrics.om and
-# runs TalusDB, then backfills and queries Prometheus.
+# Metrics against Prometheus (steps 8 and 9): writes /tmp/met/metrics.om
+# and runs TalusDB, then backfills and queries Prometheus. RACE_SERIES=0
+# keeps compacted files in time order; RACE_BLOCK_ROWS sets the block size.
 $R metrics /tmp/met 4
 python others/prometheus.py /tmp/met <dir with prometheus and promtool>
 ```
