@@ -584,6 +584,40 @@ year of data" fast: the query checks ~9,000 in-memory partition filters and
 opens only the few partitions that can contain the id. Cost: about 9–10 bits per
 distinct value per level.
 
+### 8.2.1 Word indexes: text search without reading lines
+
+Token filters (7.4) only say a block *may* hold a word; every row of a
+block that passes still has its line decompressed and searched. For
+recent data, where lines are zstd, that decompression is most of the cost
+of `text("timeout")`. So each block also carries a **word index** (block
+column 7, `talus_format::textindex`): every word of the block's lines, in
+byte order, and the rows each word is in.
+
+A word is a maximal run of ASCII letters and bytes of 0x80 or more (UTF-8
+letters count), at least 3 bytes long. A needle made only of such bytes, at
+least 3 long, cannot cross a digit, space or punctuation mark, so it lies
+inside one word, and the rows that contain it are exactly the rows of the
+words that contain it. Such a needle is answered from the index alone:
+the query reads the word column (through the column map, 8.5.1) instead of
+the lines, finds the words holding the needle (a substring check on each
+distinct word, not on each line) and ORs their rows. Other needles (with a
+digit, a space or punctuation, or shorter than 3) read lines as before.
+Matching stays exact and case-sensitive; the index never changes an
+answer, only how it is found.
+
+```text
+column:  n varint | lens intcol (n) | words byte column (n) | posting*
+posting: 0 u8 | bitmap of rows                     (frequent words)
+         1 u8 | count varint | intcol of row gaps   (rare words)
+```
+
+Each posting takes whichever form is smaller. On the race data (10 M
+access-log rows) the index costs 2.4 bytes a row on recent data and 3.3 in
+the cold tier, and makes `text("timeout")` 4 to 6x faster. The index is written by
+compaction and, with `token_sets_on_flush`, at flush; `Options::word_index`
+(on by default) turns it off. Older readers skip column 7, and files
+without it are searched as before.
+
 ### 8.3 Filter language
 
 Supported filter terms:

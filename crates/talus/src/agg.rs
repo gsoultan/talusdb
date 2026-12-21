@@ -18,7 +18,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use talus_env::Env;
-use talus_format::block::{COL_SEVERITY, COL_SOURCE, Columns};
+use talus_format::block::{COL_SEVERITY, COL_SOURCE, COL_WORDS, Columns};
 use talus_format::colmap::ColRange;
 use talus_format::fields::{BlockIndex, FieldCol, KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_STR, Value};
 use talus_format::template::Pattern;
@@ -1313,7 +1313,14 @@ impl Worker {
         }
         // The whole block only if log lines will be read; otherwise just
         // the columns used, when the file says where they are.
-        let bodies_needed = p.message || (tri != Tri::All && ctx.filter.is_some_and(|flt| flt.has_text()));
+        // Text conditions of letters only are answered from the block's
+        // word index, if it has one, without reading lines.
+        let text_needed = tri != Tri::All && ctx.filter.is_some_and(|flt| flt.has_text());
+        let by_words = text_needed && !p.message && self.prog.texts_from_words() && f.block_has(b, COL_WORDS);
+        let bodies_needed = p.message || (text_needed && !by_words);
+        if by_words {
+            cols = cols.with(COL_WORDS);
+        }
         let Self { buf, got, block, codecs, need, .. } = self;
         let keep = |k: u32| need.binary_search(&k).is_ok();
         f.load_block(b, cols, !need.is_empty(), keep, bodies_needed, buf, got, block, codecs)?;
@@ -1365,8 +1372,21 @@ impl Worker {
                         return Ok(());
                     }
                 }
-                // Templated blocks: from the templates first.
-                if self.prog.texts_templated(&mut self.block, &self.buf, &self.sel, &mut self.codecs)? {
+                if by_words {
+                    let Self { prog, buf, got, codecs, .. } = self;
+                    let col = got
+                        .iter()
+                        .find(|(r, _)| r.col == COL_WORDS)
+                        .and_then(|&(r, at)| buf.get(at..at + r.len as usize))
+                        .ok_or(Error::Corrupt("word index column"))?;
+                    prog.texts_indexed(col, n, codecs)?;
+                    texts = true;
+                } else if self.prog.texts_templated(
+                    &mut self.block,
+                    &self.buf,
+                    &self.sel,
+                    &mut self.codecs,
+                )? {
                     texts = true;
                 } else {
                     let sel = &self.sel;

@@ -97,6 +97,9 @@ fn writes_and_scans_do_not_allocate() {
     // Filters, field groups and measured fields (step 7) too.
     let errors = field("status").ge(400) | text("/health");
     let qf = Query::all().filter(&errors);
+    // Letters only: answered from the word index.
+    let health = text("health");
+    let qw = Query::all().filter(&health);
     let aggs = [
         Aggregate::count(q),
         Aggregate::count(q).window(minute).by_source(),
@@ -106,6 +109,7 @@ fn writes_and_scans_do_not_allocate() {
         Aggregate::count(qf).window(minute).by_field("host").measure("status"),
         Aggregate::count(q).by_field("status").top(2),
         Aggregate::count(qf).by_field("trace_id"),
+        Aggregate::count(qw).by_source(),
     ];
     for agg in &aggs {
         db.aggregate(agg, &mut a).unwrap();

@@ -6,7 +6,7 @@ use std::path::Path;
 
 use talus_env::{Env, File, OpenMode};
 use talus_format::DecodedBlock;
-use talus_format::block::{COL_FIELDS, COL_SEVERITY, COL_SOURCE, COL_TS, Columns};
+use talus_format::block::{COL_FIELDS, COL_SEVERITY, COL_SOURCE, COL_TS, COL_WORDS, Columns};
 use talus_format::colmap::{self, ColRange, ColumnMap};
 use talus_format::fields::{BlockIndex, RawIter};
 use talus_format::file::{self, FOOTER_LEN};
@@ -322,6 +322,15 @@ impl<E: Env> DataFile<E> {
         Ok(true)
     }
 
+    /// Whether the column map says block `i` has column `col` (false
+    /// without a map).
+    pub fn block_has(&self, i: usize, col: u8) -> bool {
+        let Some(map) = &self.colmap else { return false };
+        let mut found = false;
+        let _ = map.entry(i).map(|e| colmap::for_each_range(e, |r| found |= r.col == col));
+        found
+    }
+
     /// Decodes block `i` into `block`: the columns in `cols` and, if
     /// `fields`, the field columns whose key `keep` accepts. Reads only
     /// those columns when the file has a column map and `whole` is false;
@@ -345,6 +354,7 @@ impl<E: Env> DataFile<E> {
                 i,
                 |r| match r.col {
                     COL_FIELDS => fields && keep(r.key),
+                    COL_WORDS => cols.has(COL_WORDS),
                     c => cols.has(c),
                 },
                 buf,
@@ -438,6 +448,8 @@ pub(crate) struct WriteOpts<'a> {
     pub block_rows: usize,
     /// Build token sets of log lines.
     pub tokens: bool,
+    /// Build word indexes of log lines.
+    pub words: bool,
     /// Fields whose values go into file-level id sets.
     pub id_fields: &'a [&'a str],
 }
@@ -473,6 +485,7 @@ pub(crate) fn encode(
     builder.reset();
     builder.set_id_keys(&[]);
     builder.set_tokens(o.tokens);
+    builder.set_word_index(o.words);
     order.clear();
     order.extend(arena.timestamps().iter().enumerate().map(|(i, &ts)| (ts, i as u32)));
     // (ts, arrival) keys are unique, so the unstable sort is deterministic and

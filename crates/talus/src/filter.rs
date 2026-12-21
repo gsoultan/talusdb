@@ -16,6 +16,7 @@ use talus_format::fields::{
     self, BlockIndex, DecodedFields, FieldCol, KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_STR, RawIter, Value,
 };
 use talus_format::fuse::HashSet;
+use talus_format::textindex::{self, WordIndexReader};
 use talus_format::{Codecs, DecodedBlock};
 
 use crate::error::{Error, Result};
@@ -506,6 +507,7 @@ pub(crate) struct Program {
     text_hits: Vec<Vec<u64>>,
     unsure: Vec<Vec<u64>>,
     any_unsure: Vec<u64>,
+    words: WordIndexReader,
 }
 
 impl fmt::Debug for Program {
@@ -550,6 +552,31 @@ impl Program {
             self.text_hits.push(Vec::new());
             self.unsure.push(Vec::new());
         }
+        Ok(())
+    }
+
+    /// Whether every text condition can be answered from a word index
+    /// ([`talus_format::textindex::answers`]).
+    pub fn texts_from_words(&self) -> bool {
+        self.texts > 0 && self.finders.iter().take(self.texts).all(|(n, _)| textindex::answers(n))
+    }
+
+    /// Finds, for each text condition, the rows of a block with `rows` rows
+    /// whose line contains its needle, from the block's word index column
+    /// `col`, without reading a line. Call only if
+    /// [`Program::texts_from_words`]; then evaluate with
+    /// [`BlockRows::texts`] set.
+    pub fn texts_indexed(&mut self, col: &[u8], rows: usize, codecs: &mut Codecs) -> Result<()> {
+        let Program { finders, texts, text_hits, words, .. } = self;
+        let outs = text_hits.get_mut(..*texts).ok_or(Error::Corrupt("text conditions"))?;
+        let f: &[(Vec<u8>, Finder<'static>)] = finders;
+        words.rows_containing(
+            col,
+            rows,
+            codecs,
+            |k, w| f.get(k).is_some_and(|(_, fd)| fd.find(w).is_some()),
+            outs,
+        )?;
         Ok(())
     }
 

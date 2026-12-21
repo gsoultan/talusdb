@@ -76,9 +76,15 @@ pub struct Options {
     /// compacted files, so a text search skips blocks that cannot contain
     /// its words. About 1 byte per distinct word per block. Default true.
     pub token_sets: bool,
-    /// Also store token sets in the small files flushes write. Costs
-    /// flusher CPU on the write path; recent data is small, so scanning it
-    /// is cheap. Default false.
+    /// Store a word index of each block's log lines (DESIGN.md 8.2.1) in
+    /// compacted files: every word of 3 letters or more and the rows it is
+    /// in. A search for letters only (`text("timeout")`) then reads the
+    /// index instead of decompressing the lines, and finds the same rows.
+    /// About 2.4 bytes a row (9%) on the race data. Default true.
+    pub word_index: bool,
+    /// Also store token sets (and word indexes) in the small files flushes
+    /// write. Costs flusher CPU on the write path; recent data is small, so
+    /// scanning it is cheap. Default false.
     pub token_sets_on_flush: bool,
     /// String fields whose values go into a set per data file, kept in
     /// memory (about 9 bits per distinct value per file), so a lookup like
@@ -109,6 +115,7 @@ impl Default for Options {
             templates_after: Some(Duration::from_secs(24 * 3600)),
             background_compaction: true,
             token_sets: true,
+            word_index: true,
             token_sets_on_flush: false,
             id_fields: &["trace_id", "span_id", "request_id"],
         }
@@ -663,6 +670,7 @@ impl<E: Env> Inner<E> {
                 codec: self.opts.compaction_codec,
                 block_rows: self.opts.block_rows,
                 tokens: self.opts.token_sets,
+                words: self.opts.word_index,
                 id_fields: self.opts.id_fields,
             };
             let res = compact::merge(&inputs, EnvWriter::new(&f, &mut buf), o, templates, no, &mut scratch);
@@ -981,6 +989,7 @@ impl<E: Env> Inner<E> {
             codec: self.opts.codec,
             block_rows: self.opts.block_rows,
             tokens: self.opts.token_sets && self.opts.token_sets_on_flush,
+            words: self.opts.word_index && self.opts.token_sets_on_flush,
             id_fields: self.opts.id_fields,
         };
         datafile::encode(arena, o, no, scratch)?;
