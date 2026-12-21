@@ -94,11 +94,18 @@ fn writes_and_scans_do_not_allocate() {
     let mut a = db.aggregator();
     let minute = 60_000_000_000;
     let pattern = "10.0.{*}.{*} - - \"GET /health HTTP/1.1\" 200 {*} {}ms";
+    // Filters, field groups and measured fields (step 7) too.
+    let errors = field("status").ge(400) | text("/health");
+    let qf = Query::all().filter(&errors);
     let aggs = [
         Aggregate::count(q),
         Aggregate::count(q).window(minute).by_source(),
         Aggregate::count(q).min_severity(5).by_severity(),
         Aggregate::count(q).window(minute).message(pattern),
+        Aggregate::count(qf),
+        Aggregate::count(qf).window(minute).by_field("host").measure("status"),
+        Aggregate::count(q).by_field("status").top(2),
+        Aggregate::count(qf).by_field("trace_id"),
     ];
     for agg in &aggs {
         db.aggregate(agg, &mut a).unwrap();

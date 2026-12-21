@@ -219,6 +219,13 @@ impl Agg {
 // - `last_errors`: the newest 100 rows with `status >= 500` from `host-007`;
 // - `text`: rows whose line contains `timeout`, over everything;
 // - `slow`: rows with `status = 200` and `latency_ms > 1900` in the 10% span.
+//
+// Group-by-field queries (step 7), each reporting (groups, checksum):
+//
+// - `by_host`: rows and summed `latency_ms` per host (checksum: latency);
+// - `top_hosts`: the 10 hosts with the most `status >= 500` rows (rows);
+// - `text_by_status`: rows containing `timeout` per status (latency);
+// - `status_per_min`: rows per minute and status (rows).
 #[derive(Clone, Copy)]
 struct RowFields {
     status: u16,
@@ -477,8 +484,39 @@ fn run_talus(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
     let f_slow = talus::field("status").eq(200) & talus::field("latency_ms").gt(1900);
     let trace = abest(&|| fscan(Query::all().filter(&f_trace)));
     let last_errors = abest(&|| fscan(Query::all().filter(&f_err).newest_first().limit(100)));
-    let text = abest(&|| fscan(Query::all().filter(&f_text)));
-    let slow = abest(&|| fscan(Query::range(lo_span.0, lo_span.1).filter(&f_slow)));
+    // Step 7: like the SQL engines, count matching rows (and sum their
+    // latency) inside an aggregation, without putting rows in time order.
+    // `text_scan` and `slow_scan` are the step 6 way: every matching row
+    // through a scan, in time order.
+    let fagg = |agg: Aggregate<'_>| {
+        db.aggregate(&agg.measure("latency_ms"), &mut a.borrow_mut()).unwrap();
+        let a = a.borrow();
+        (a.buckets().map(|b| b.count).sum(), a.buckets().map(|b| b.sum as u64).sum())
+    };
+    let text = abest(&|| fagg(Aggregate::count(Query::all().filter(&f_text))));
+    let text_scan = abest(&|| fscan(Query::all().filter(&f_text)));
+    let slow = abest(&|| fagg(Aggregate::count(Query::range(lo_span.0, lo_span.1).filter(&f_slow))));
+    let slow_scan = abest(&|| fscan(Query::range(lo_span.0, lo_span.1).filter(&f_slow)));
+    // Group by fields (step 7); each reports (groups, a checksum).
+    let groups = |agg: Aggregate<'_>, measure: bool| {
+        let agg = if measure { agg.measure("latency_ms") } else { agg };
+        db.aggregate(&agg, &mut a.borrow_mut()).unwrap();
+        let a = a.borrow();
+        let sum = if measure {
+            a.buckets().map(|b| b.sum as u64).sum()
+        } else {
+            a.buckets().map(|b| b.count).sum()
+        };
+        (a.buckets().count() as u64, sum)
+    };
+    let f_5xx = talus::field("status").ge(500);
+    let by_host = abest(&|| groups(Aggregate::count(Query::all()).by_field("host"), true));
+    let top_hosts =
+        abest(&|| groups(Aggregate::count(Query::all().filter(&f_5xx)).by_field("host").top(10), false));
+    let text_by_status =
+        abest(&|| groups(Aggregate::count(Query::all().filter(&f_text)).by_field("status"), true));
+    let status_per_min =
+        abest(&|| groups(Aggregate::count(Query::all()).window(LAT_WINDOW).by_field("status"), false));
     if std::env::var_os("RACE_DEBUG").is_some() {
         for (name, f) in [("trace", &f_trace), ("err", &f_err), ("text", &f_text)] {
             let st = db.scan(&Query::all().filter(f), &mut s.borrow_mut(), |_| true).unwrap();
@@ -511,7 +549,13 @@ fn run_talus(rows: &[RowRef<'_>], raw: u64, dir: &Path, threads: usize) {
             ("trace", trace),
             ("last_errors", last_errors),
             ("text", text),
+            ("text_scan", text_scan),
             ("slow", slow),
+            ("slow_scan", slow_scan),
+            ("by_host", by_host),
+            ("top_hosts", top_hosts),
+            ("text_by_status", text_by_status),
+            ("status_per_min", status_per_min),
         ],
     );
     db.close().unwrap();

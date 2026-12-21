@@ -864,9 +864,12 @@ impl FieldCol {
                             *slot = prev as u64;
                         }
                         intcol::decode(&mut p, present, &mut self.dense)?;
+                        if self.dense.iter().any(|&d| d >= n as u64) {
+                            return Err(Error::Corrupt("int dictionary id"));
+                        }
                         let u = uniq.get(..n).unwrap_or_default();
                         for d in self.dense.iter_mut() {
-                            *d = *u.get(*d as usize).ok_or(Error::Corrupt("int dictionary id"))?;
+                            *d = u.get(*d as usize).copied().unwrap_or(0);
                         }
                     }
                     _ => return Err(Error::Corrupt("unknown int column encoding")),
@@ -918,6 +921,13 @@ impl FieldCol {
     }
 
     fn spread(&mut self, rows: usize) {
+        if self.present == rows && self.dense.len() == rows {
+            // Every row has a value: no gaps to spread. (A copy, not a
+            // swap, so each buffer keeps its own capacity across blocks.)
+            self.nums.clear();
+            self.nums.extend_from_slice(&self.dense);
+            return;
+        }
         self.nums.clear();
         self.nums.resize(rows, 0);
         let mut k = 0usize;
