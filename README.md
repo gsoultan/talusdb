@@ -41,11 +41,12 @@ joins across tables. Use a general database such as Postgres for those.
 
 Status: early. Writes, crash recovery, time-range scans, retention (by age
 and by disk size), background compaction into zstd files, log templates
-for data older than a day, structured fields with filters and indexes, and
+for data older than a day, structured fields with filters and indexes,
 fast aggregations (counts and histograms, group by source, severity or any
 field, top N, sum / min / max / avg of a field or of a number in a message,
-with any filter, text included) work end to end (build steps 3 to 7 of
-[docs/DESIGN.md](docs/DESIGN.md)); the text query language comes next.
+with any filter, text included), and a text query language for typing
+queries instead of building them in code work end to end (build steps 3 to
+7 of [docs/DESIGN.md](docs/DESIGN.md)).
 
 Rows can carry typed fields (`status`, `host`, `trace_id`, ...), stored as
 columns. Filters combine fields, severity, source and text
@@ -128,6 +129,40 @@ for b in agg.buckets() {
 }
 ```
 
+### Typed queries
+
+The same queries can be typed, for a command line, a server or a search
+box. `parse_query_at(text, now)` turns the text into the filter, query
+and aggregation above, so a typed query runs as fast as a built one:
+
+```rust
+use talus::parse_query_at;
+
+let q = parse_query_at(r#"range=1h level>=warn status>=500 host in (api-1, api-7) "timeout" | sort -ts | limit 100"#, now)?;
+db.scan_text(&q, &mut scanner, |row| { println!("{}", String::from_utf8_lossy(row.body)); true })?;
+
+let q = parse_query_at("since=2026-12-01 level>=error | histogram 1m by source", now)?;
+db.aggregate_text(&q, &mut agg)?;
+```
+
+| Write | Means |
+|---|---|
+| `timeout`, `"connection refused"`, `-debug` | the log line contains (or, with `-`, lacks) the text |
+| `status >= 500`, `env != dev`, `ok = true`, `latency < 2.5` | a field compared with a value (`=` `!=` `<` `<=` `>` `>=`) |
+| `host in (api-1, api-2)`, `status in 500..599` | one of a list, or a range with both ends included |
+| `path ^= /api/v2`, `exists(user_id)`, `missing(user_id)` | a string prefix, a field present or absent |
+| `level >= warn`, `level in (error, fatal)` | severity: `trace` `debug` `info` `warn` `error` `fatal` or 0 to 255 |
+| `source = "api-7/nginx"`, `source in (a, b)` | the row's source |
+| `range=15m`, `since=2026-12-01`, `until=1h`, `ts in A..B` | time: RFC 3339 times, dates, nanoseconds or a duration ago |
+| `a b`, `a and b`, `a or b`, `not a`, `!a`, `( )` | combinations; `and` binds tighter than `or` |
+| `\| sort -ts`, `\| limit 100`, `\| fields status, -body` | newest first, at most 100 rows, read only these fields (and no log lines) |
+| `\| count`, `\| count by source`, `\| histogram 1m by level` | count rows instead of returning them |
+| `\| match "GET /api {*} took {}ms"` | count lines matching a message pattern, with sum / min / max / avg of `{}` |
+
+A quoted key (`"level" = 3`) is a field even when its name is special.
+Errors give the byte offset of the problem. The grammar is in
+`crates/talus/src/ql.rs` and DESIGN.md 8.3.
+
 ## Building and testing
 
 ```sh
@@ -136,7 +171,7 @@ cargo clippy --workspace --all-targets     # includes the no-panic lints
 cargo bench -p talus --bench ingest         # end-to-end ingest and scan throughput
 cargo bench -p talus-format --bench format # block encode/decode/seek throughput
 cargo bench -p talus-wal --bench wal       # write-ahead log throughput (TALUS_BENCH_DIR picks the disk)
-cd fuzz && cargo +nightly fuzz run pattern_match  # fuzzing (needs cargo-fuzz; also block_decode, file_open, fields_decode, ...)
+cd fuzz && cargo +nightly fuzz run pattern_match  # fuzzing (needs cargo-fuzz; also block_decode, file_open, fields_decode, query_parse, ...)
 ```
 
 Head-to-head against RocksDB, Pebble, ClickHouse, VictoriaLogs and Prometheus: see `bench/race` and
@@ -144,7 +179,7 @@ Head-to-head against RocksDB, Pebble, ClickHouse, VictoriaLogs and Prometheus: s
 
 Crates so far:
 
-- `talus`: the engine (sharded writes, background flush, recovery, scans, filters, aggregations, retention, compaction)
+- `talus`: the engine (sharded writes, background flush, recovery, scans, filters, the text query language, aggregations, retention, compaction)
 - `talus-format`: column encoders, blocks, field columns, binary fuse filters and data files (no I/O)
 - `talus-wal`: segmented write-ahead log with group commit and crash-safe replay
 - `talus-env`: file/clock layer with a simulated environment for crash and fault tests
