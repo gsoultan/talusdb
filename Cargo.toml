@@ -1,7 +1,15 @@
 [workspace]
 resolver = "3"
 exclude = ["bench/race", "fuzz"]
-members = ["crates/talus", "crates/talus-format", "crates/talus-env", "crates/talus-testkit", "crates/talus-wal"]
+members = [
+    "crates/talus",
+    "crates/talus-format",
+    "crates/talus-env",
+    "crates/talus-hub",
+    "crates/talus-ship",
+    "crates/talus-testkit",
+    "crates/talus-wal",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -22,6 +30,8 @@ talus-format = { path = "crates/talus-format" }
 talus-env = { path = "crates/talus-env" }
 talus-testkit = { path = "crates/talus-testkit" }
 talus-wal = { path = "crates/talus-wal" }
+talus = { path = "crates/talus" }
+talus-ship = { path = "crates/talus-ship" }
 
 # No-panic policy (DESIGN.md 11.2): these lints fail the build.
 [workspace.lints.clippy]
