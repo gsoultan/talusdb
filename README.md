@@ -58,11 +58,11 @@ Race on 10 million log rows with four fields each, against ClickHouse,
 VictoriaLogs and RocksDB: TalusDB finds every row of one trace in 2.3 ms
 (ClickHouse 4.1, VictoriaLogs 3.4, RocksDB 1.9 s), the last 100 server
 errors of one host in 3 ms (9.1, 82 and 40 ms), and slow requests in a
-time range in 0.8 ms (5.7, 45 and 258 ms), with 31% less disk than
-ClickHouse and 22% less than VictoriaLogs (55% and 50% less for data older
-than a day). Counting rows that contain a word takes 31 ms for data older
-than a day (ClickHouse 117 ms, VictoriaLogs 236 ms) and 120 ms for recent
-data, level with ClickHouse. A count over 1 M rows takes 0.1 ms from the
+time range in 0.8 ms (5.7, 45 and 258 ms), with 25% less disk than
+ClickHouse and 16% less than VictoriaLogs (47% and 41% less for data older
+than a day). Counting rows that contain a word takes 30 ms, read from a
+per-block word index (ClickHouse 103 ms, VictoriaLogs 236 ms), and 19 ms
+for data older than a day. A count over 1 M rows takes 0.1 ms from the
 file index (ClickHouse 3.1 ms, VictoriaLogs 23 ms) and errors by source
 6 ms (23 and 59 ms). Grouping by a field reads only the columns it needs:
 rows per host in 11 ms (ClickHouse 15 ms, VictoriaLogs 198 ms) and rows

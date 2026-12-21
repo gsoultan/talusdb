@@ -455,7 +455,43 @@ returned the same counts and sums. Raw output in
   (190), trace 2.3 ms (4.1), last_errors 3.0 ms (9.1), count 0.1 ms (3.1).
 - **text** is unchanged (level with ClickHouse on recent data, 3.8x
   faster in the cold tier): it still decompresses every log line of the
-  blocks a token filter cannot skip. That is the next change.
+  blocks a token filter cannot skip. The next section changes that.
+
+### Word indexes: text search without reading lines (step 7c)
+
+Each block now carries a word index (DESIGN.md 8.2.1): every word of 3 or
+more letters in its lines and the rows it is in. A search for letters
+only, like `text("timeout")`, reads that column through the column map
+and checks each distinct word once, instead of decompressing every line;
+the rows found are the same. Searches with digits, spaces or punctuation
+read lines as before.
+
+Same data and scripts; TalusDB and ClickHouse alternating in one session,
+best of each, same counts and sums from all. Raw output in
+[step7c-words.jsonl](../bench/race/results/step7c-words.jsonl).
+
+| Engine | text | text_by_status | disk per row |
+|---|---|---|---|
+| **TalusDB, recent data** | **29.5 ms** | **34.5 ms** | 30.2 B |
+| **TalusDB, cold tier** | **18.7 ms** | **25.8 ms** | 21.2 B |
+| TalusDB, step 7b (recent / cold) | 120 / 31 ms | 115 / 33 ms | 27.75 / 17.9 B |
+| ClickHouse | 103 ms | 120 ms | 40.1 B |
+| VictoriaLogs (step 7) | 236 ms | 235 ms | 35.8 B |
+| *One thread:* | | | |
+| TalusDB, recent / cold | **122** / **56 ms** | **144** / **72 ms** | |
+| ClickHouse | 380 ms | 418 ms | |
+
+- **text** on recent data is 4x faster than before and 3.5x faster than
+  ClickHouse (3.1x on one thread); in the cold tier 5.5x faster than
+  ClickHouse. text_by_status follows: 3.5x faster than ClickHouse.
+- **Cost**: 2.4 B a row (9%) on recent data and 3.3 B (18%) in the cold
+  tier, where lines are already small. TalusDB still uses 25% less disk
+  than ClickHouse on recent data and 47% less in the cold tier.
+  `Options::word_index = false` leaves the index out.
+- Ingest is unchanged: the index is built by compaction (and at flush
+  only with `token_sets_on_flush`).
+- The other queries do not read the index and did not move (by_host
+  11.0 ms, status_per_min 8.9 ms, slow 1.0 ms).
 
 ## Caveats (read these)
 

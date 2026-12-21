@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! magic "TBK1" | version u8 | rows u32 | min_ts u64 | max_ts u64 | columns u8
-//! columns: (id u8 | len u32 | bytes)*   (ts, source, severity, body, then fields if any)
+//! columns: (id u8 | len u32 | bytes)*   (ts, source, severity, body, then fields and words if any)
 //! crc32c u32 over everything above
 //! ```
 //!
@@ -16,6 +16,7 @@ use crate::fields::{DecodedFields, FieldsBuilder, Value};
 use crate::intcol;
 use crate::summary::SummaryBuilder;
 use crate::template::{Pattern, TemplateDecoder, TemplateEncoder};
+use crate::textindex::WordIndexBuilder;
 use crate::tscol::{self, TsScratch};
 
 const MAGIC: [u8; 4] = *b"TBK1";
@@ -40,6 +41,9 @@ pub const COL_TBODY: u8 = 5;
 /// Column id: structured fields (see [`crate::fields`]). Present only in
 /// blocks with fields.
 pub const COL_FIELDS: u8 = 6;
+/// Column id: word index of the log lines (see [`crate::textindex`]).
+/// Present only in blocks built with one.
+pub const COL_WORDS: u8 = 7;
 
 /// Which columns [`DecodedBlock::decode`] should decode (bit set of
 /// `1 << COL_*`).
@@ -112,6 +116,8 @@ pub struct BlockBuilder {
     fields_col: Vec<u8>,
     /// Index entry of the last finished block (see [`crate::fields`]).
     last_index: Vec<u8>,
+    words: Option<WordIndexBuilder>,
+    words_col: Vec<u8>,
 }
 
 impl BlockBuilder {
@@ -126,6 +132,17 @@ impl BlockBuilder {
         match (on, &self.templates) {
             (true, None) => self.templates = Some(TemplateEncoder::new()),
             (false, Some(_)) => self.templates = None,
+            _ => {}
+        }
+    }
+
+    /// Stores a word index of the log lines in each block (see
+    /// [`crate::textindex`]), so searches for words read it instead of the
+    /// lines. Off by default.
+    pub fn set_word_index(&mut self, on: bool) {
+        match (on, &self.words) {
+            (true, None) => self.words = Some(WordIndexBuilder::new()),
+            (false, Some(_)) => self.words = None,
             _ => {}
         }
     }
@@ -156,6 +173,9 @@ impl BlockBuilder {
         self.fields.reset();
         self.fields_col.clear();
         self.last_index.clear();
+        if let Some(w) = &mut self.words {
+            w.clear();
+        }
     }
 
     /// Rows added so far.
@@ -195,6 +215,9 @@ impl BlockBuilder {
         self.lens.push(body.len() as u64);
         self.body.extend_from_slice(body);
         self.fields.add_body(body);
+        if let Some(w) = &mut self.words {
+            w.add(body);
+        }
         Ok(())
     }
 
@@ -214,7 +237,11 @@ impl BlockBuilder {
         self.fields_col.clear();
         self.last_index.clear();
         self.fields.finish(self.ts.len(), codec, codecs, &mut self.fields_col, &mut self.last_index)?;
-        out.push(if self.fields_col.is_empty() { 4 } else { 5 });
+        self.words_col.clear();
+        if let Some(w) = &mut self.words {
+            w.finish(self.ts.len(), codec, codecs, &mut self.words_col)?;
+        }
+        out.push(4 + u8::from(!self.fields_col.is_empty()) + u8::from(!self.words_col.is_empty()));
 
         let col = |out: &mut Vec<u8>, id: u8| -> usize {
             out.push(id);
@@ -253,6 +280,11 @@ impl BlockBuilder {
         if !self.fields_col.is_empty() {
             let at = col(out, COL_FIELDS);
             out.extend_from_slice(&self.fields_col);
+            patch(out, at)?;
+        }
+        if !self.words_col.is_empty() {
+            let at = col(out, COL_WORDS);
+            out.extend_from_slice(&self.words_col);
             patch(out, at)?;
         }
 
@@ -298,6 +330,7 @@ struct Parts<'a> {
     severity: &'a [u8],
     body: &'a [u8],
     fields: &'a [u8],
+    words: &'a [u8],
     templated: bool,
 }
 
@@ -349,12 +382,13 @@ fn parts(block: &[u8]) -> Result<Parts<'_>> {
                 p.templated = true;
             }
             COL_FIELDS => p.fields = bytes,
+            COL_WORDS => p.words = bytes,
             _ => continue,
         }
         seen |= 1 << id;
     }
     let base = (1 << COL_TS) | (1 << COL_SOURCE) | (1 << COL_SEVERITY);
-    let seen = seen & !(1 << COL_FIELDS);
+    let seen = seen & !(1 << COL_FIELDS) & !(1 << COL_WORDS);
     if seen != base | (1 << COL_BODY) && seen != base | (1 << COL_TBODY) {
         return Err(Error::Corrupt("block is missing a column"));
     }
@@ -416,6 +450,8 @@ pub struct DecodedBlock {
     /// Where the field column sits in the last decoded block, and its
     /// length (0 if none).
     fields_at: (usize, usize),
+    /// The same for the word index column.
+    words_at: (usize, usize),
 }
 
 impl DecodedBlock {
@@ -434,6 +470,10 @@ impl DecodedBlock {
         self.fields_at = match p.fields.is_empty() {
             true => (0, 0),
             false => (p.fields.as_ptr() as usize - block.as_ptr() as usize, p.fields.len()),
+        };
+        self.words_at = match p.words.is_empty() {
+            true => (0, 0),
+            false => (p.words.as_ptr() as usize - block.as_ptr() as usize, p.words.len()),
         };
         self.meta = p.meta;
         self.ts.clear();
@@ -500,6 +540,7 @@ impl DecodedBlock {
         // No block buffer matches: later body and field loads refuse.
         self.body_at = (0, 0, usize::MAX, false);
         self.fields_at = (0, 0);
+        self.words_at = (0, 0);
         self.ts.clear();
         self.source.clear();
         self.severity.clear();
@@ -535,6 +576,13 @@ impl DecodedBlock {
         }
         self.cols = Some(cols.with(COL_FIELDS));
         Ok(())
+    }
+
+    /// The word index column of `block` (after a [`DecodedBlock::decode`]
+    /// of it), if it has one.
+    pub fn words_column<'b>(&self, block: &'b [u8]) -> Option<&'b [u8]> {
+        let (at, len) = self.words_at;
+        (len > 0 && block.len() == self.body_at.2).then(|| block.get(at..at + len)).flatten()
     }
 
     /// Loads the field columns whose key `keep` accepts, after a

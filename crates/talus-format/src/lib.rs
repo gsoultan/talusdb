@@ -23,6 +23,7 @@ pub mod intcol;
 pub mod summary;
 pub mod tables;
 pub mod template;
+pub mod textindex;
 pub mod tscol;
 pub mod varint;
 

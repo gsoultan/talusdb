@@ -177,6 +177,7 @@ pub(crate) fn merge<E: Env, W: Write>(
     builder.reset();
     builder.set_templates(templates);
     builder.set_tokens(o.tokens);
+    builder.set_word_index(o.words);
     builder.set_id_keys(&[]);
     id_keys.clear();
     keys.clear();
