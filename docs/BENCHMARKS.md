@@ -410,10 +410,52 @@ ClickHouse 40.1 B, VictoriaLogs 35.8 B.
   reads and checks a whole block (about 250 KB, CRC32C included) to use
   one or two of its columns, and spends the rest unpacking bit-packed ids
   and adding rows one at a time. Reading only the columns a query needs
-  is a file format change, left for later. TalusDB is 1.6 to 5.4x faster
-  than VictoriaLogs on all four.
+  is a file format change, made in the next section. TalusDB is 1.6 to
+  5.4x faster than VictoriaLogs on all four.
 - **text_by_status** follows text: 2.2x faster than ClickHouse in the cold
   tier, 23% behind on recent data.
+
+### Column maps: grouping reads only its columns (step 7b)
+
+Data files now carry a column map (DESIGN.md 8.5.1): the offset, length
+and CRC32C of every column of every block, each field's column included.
+A group-by reads the time, field and measured columns it needs and
+nothing else (by_host reads about 2.5 MB of a 280 MB file instead of all
+of it), checks each piece's own checksum, and decodes dictionary ids
+straight into its group slots. Dictionaries are now sorted, so a group's
+slot is reused from block to block and `status >= 500` on a dictionary
+column is one range of ids. Disk per row is unchanged (27.75 B).
+
+Same data and scripts as step 7. This time TalusDB and ClickHouse ran
+alternately in one session, three rounds each, best of each; all engines
+returned the same counts and sums. Raw output in
+[step7b-colmap.jsonl](../bench/race/results/step7b-colmap.jsonl).
+
+| Engine | by_host | top_hosts | status_per_min | text | text_by_status | slow |
+|---|---|---|---|---|---|---|
+| **TalusDB, recent data** | **11.0 ms** | **10.4 ms** | **9.5 ms** | 120 ms | **115 ms** | **0.8 ms** |
+| TalusDB, cold tier | 15.4 ms | 14.5 ms | 10.5 ms | **31 ms** | **33 ms** | 1.4 ms |
+| TalusDB, step 7 | 37 ms | 35 ms | 39 ms | 112 ms | 138 ms | 2.6 ms |
+| ClickHouse | 14.8 ms | 11.7 ms | 28.8 ms | 117 ms | 128 ms | 5.7 ms |
+| *One thread:* | | | | | | |
+| TalusDB, recent / cold | 43 / 43 ms | 42 / 43 ms | **34** / 58 ms | 436 / **118 ms** | 484 / **106 ms** | **3.7** / 5.8 ms |
+| ClickHouse | **37 ms** | **21 ms** | 100 ms | 386 ms | 403 ms | 8.5 ms |
+
+- **Grouping, with threads**: TalusDB is now ahead of ClickHouse on all
+  three group-bys: 1.3x on by_host, 1.1x on top_hosts and 3x on
+  status_per_min, from 2.8x, 3.5x and 1.4x behind in step 7.
+- **Grouping, one thread**: status_per_min is 2.9x faster than
+  ClickHouse, but by_host is still 16% behind and top_hosts 2x behind.
+  ClickHouse filters `status >= 500` and counts per host on a column
+  that is one byte per row after its own dictionary; TalusDB still
+  unpacks bit-packed codes per block. With four threads the gap is
+  closed, since each thread has whole files to itself.
+- The other queries keep their lead or gain from reading fewer bytes:
+  hist 6.5 ms (ClickHouse 13.5), errors 6.2 ms (22.7), latency 122 ms
+  (190), trace 2.3 ms (4.1), last_errors 3.0 ms (9.1), count 0.1 ms (3.1).
+- **text** is unchanged (level with ClickHouse on recent data, 3.8x
+  faster in the cold tier): it still decompresses every log line of the
+  blocks a token filter cannot skip. That is the next change.
 
 ## Caveats (read these)
 
