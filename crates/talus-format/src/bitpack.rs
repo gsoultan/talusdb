@@ -60,25 +60,51 @@ pub fn unpack(input: &[u8], width: u8, out: &mut Frame) -> Result<usize> {
     }
     let n = packed_len(width);
     let src = input.get(..n).ok_or(Error::Corrupt("packed frame truncated"))?;
-    let w = u32::from(width);
-    if w == 0 {
-        out.fill(0);
-        return Ok(0);
+    let words = src.as_chunks::<8>().0;
+    macro_rules! widths {
+        ($($w:literal)*) => {
+            match width {
+                0 => out.fill(0),
+                $($w => unpack_w::<$w>(words, out),)*
+                _ => unpack_w::<64>(words, out),
+            }
+        };
     }
-    let m = mask(w);
-    let mut words = src.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c));
-    let mut acc: u128 = 0;
-    let mut bits: u32 = 0;
-    for slot in out.iter_mut() {
-        if bits < w {
-            acc |= u128::from(words.next().unwrap_or(0)) << bits;
-            bits += 64;
-        }
-        *slot = (acc as u64) & m;
-        acc >>= w;
-        bits -= w;
-    }
+    widths!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
+            33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63);
     Ok(n)
+}
+
+/// One width's unpacking with the width known at compile time, so the
+/// loop unrolls into loads, shifts and masks at constant offsets.
+/// `words` holds exactly `2 * W` words (`16 * W` bytes).
+#[inline(always)]
+fn unpack_w<const W: u32>(words: &[[u8; 8]], out: &mut Frame) {
+    let m = mask(W);
+    if W <= 16 {
+        // Every 8 values fill exactly W bytes: read them as one u128 and
+        // take the values at constant shifts.
+        let bytes = words.as_flattened();
+        for (c, outs) in bytes.chunks_exact(W as usize).zip(out.as_chunks_mut::<8>().0) {
+            let mut a = [0u8; 16];
+            if let Some(dst) = a.get_mut(..W as usize) {
+                dst.copy_from_slice(c);
+            }
+            let v = u128::from_le_bytes(a);
+            for (j, slot) in outs.iter_mut().enumerate() {
+                *slot = (v >> (j as u32 * W)) as u64 & m;
+            }
+        }
+        return;
+    }
+    let word = |k: usize| words.get(k).map_or(0, |c| u64::from_le_bytes(*c));
+    for (i, slot) in out.iter_mut().enumerate() {
+        let bit = i as u32 * W;
+        let (k, shift) = ((bit / 64) as usize, bit % 64);
+        let lo = word(k) >> shift;
+        let hi = if shift != 0 && shift + W > 64 { word(k + 1) << (64 - shift) } else { 0 };
+        *slot = (lo | hi) & m;
+    }
 }
 
 #[cfg(test)]

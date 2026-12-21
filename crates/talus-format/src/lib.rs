@@ -12,6 +12,7 @@
 pub mod bitpack;
 pub mod block;
 pub mod bytescol;
+pub mod colmap;
 pub mod cursor;
 pub mod dict;
 pub mod error;

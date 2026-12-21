@@ -859,6 +859,40 @@ fn main() {
                 run_rocksdb(&rows, raw, dir, threads);
             }
         }
+        // Runs one query over an existing TalusDB directory, many times
+        // (for profiling): talus-race repeat <dir> <query> <times>.
+        Some("repeat") => repeat(Path::new(&a[2]), &a[3], a[4].parse().unwrap()),
         _ => eprintln!("usage: talus-race gen <out> <rows> | talus|rocksdb <data> <dir> <threads>"),
     }
+}
+
+fn repeat(dir: &Path, query: &str, times: usize) {
+    use talus::{Aggregate, Query, Talus};
+    let db = Talus::open(dir).unwrap();
+    let mut a = db.aggregator();
+    let f_5xx = talus::field("status").ge(500);
+    let f_text = talus::text(TEXT);
+    let t0 = Instant::now();
+    let mut best = f64::MAX;
+    for _ in 0..times {
+        let t = Instant::now();
+        let agg = match query {
+            "by_host" => Aggregate::count(Query::all()).by_field("host").measure("latency_ms"),
+            "top_hosts" => Aggregate::count(Query::all().filter(&f_5xx)).by_field("host").top(10),
+            "text" => Aggregate::count(Query::all().filter(&f_text)).measure("latency_ms"),
+            "text_by_status" => Aggregate::count(Query::all().filter(&f_text)).by_field("status").measure("latency_ms"),
+            "status_per_min" => Aggregate::count(Query::all()).window(LAT_WINDOW).by_field("status"),
+            _ => panic!("unknown query"),
+        };
+        let threads: usize = std::env::var("RACE_AGG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let st = if threads == 0 {
+            db.aggregate(&agg, &mut a).unwrap()
+        } else {
+            looma::with_max_threads(threads, || db.aggregate(&agg, &mut a).unwrap())
+        };
+        best = best.min(t.elapsed().as_secs_f64());
+        std::hint::black_box(st);
+    }
+    let st = db.aggregate(&Aggregate::count(Query::all()).by_field("host"), &mut a).unwrap();
+    eprintln!("{query}: best {:.2} ms, mean {:.2} ms, {st:?}", best * 1e3, t0.elapsed().as_secs_f64() * 1e3 / times as f64);
 }

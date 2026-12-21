@@ -723,6 +723,12 @@ pub struct FieldCol {
     pub bytes: Vec<u8>,
     /// Str: dictionary column, if used.
     pub dict: Option<DictColumn>,
+    /// Int stored as ids into a short sorted list of values: that list
+    /// (empty otherwise). [`FieldCol::codes`] then holds each row's id.
+    pub int_values: Vec<u64>,
+    /// With [`FieldCol::int_values`]: the id of each row (0 for absent
+    /// rows), like `nums` for a string dictionary.
+    pub codes: Vec<u64>,
     dense: Vec<u64>,
     lens: Vec<u64>,
 }
@@ -847,14 +853,22 @@ impl FieldCol {
         self.nums.clear();
         self.offs.clear();
         self.bytes.clear();
+        self.int_values.clear();
+        self.codes.clear();
         match self.kind {
             KIND_INT => {
                 match p.u8()? {
                     INT_PLAIN => {
                         let min = varint::unzigzag(p.varint()?);
-                        intcol::decode(&mut p, present, &mut self.dense)?;
-                        for d in self.dense.iter_mut() {
+                        // Every row has a value: decode straight into `nums`.
+                        let full = present == rows;
+                        let out = if full { &mut self.nums } else { &mut self.dense };
+                        intcol::decode(&mut p, present, out)?;
+                        for d in out.iter_mut() {
                             *d = min.wrapping_add(*d as i64) as u64;
+                        }
+                        if full {
+                            return self.finish_decode(&p);
                         }
                     }
                     INT_DICT => {
@@ -865,11 +879,40 @@ impl FieldCol {
                             prev = prev.wrapping_add(varint::unzigzag(p.varint()?));
                             *slot = prev as u64;
                         }
+                        let u = uniq.get(..n).unwrap_or_default();
+                        // Writers sort the list; readers rely on it (a
+                        // comparison matches a run of ids).
+                        if u.windows(2).any(|w| matches!(w, [a, b] if *a as i64 >= *b as i64)) {
+                            return Err(Error::Corrupt("int dictionary not sorted"));
+                        }
+                        if present == rows {
+                            // Ids straight into `codes`, values into `nums`.
+                            intcol::decode(&mut p, present, &mut self.codes)?;
+                            if self.codes.iter().any(|&d| d >= n as u64) {
+                                return Err(Error::Corrupt("int dictionary id"));
+                            }
+                            self.int_values.extend_from_slice(u);
+                            self.nums
+                                .extend(self.codes.iter().map(|&d| u.get(d as usize).copied().unwrap_or(0)));
+                            return self.finish_decode(&p);
+                        }
                         intcol::decode(&mut p, present, &mut self.dense)?;
                         if self.dense.iter().any(|&d| d >= n as u64) {
                             return Err(Error::Corrupt("int dictionary id"));
                         }
-                        let u = uniq.get(..n).unwrap_or_default();
+                        self.int_values.extend_from_slice(u);
+                        if self.present == rows {
+                            self.codes.extend_from_slice(&self.dense);
+                        } else {
+                            self.codes.resize(rows, 0);
+                            let mut k = 0usize;
+                            for (i, c) in self.codes.iter_mut().enumerate() {
+                                if self.bits.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1) {
+                                    *c = self.dense.get(k).copied().unwrap_or(0);
+                                    k += 1;
+                                }
+                            }
+                        }
                         for d in self.dense.iter_mut() {
                             *d = u.get(*d as usize).copied().unwrap_or(0);
                         }
@@ -888,6 +931,11 @@ impl FieldCol {
             _ => match p.u8()? {
                 0 => {
                     let d = self.dict.get_or_insert_with(DictColumn::new);
+                    if present == rows {
+                        // Ids straight into `nums`.
+                        d.decode_ids_into(&mut p, present, codecs, &mut self.nums)?;
+                        return self.finish_decode(&p);
+                    }
                     d.decode(&mut p, present, codecs)?;
                     self.dense.clear();
                     self.dense.extend_from_slice(d.ids());
@@ -915,6 +963,17 @@ impl FieldCol {
             self.dict = None;
         } else if self.dict.is_some() && !self.offs.is_empty() {
             return Err(Error::Corrupt("string column"));
+        }
+        if !p.is_empty() {
+            return Err(Error::Corrupt("trailing bytes in field column"));
+        }
+        Ok(true)
+    }
+
+    /// Checks the end of a column decoded without spreading.
+    fn finish_decode(&mut self, p: &Cursor<'_>) -> Result<bool> {
+        if self.kind != KIND_STR {
+            self.dict = None;
         }
         if !p.is_empty() {
             return Err(Error::Corrupt("trailing bytes in field column"));
@@ -1002,6 +1061,29 @@ impl DecodedFields {
         Ok(())
     }
 
+    /// Decodes one field column cut out of a block's field column (a range
+    /// from [`column_ranges`], read on its own), after the columns decoded
+    /// so far. Columns must come in the block's (key, kind) order; start
+    /// with [`DecodedFields::clear`].
+    pub fn decode_one(&mut self, bytes: &[u8], rows: usize, codecs: &mut Codecs) -> Result<()> {
+        let i = self.used;
+        if self.cols.len() <= i {
+            self.cols.push(FieldCol::default());
+        }
+        let prev = i.checked_sub(1).and_then(|p| self.cols.get(p)).map(|c| (c.key, c.kind));
+        let fc = self.cols.get_mut(i).ok_or(Error::Corrupt("field column"))?;
+        let mut c = Cursor::new(bytes);
+        fc.decode(&mut c, rows, codecs, &|_| true)?;
+        if !c.is_empty() {
+            return Err(Error::Corrupt("trailing bytes in field column"));
+        }
+        if prev.is_some_and(|p| p >= (fc.key, fc.kind)) {
+            return Err(Error::Corrupt("field columns out of order"));
+        }
+        self.used = i + 1;
+        Ok(())
+    }
+
     /// The decoded columns, sorted by (key, kind).
     pub fn columns(&self) -> &[FieldCol] {
         self.cols.get(..self.used).unwrap_or_default()
@@ -1026,6 +1108,46 @@ impl DecodedFields {
         }
         Ok(())
     }
+}
+
+/// Calls `f(key, kind, range)` for each column of a block's field column
+/// ([`crate::block::COL_FIELDS`] bytes of a block with `rows` rows), with
+/// the byte range that [`DecodedFields::decode_one`] decodes on its own.
+/// Checks the layout, not the values.
+pub fn column_ranges(
+    col: &[u8],
+    rows: usize,
+    scratch: &mut Vec<u64>,
+    mut f: impl FnMut(u32, u8, core::ops::Range<usize>),
+) -> Result<()> {
+    let mut c = Cursor::new(col);
+    let n = c.varint_len(MAX_COLUMNS)?;
+    let pos = |c: &Cursor<'_>| col.len() - c.remaining().len();
+    for _ in 0..n {
+        let start = pos(&c);
+        let key = u32::try_from(c.varint()?).map_err(|_| Error::Corrupt("field key id"))?;
+        let kind = c.u8()?;
+        if kind > KIND_STR {
+            return Err(Error::Corrupt("unknown field kind"));
+        }
+        let present = c.varint_len(rows)?;
+        if present < rows {
+            match c.u8()? {
+                1 => {
+                    c.bytes(rows.div_ceil(8))?;
+                }
+                2 => intcol::decode(&mut c, present, scratch)?,
+                _ => return Err(Error::Corrupt("unknown presence encoding")),
+            }
+        }
+        let len = c.varint_len(c.remaining().len())?;
+        c.bytes(len)?;
+        f(key, kind, start..pos(&c));
+    }
+    if !c.is_empty() {
+        return Err(Error::Corrupt("trailing bytes in field columns"));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

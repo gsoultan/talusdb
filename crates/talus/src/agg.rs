@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use talus_env::Env;
 use talus_format::block::{COL_SEVERITY, COL_SOURCE, Columns};
+use talus_format::colmap::ColRange;
 use talus_format::fields::{BlockIndex, FieldCol, KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_STR, Value};
 use talus_format::template::Pattern;
 use talus_format::{Codecs, DecodedBlock};
@@ -295,6 +296,34 @@ fn count_bits(sel: &[u64], lo: usize, hi: usize) -> u64 {
 struct Local {
     accs: Vec<(u64, Measured)>,
     touched: Vec<u32>,
+    /// Rows that all have a measured number, added by [`Local::add_all`]:
+    /// cheaper per row than `accs`, moved there by [`Local::flush`].
+    full: Vec<Full>,
+    full_touched: Vec<u32>,
+}
+
+/// Count, sum, min and max of rows that all have a number. The sum wraps
+/// in an `i64`; `carry` counts the wraps, so no row pays for an `i128`.
+#[derive(Clone, Copy)]
+struct Full {
+    n: u64,
+    sum: i64,
+    carry: i64,
+    min: i64,
+    max: i64,
+}
+
+impl Full {
+    const NONE: Full = Full { n: 0, sum: 0, carry: 0, min: i64::MAX, max: i64::MIN };
+
+    fn measured(&self) -> Measured {
+        Measured {
+            n: self.n,
+            sum: i128::from(self.sum) + (i128::from(self.carry) << 64),
+            min: self.min,
+            max: self.max,
+        }
+    }
 }
 
 impl Local {
@@ -336,6 +365,30 @@ impl Local {
         }
     }
 
+    /// Adds rows with slots `slots` and measured numbers `nums`.
+    fn add_all(&mut self, slots: &[u32], nums: &[u64]) {
+        let top = slots.iter().copied().max().unwrap_or(0) as usize;
+        if top >= self.full.len() {
+            self.full.resize((top + 1).next_power_of_two().max(512), Full::NONE);
+        }
+        for (&s, &v) in slots.iter().zip(nums) {
+            let v = v as i64;
+            if let Some(e) = self.full.get_mut(s as usize) {
+                if e.n == 0 {
+                    self.full_touched.push(s);
+                }
+                e.n += 1;
+                let (sum, wrapped) = e.sum.overflowing_add(v);
+                e.sum = sum;
+                if wrapped {
+                    e.carry += if v < 0 { -1 } else { 1 };
+                }
+                e.min = e.min.min(v);
+                e.max = e.max.max(v);
+            }
+        }
+    }
+
     #[cold]
     fn grow(&mut self, s: usize) {
         self.accs.resize((s + 1).next_power_of_two().max(512), (0, Measured::NONE));
@@ -344,6 +397,14 @@ impl Local {
     /// Moves the counts into `t` under `window`; returns the rows moved.
     fn flush(&mut self, t: &mut Table, window: u64) -> Result<u64> {
         let mut rows = 0;
+        for &s in &self.full_touched {
+            if let Some(e) = self.full.get_mut(s as usize) {
+                t.acc(window, Local::key(s as usize))?.add_many(e.n, &e.measured());
+                rows += e.n;
+                *e = Full::NONE;
+            }
+        }
+        self.full_touched.clear();
         for &s in &self.touched {
             if let Some(e) = self.accs.get_mut(s as usize) {
                 t.acc(window, Local::key(s as usize))?.add_many(e.0, &e.1);
@@ -507,6 +568,12 @@ struct GroupKeys {
     nums: HashMap<(u8, u64), u32, BuildHasherDefault<Fx>>,
     /// Dictionary id to group id, for the current block's string column.
     dict: Vec<u32>,
+    /// Dictionary id to group slot, and the dictionary entries it was
+    /// made for: blocks with the same entries reuse it.
+    slots: Vec<u32>,
+    slots_lens: Vec<u64>,
+    slots_bytes: Vec<u8>,
+    slots_ok: bool,
     buf: Vec<u8>,
     /// Group slot of each row of the current block ([`Local::slot`]).
     rows: Vec<u32>,
@@ -518,6 +585,7 @@ impl GroupKeys {
     fn clear(&mut self) {
         self.nums.clear();
         self.dict.clear();
+        self.slots_ok = false;
     }
 
     #[inline]
@@ -542,19 +610,104 @@ impl GroupKeys {
     }
 
     /// Sets the group slot in `rows` of every row that has a value in `c`.
-    fn fill(&mut self, t: &mut Table, c: &FieldCol) -> Result<()> {
+    /// With `only`, just the rows set in it.
+    fn fill(&mut self, t: &mut Table, c: &FieldCol, only: Option<&[u64]>) -> Result<()> {
         if c.kind == KIND_STR
             && let Some(d) = &c.dict
         {
-            self.dict.clear();
-            for id in 0..d.len() {
-                let k = self.str(t, d.entry_bytes(id).ok_or(Error::Corrupt("field dictionary"))?)?;
-                self.dict.push(Local::slot(k) as u32);
+            let (lens, bytes) = d.raw_entries();
+            if !(self.slots_ok && self.slots_lens == lens && self.slots_bytes == bytes) {
+                self.slots_ok = false;
+                self.slots.clear();
+                for id in 0..d.len() {
+                    let k = self.str(t, d.entry_bytes(id).ok_or(Error::Corrupt("field dictionary"))?)?;
+                    self.slots.push(Local::slot(k) as u32);
+                }
+                self.slots_lens.clear();
+                self.slots_lens.extend_from_slice(lens);
+                self.slots_bytes.clear();
+                self.slots_bytes.extend_from_slice(bytes);
+                self.slots_ok = true;
             }
         }
         self.recent.clear();
+        // Every row has a value: one plain pass, no bitmap.
+        if c.present == self.rows.len() && c.nums.len() == self.rows.len() {
+            if c.kind == KIND_STR && c.dict.is_some() {
+                // Dictionary ids were checked against its length on decode.
+                let dict = &self.slots;
+                match only {
+                    Some(sel) => {
+                        for (w, &word) in sel.iter().enumerate() {
+                            let mut bits = word;
+                            while bits != 0 {
+                                let r = w * 64 + bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                if let (Some(x), Some(&id)) = (self.rows.get_mut(r), c.nums.get(r)) {
+                                    *x = dict.get(id as usize).copied().unwrap_or(1);
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        for (x, &id) in self.rows.iter_mut().zip(&c.nums) {
+                            *x = dict.get(id as usize).copied().unwrap_or(1);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            if c.kind == KIND_INT && !c.int_values.is_empty() && c.codes.len() == self.rows.len() {
+                // Ids into a short list of values: a slot per id.
+                let mut code_slots = [0u32; 16];
+                for (slot, &v) in code_slots.iter_mut().zip(&c.int_values) {
+                    *slot = Local::slot(self.num(t, KIND_INT, v)?) as u32;
+                }
+                for (x, &code) in self.rows.iter_mut().zip(&c.codes) {
+                    *x = code_slots.get(code as usize).copied().unwrap_or(1);
+                }
+                return Ok(());
+            }
+            if c.kind != KIND_STR {
+                let Self { rows, recent, .. } = self;
+                let (mut last, mut last_slot) = (u64::MAX, u32::MAX);
+                for (x, &bits) in rows.iter_mut().zip(&c.nums) {
+                    if bits != last || last_slot == u32::MAX {
+                        last_slot = match recent.iter().find(|e| e.0 == bits) {
+                            Some(&(_, s)) => s,
+                            None => {
+                                let mut buf = core::mem::take(&mut self.buf);
+                                buf.clear();
+                                let k = match self.nums.get(&(c.kind, bits)) {
+                                    Some(&k) => k,
+                                    None => {
+                                        buf.push(c.kind);
+                                        buf.extend_from_slice(&bits.to_le_bytes());
+                                        let k = t.source_key(&buf)?;
+                                        self.nums.insert((c.kind, bits), k);
+                                        k
+                                    }
+                                };
+                                self.buf = buf;
+                                let s = Local::slot(k) as u32;
+                                if recent.len() < 16 {
+                                    recent.push((bits, s));
+                                }
+                                s
+                            }
+                        };
+                        last = bits;
+                    }
+                    *x = last_slot;
+                }
+                return Ok(());
+            }
+        }
         for (w, &word) in c.bits.iter().enumerate() {
-            let mut bits = word;
+            let mut bits = match only {
+                Some(sel) => word & sel.get(w).copied().unwrap_or(0),
+                None => word,
+            };
             while bits != 0 {
                 let r = w * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
@@ -562,7 +715,7 @@ impl GroupKeys {
                 let slot = match (c.kind, &c.dict) {
                     (KIND_STR, Some(_)) => {
                         let id = v.ok_or(Error::Corrupt("field column"))? as usize;
-                        self.dict.get(id).copied().ok_or(Error::Corrupt("field dictionary"))?
+                        self.slots.get(id).copied().ok_or(Error::Corrupt("field dictionary"))?
                     }
                     (KIND_STR, None) => {
                         Local::slot(self.str(t, c.str_at(r).ok_or(Error::Corrupt("field column"))?)?) as u32
@@ -665,6 +818,8 @@ struct Worker {
     range: Range<usize>,
     keys: GroupKeys,
     local: Local,
+    /// Columns read on their own, and where they are in `buf`.
+    got: Vec<(ColRange, usize)>,
 }
 
 impl Default for Worker {
@@ -691,6 +846,7 @@ impl Default for Worker {
             range: 0..0,
             keys: GroupKeys::default(),
             local: Local::default(),
+            got: Vec::new(),
         }
     }
 }
@@ -1004,8 +1160,8 @@ impl Worker {
                 return Ok(());
             }
             // Otherwise count runs of timestamps per window.
-            f.read_block(b, &mut self.buf)?;
-            self.block.decode(&self.buf, Columns::TS, &mut self.codecs)?;
+            let Self { buf, got, block, codecs, .. } = self;
+            f.load_block(b, Columns::TS, false, |_| false, false, buf, got, block, codecs)?;
             self.st.blocks_read += 1;
             let ts = self.block.timestamps();
             let mut i = ts.partition_point(|&t| t < p.start);
@@ -1030,8 +1186,9 @@ impl Worker {
             self.st.blocks_skipped += 1;
             return Ok(());
         }
-        f.read_block(b, &mut self.buf)?;
-        self.block.decode(&self.buf, Columns::NO_BODY, &mut self.codecs)?;
+        // Bodies only for a message pattern; otherwise just the columns.
+        let Self { buf, got, block, codecs, .. } = self;
+        f.load_block(b, Columns::NO_BODY, false, |_| false, p.message, buf, got, block, codecs)?;
         self.st.blocks_read += 1;
         let ts = self.block.timestamps();
         let lo = ts.partition_point(|&t| t < p.start);
@@ -1154,16 +1311,12 @@ impl Worker {
         if p.min_severity > 0 || p.filter_meta || p.group == GKind::Severity {
             cols = cols.with(COL_SEVERITY);
         }
-        f.read_block(b, &mut self.buf)?;
-        self.block.decode(&self.buf, cols, &mut self.codecs)?;
-        if !self.need.is_empty() {
-            let need = &self.need;
-            self.block.decode_fields_where(
-                &self.buf,
-                |k| need.binary_search(&k).is_ok(),
-                &mut self.codecs,
-            )?;
-        }
+        // The whole block only if log lines will be read; otherwise just
+        // the columns used, when the file says where they are.
+        let bodies_needed = p.message || (tri != Tri::All && ctx.filter.is_some_and(|flt| flt.has_text()));
+        let Self { buf, got, block, codecs, need, .. } = self;
+        let keep = |k: u32| need.binary_search(&k).is_ok();
+        f.load_block(b, cols, !need.is_empty(), keep, bodies_needed, buf, got, block, codecs)?;
         self.st.blocks_read += 1;
         let n = self.block.rows();
         let (lo, hi) = if one {
@@ -1320,8 +1473,10 @@ impl Worker {
         if p.group == GKind::Field {
             keys.rows.clear();
             keys.rows.resize(n, Local::slot(MISSING) as u32);
+            // Few rows selected: work out the slots of those rows only.
+            let sparse = (count_bits(sel, lo, hi) * 4 < (hi - lo) as u64).then_some(sel.as_slice());
             for c in cols.group.iter().rev().flatten() {
-                keys.fill(table, c)?;
+                keys.fill(table, c, sparse)?;
             }
         }
 
@@ -1356,6 +1511,23 @@ impl Worker {
                     table.acc(w, UNSET)?.add_many(count, &ms);
                     st.rows += count;
                 }
+            } else if p.group == GKind::Field && count_bits(sel, i, j) == (j - i) as u64 {
+                // Every row of the run selected: a plain pass over slots.
+                let slots = keys.rows.get(i..j).unwrap_or_default();
+                match (full, p.measure) {
+                    (Some(nums), _) => local.add_all(slots, nums.get(i..j).unwrap_or_default()),
+                    (None, false) => {
+                        for &slot in slots {
+                            local.add(slot as usize, None);
+                        }
+                    }
+                    (None, true) => {
+                        for (r, &slot) in (i..j).zip(slots) {
+                            local.add(slot as usize, measure(r));
+                        }
+                    }
+                }
+                st.rows += local.flush(table, w)?;
             } else {
                 for wi in i / 64..j.div_ceil(64) {
                     let mut bits = word_in(sel, wi, i, j);
