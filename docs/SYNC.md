@@ -38,7 +38,7 @@ database, in this order:
    `TALUS_HUB_TOKEN` and optionally `TALUS_NODE`.
 
 Without a node name, the database generates a random one once and keeps it
-in `sync/ID`. From Rust, `talus::sync::enable` writes the same file, and
+in `ship/ID`. From Rust, `talus::sync::enable` writes the same file, and
 `Talus::sync_stats()` reports progress (connected, records and bytes
 acknowledged, positions, last error).
 

@@ -1141,7 +1141,7 @@ How it works:
 **As built.** Live streaming, checkpoints, the offline backlog and the hub
 are in place; see [SYNC.md](SYNC.md) for use. Differences from the plan
 above: the transport (`talus-ship`) is plain blocking TCP, not kinetio and
-TLS; the checkpoint is kept in its own small log (`sync/acks`) rather than
+TLS; the checkpoint is kept in its own small log (`ship/acks`) rather than
 the manifest, so sync never touches manifest records; the hub
 (`talus-hub`) re-encodes shipped rows into its own database and tags them
 with a `node` field; and file sync, pushed settings and the backpressure
