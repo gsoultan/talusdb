@@ -46,6 +46,7 @@ mod error;
 mod filter;
 mod manifest;
 mod scan;
+pub mod sync;
 
 pub use agg::{AggStats, Aggregate, Aggregator, Bucket, GroupBy, Key, MAX_BUCKETS};
 pub use batch::{MAX_BODY, MAX_FIELDS_BYTES, MAX_SOURCE, WriteBatch};
@@ -59,4 +60,6 @@ pub use scan::{FieldIter, Fields, Query, Row, ScanStats, Scanner};
 pub use talus_env::{Env, Faults, RealEnv, SimEnv};
 pub use talus_format::Codec;
 pub use talus_format::fields::Value;
-pub use talus_wal::{Durability, Options as WalOptions};
+/// The wire protocol and transport hub sync uses (`talus-ship`).
+pub use talus_ship as ship;
+pub use talus_wal::{Durability, Lsn, Options as WalOptions};

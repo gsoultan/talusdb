@@ -1,0 +1,24 @@
+[package]
+name = "talus-hub"
+description = "A TalusDB hub: collects logs that many TalusDB nodes ship to it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+talus.workspace = true
+talus-ship.workspace = true
+talus-wal.workspace = true
+talus-env.workspace = true
+
+[dev-dependencies]
+talus-testkit.workspace = true
+
+[[bin]]
+name = "talus-hub"
+path = "src/main.rs"
+
+[lints]
+workspace = true
