@@ -1116,7 +1116,7 @@ impl Eval<'_, '_> {
                             let hi =
                                 lo + vals.iter().skip(lo).take_while(|&&v| cmp_i(op, v as i64, l)).count();
                             let (lo, hi) = (lo as u64, hi as u64);
-                            mask_vals(tmp, &c.codes, |id| id >= lo && id < hi)
+                            mask_vals(tmp, &c.codes, |id| id.wrapping_sub(lo) < hi - lo)
                         }
                         // One loop per operator, so each compiles to plain compares.
                         (Lit::Int(l), KIND_INT) => match op {
