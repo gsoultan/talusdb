@@ -242,6 +242,9 @@ struct Work {
     block: DecodedBlock,
     /// Selected rows of the block, one bit per row.
     sel: Vec<u64>,
+    /// For a series-ordered block, the selected rows in time order (ties in
+    /// row order); empty for a block in time order.
+    order: Vec<u32>,
 }
 
 /// A block loaded on the thread pool ahead of the merge.
@@ -285,7 +288,10 @@ struct FileCursor {
     /// Index of this cursor in the scanner (owner id in the pool).
     id: usize,
     file: usize,
-    /// Blocks still to load are `next_block..end_block`.
+    /// The file's lane of blocks this cursor reads (series files have
+    /// several, each in time order; others one).
+    lane: usize,
+    /// Blocks still to load are those of the lane in `next_block..end_block`.
     next_block: usize,
     end_block: usize,
     rev: bool,
@@ -297,7 +303,10 @@ struct FileCursor {
     qhead: usize,
     /// Blocks to load together next time (grows to the pool size).
     batch: usize,
+    /// The current row of the block.
     pos: usize,
+    /// For a series-ordered block, where `pos` sits in its time order.
+    opos: usize,
     source: Option<u32>,
     /// The filter's ids bound to this cursor's file.
     bound: Vec<u32>,
@@ -500,9 +509,25 @@ impl Work {
         }
         let n = self.block.rows();
         let ts = self.block.timestamps();
-        let lo = ts.partition_point(|&t| t < q.start);
-        let hi = ts.partition_point(|&t| t < q.end);
-        range_bits(&mut self.sel, n, lo, hi);
+        self.order.clear();
+        if self.block.is_series() {
+            // Rows grouped by series: select by time row by row.
+            range_bits(&mut self.sel, n, 0, n);
+            for (w, word) in self.sel.iter_mut().enumerate() {
+                let mut bits = *word;
+                while bits != 0 {
+                    let j = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if ts.get(w * 64 + j).is_none_or(|&t| t < q.start || t >= q.end) {
+                        *word &= !(1 << j);
+                    }
+                }
+            }
+        } else {
+            let lo = ts.partition_point(|&t| t < q.start);
+            let hi = ts.partition_point(|&t| t < q.end);
+            range_bits(&mut self.sel, n, lo, hi);
+        }
         if let Some(id) = l.source {
             let src = self.block.sources();
             for (w, word) in self.sel.iter_mut().enumerate() {
@@ -565,6 +590,15 @@ impl Work {
             let sel = &self.sel;
             self.block.decode_bodies_where(&self.buf, |i| bit(sel, i), codecs)?;
         }
+        if self.block.is_series() {
+            let mut i = 0usize;
+            while let Some(r) = next_set(&self.sel, i) {
+                self.order.push(r as u32);
+                i = r + 1;
+            }
+            let ts = self.block.timestamps();
+            self.order.sort_unstable_by_key(|&r| (ts.get(r as usize).copied().unwrap_or(0), r));
+        }
         Ok(true)
     }
 }
@@ -588,8 +622,11 @@ impl FileCursor {
                 self.next_block += 1;
                 self.next_block - 1
             };
+            if file.lanes() > 1 && (file.lane_of(b) != self.lane || !file.block_overlaps(b, q.start, q.end)) {
+                continue;
+            }
             let rows = u64::from(file.block_meta(b).map_or(0, |m| m.rows));
-            if q.source.is_some() || q.filter.is_some() {
+            if self.source.is_some() || q.filter.is_some() {
                 sh.summary.clear();
                 let has_summary = file.block_summary(b, |s, v, n| sh.summary.push((s, v, n)))?;
                 if let Some(id) = self.source
@@ -633,9 +670,17 @@ impl FileCursor {
             None => &self.cur,
         };
         let n = w.block.rows();
-        let p = if self.rev { prev_set(&w.sel, n.saturating_sub(1)) } else { next_set(&w.sel, 0) }?;
+        let opos = if self.rev { w.order.len().saturating_sub(1) } else { 0 };
+        let p = if !w.order.is_empty() {
+            w.order.get(opos).map(|&r| r as usize)
+        } else if self.rev {
+            prev_set(&w.sel, n.saturating_sub(1))
+        } else {
+            next_set(&w.sel, 0)
+        }?;
         let ts = w.block.timestamps().get(p).copied();
         self.pos = p;
+        self.opos = opos;
         ts
     }
 
@@ -711,7 +756,15 @@ impl FileCursor {
     /// Moves past the current row. Returns the next row's timestamp.
     fn advance<E: Env>(&mut self, file: &DataFile<E>, sh: &mut Shared<'_>) -> Result<Option<u64>> {
         let Some(w) = self.work(sh.pool) else { return self.load(file, sh) };
-        let next = if self.rev {
+        let mut opos = self.opos;
+        let next = if !w.order.is_empty() {
+            let o = if self.rev { self.opos.checked_sub(1) } else { Some(self.opos + 1) };
+            let r = o.and_then(|o| w.order.get(o).map(|&r| (o, r as usize)));
+            if let Some((o, _)) = r {
+                opos = o;
+            }
+            r.map(|(_, r)| r)
+        } else if self.rev {
             self.pos.checked_sub(1).and_then(|p| prev_set(&w.sel, p))
         } else {
             next_set(&w.sel, self.pos + 1)
@@ -720,6 +773,7 @@ impl FileCursor {
             Some(p) => {
                 let ts = w.block.timestamps().get(p).copied();
                 self.pos = p;
+                self.opos = opos;
                 Ok(ts)
             }
             None => self.load(file, sh),
@@ -831,8 +885,12 @@ impl<E: Env> Talus<E> {
 
         heap.clear();
         let mut sh = Shared { q, codecs, prog, index, summary, tmp, pool, st: &mut st };
-        for (i, file) in files.iter().enumerate() {
-            let source = match q.source {
+        // One cursor per lane of each file (series files have several).
+        let named = q.source.or_else(|| q.filter.and_then(Filter::required_source));
+        for (i, lane, file) in
+            files.iter().enumerate().flat_map(|(i, f)| (0..f.lanes()).map(move |l| (i, l, f)))
+        {
+            let source = match named {
                 Some(name) => match file.source_id(name) {
                     Some(id) => Some(id),
                     None => continue,
@@ -851,7 +909,7 @@ impl<E: Env> Talus<E> {
                 Program::bind(flt, &**file, &mut c.bound);
                 let sets = |k: u32| file.id_set(k);
                 if !Program::file_may_match(flt, &c.bound, &sets) {
-                    sh.st.files_skipped += 1;
+                    sh.st.files_skipped += u64::from(lane == 0);
                     continue;
                 }
             }
@@ -861,6 +919,7 @@ impl<E: Env> Talus<E> {
             c.queue.clear();
             c.qhead = 0;
             c.file = i;
+            c.lane = lane;
             c.next_block = blocks.start;
             c.end_block = blocks.end;
             c.rev = rev;
@@ -870,7 +929,19 @@ impl<E: Env> Talus<E> {
             // the earliest (newest first: latest) time its rows can have.
             // Files the merge never reaches (a limit, an early stop) are
             // never read.
-            let bound = if rev {
+            let bound = if file.lanes() > 1 {
+                // Blocks of other lanes interleave: the lane's first block
+                // in range, if any.
+                let mut it = blocks
+                    .clone()
+                    .filter(|&b| file.lane_of(b) == lane && file.block_overlaps(b, q.start, q.end));
+                let edge = if rev { it.next_back() } else { it.next() };
+                let Some(b) = edge else { continue };
+                match rev {
+                    true => file.block_meta(b).map_or(u64::MAX, |m| m.max_ts).min(q.end.saturating_sub(1)),
+                    false => file.block_meta(b).map_or(0, |m| m.min_ts).max(q.start),
+                }
+            } else if rev {
                 file.block_meta(blocks.end.saturating_sub(1))
                     .map_or(u64::MAX, |m| m.max_ts)
                     .min(q.end.saturating_sub(1))

@@ -827,6 +827,10 @@ struct Worker {
     codecs: Codecs,
     pat: Pattern,
     pairs: Vec<(usize, Option<u64>)>,
+    /// Row spans in time order of the current block: the whole selected
+    /// range, or each run of a series-ordered block.
+    spans: Vec<(usize, usize)>,
+    span_pos: Vec<usize>,
     st: AggStats,
     err: Option<Error>,
     /// Index among the threads of the current aggregation.
@@ -859,6 +863,8 @@ impl Default for Worker {
             codecs: Codecs::new(),
             pat: Pattern::new(),
             pairs: Vec::new(),
+            spans: Vec::new(),
+            span_pos: Vec::new(),
             st: AggStats::default(),
             err: None,
             id: 0,
@@ -1008,6 +1014,16 @@ impl<E: Env> Aggregator<E> {
             let (min, max) = if a.measured == 0 { (0, 0) } else { (a.min, a.max) };
             Some(Bucket { window: a.window, key, count: a.count, measured: a.measured, sum: a.sum, min, max })
         })
+    }
+}
+
+/// Rows of `ts` (in time order) before `next`: a short linear look first,
+/// since a window of a series run is often a few rows.
+fn until(ts: &[u64], next: u64) -> usize {
+    let head = ts.get(..16).unwrap_or(ts);
+    match head.iter().position(|&t| t >= next) {
+        Some(k) => k,
+        None => head.len() + ts.get(head.len()..).map_or(0, |t| t.partition_point(|&t| t < next)),
     }
 }
 
@@ -1189,16 +1205,25 @@ impl Worker {
             let Self { buf, got, block, codecs, .. } = self;
             f.load_block(b, Columns::TS, false, |_| false, false, buf, got, block, codecs)?;
             self.st.blocks_read += 1;
-            let ts = self.block.timestamps();
-            let mut i = ts.partition_point(|&t| t < p.start);
-            let hi = ts.partition_point(|&t| t < p.end);
-            while i < hi {
-                let w = p.window_of(ts.get(i).copied().unwrap_or(0));
-                let next = if p.window == 0 { u64::MAX } else { w.saturating_add(p.window) };
-                let j = i + ts.get(i..hi).unwrap_or_default().partition_point(|&t| t < next);
-                self.table.acc(w, UNSET)?.add((j - i) as u64, None);
-                self.st.rows += (j - i) as u64;
-                i = j.max(i + 1);
+            let all = self.block.timestamps();
+            // Run by run: a series-ordered block is in time order only
+            // within each.
+            let n = all.len();
+            let runs = self.block.runs();
+            let mut from = 0usize;
+            for end in runs.iter().map(|&e| e as usize).chain((runs.is_empty()).then_some(n)) {
+                let ts = all.get(from..end).unwrap_or_default();
+                from = end;
+                let mut i = ts.partition_point(|&t| t < p.start);
+                let hi = ts.partition_point(|&t| t < p.end);
+                while i < hi {
+                    let w = p.window_of(ts.get(i).copied().unwrap_or(0));
+                    let next = if p.window == 0 { u64::MAX } else { w.saturating_add(p.window) };
+                    let j = i + ts.get(i..hi).unwrap_or_default().partition_point(|&t| t < next);
+                    self.table.acc(w, UNSET)?.add((j - i) as u64, None);
+                    self.st.rows += (j - i) as u64;
+                    i = j.max(i + 1);
+                }
             }
             return Ok(());
         }
@@ -1217,8 +1242,12 @@ impl Worker {
         f.load_block(b, Columns::NO_BODY, false, |_| false, p.message, buf, got, block, codecs)?;
         self.st.blocks_read += 1;
         let ts = self.block.timestamps();
-        let lo = ts.partition_point(|&t| t < p.start);
-        let hi = ts.partition_point(|&t| t < p.end);
+        // A series-ordered block is not in time order: every row, each
+        // checked against the range in `row`.
+        let (lo, hi) = match self.block.is_series() {
+            true => (0, ts.len()),
+            false => (ts.partition_point(|&t| t < p.start), ts.partition_point(|&t| t < p.end)),
+        };
         if !p.message {
             for i in lo..hi {
                 self.row(f, p, source, i, None)?;
@@ -1352,13 +1381,50 @@ impl Worker {
         f.load_block(b, cols, !need.is_empty(), keep, bodies_needed, buf, got, block, codecs)?;
         self.st.blocks_read += 1;
         let n = self.block.rows();
-        let (lo, hi) = if one {
+        let series = self.block.is_series();
+        let (lo, hi) = if series {
+            // Rows are grouped by source first: one source is one stretch.
+            match source.map(u64::from) {
+                Some(id) => {
+                    let src = self.block.sources();
+                    (src.partition_point(|&s| s < id), src.partition_point(|&s| s <= id))
+                }
+                None => (0, n),
+            }
+        } else if one {
             (0, n)
         } else {
             let ts = self.block.timestamps();
             (ts.partition_point(|&t| t < p.start), ts.partition_point(|&t| t < p.end))
         };
         range_bits(&mut self.sel, n, lo, hi);
+        self.spans.clear();
+        if series && !one {
+            // Rows grouped by series: keep those in the time range, and go
+            // run by run below.
+            let ts = self.block.timestamps();
+            let edge = if whole { 0 } else { hi.div_ceil(64) };
+            for (w, word) in self.sel.iter_mut().enumerate().take(edge).skip(lo / 64) {
+                let mut bits = *word;
+                while bits != 0 {
+                    let j = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if ts.get(w * 64 + j).is_none_or(|&t| t < p.start || t >= p.end) {
+                        *word &= !(1 << j);
+                    }
+                }
+            }
+            let mut from = 0usize;
+            for &end in self.block.runs() {
+                let (a, z) = (from.max(lo), (end as usize).min(hi));
+                if a < z {
+                    self.spans.push((a, z));
+                }
+                from = end as usize;
+            }
+        } else {
+            self.spans.push((lo, hi));
+        }
         if source.is_some() || p.min_severity > 0 {
             let (src, sev) = (self.block.sources(), self.block.severities());
             let want = source.map(u64::from);
@@ -1466,7 +1532,7 @@ impl Worker {
         }
 
         let [gk, mk] = ctx.fkeys.get(fi).copied().unwrap_or([UNBOUND; 2]);
-        let Self { block, table, keys, remap, sel, pairs, st, local, .. } = self;
+        let Self { block, table, keys, remap, sel, pairs, st, local, spans, span_pos, .. } = self;
         let fields = block.fields();
         let mut cols = Cols::default();
         if p.group == GKind::Field && gk != UNBOUND {
@@ -1541,89 +1607,122 @@ impl Worker {
             }
         }
 
-        // Rows run by run of one time window, into the per-block array,
-        // then into the table once per group.
-        let mut i = lo;
-        while i < hi {
-            let (w, j) = match const_window {
-                Some(w) => (w, hi),
+        // Rows window by window, into the per-block array, then into the
+        // table once per group and window. A series-ordered block is in
+        // time order only within each span, so each window takes its rows
+        // from every span before it is flushed.
+        // Spans with no selected row (other series) take no part.
+        spans.retain(|&(a, z)| count_bits(sel, a, z) > 0);
+        span_pos.clear();
+        span_pos.extend(spans.iter().map(|s| s.0));
+        loop {
+            let w = match const_window {
+                Some(w) => w,
                 None => {
-                    let w = p.window_of(ts.get(i).copied().ok_or(Error::Corrupt("block row"))?);
-                    let next = if p.window == 0 { u64::MAX } else { w.saturating_add(p.window) };
-                    (w, i + ts.get(i..hi).unwrap_or_default().partition_point(|&t| t < next))
+                    let mut first = None;
+                    for (&(_, hi), &i) in spans.iter().zip(span_pos.iter()) {
+                        if i < hi {
+                            let w = p.window_of(ts.get(i).copied().ok_or(Error::Corrupt("block row"))?);
+                            first = Some(first.map_or(w, |f: u64| f.min(w)));
+                        }
+                    }
+                    match first {
+                        Some(w) => w,
+                        None => break,
+                    }
                 }
             };
-            if p.group == GKind::Nothing {
-                let count = count_bits(sel, i, j);
-                let mut ms = Measured::NONE;
-                if p.measure && count > 0 {
+            let next =
+                if p.window == 0 || const_window.is_some() { u64::MAX } else { w.saturating_add(p.window) };
+            let (mut count, mut ms) = (0u64, Measured::NONE);
+            for (&(_, hi), pos) in spans.iter().zip(span_pos.iter_mut()) {
+                let i = *pos;
+                if i >= hi {
+                    continue;
+                }
+                let j = i + ts.get(i..hi).map_or(hi - i, |t| until(t, next));
+                *pos = j;
+                if j == i {
+                    continue;
+                }
+                if p.group == GKind::Nothing {
+                    let c = count_bits(sel, i, j);
+                    count += c;
+                    if p.measure && c > 0 {
+                        for wi in i / 64..j.div_ceil(64) {
+                            let mut bits = word_in(sel, wi, i, j);
+                            while bits != 0 {
+                                let r = wi * 64 + bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                if let Some(v) = measure(r) {
+                                    ms.add(v);
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(ids) = direct {
+                    let ids = ids.get(i..j).unwrap_or_default();
+                    match (full, p.measure) {
+                        (Some(nums), _) => {
+                            local.add_all_mapped(ids, &keys.slots, nums.get(i..j).unwrap_or_default())
+                        }
+                        (None, false) => local.count_mapped(ids, &keys.slots),
+                        (None, true) => {
+                            for (r, &id) in (i..j).zip(ids) {
+                                local.add(
+                                    keys.slots.get(id as usize).copied().unwrap_or(1) as usize,
+                                    measure(r),
+                                );
+                            }
+                        }
+                    }
+                } else if p.group == GKind::Field && count_bits(sel, i, j) == (j - i) as u64 {
+                    // Every row of the run selected: a plain pass over slots.
+                    let slots = keys.rows.get(i..j).unwrap_or_default();
+                    match (full, p.measure) {
+                        (Some(nums), _) => local.add_all(slots, nums.get(i..j).unwrap_or_default()),
+                        (None, false) => {
+                            for &slot in slots {
+                                local.add(slot as usize, None);
+                            }
+                        }
+                        (None, true) => {
+                            for (r, &slot) in (i..j).zip(slots) {
+                                local.add(slot as usize, measure(r));
+                            }
+                        }
+                    }
+                } else {
                     for wi in i / 64..j.div_ceil(64) {
                         let mut bits = word_in(sel, wi, i, j);
                         while bits != 0 {
                             let r = wi * 64 + bits.trailing_zeros() as usize;
                             bits &= bits - 1;
-                            if let Some(v) = measure(r) {
-                                ms.add(v);
+                            let slot = match p.group {
+                                GKind::Field => keys.rows.get(r).copied().unwrap_or(1) as usize,
+                                GKind::Severity => Local::slot(u32::from(block.severity(r))),
+                                _ => Local::slot(source_group(table, remap, f, block.source(r))?),
+                            };
+                            if p.measure {
+                                local.add(slot, measure(r));
+                            } else {
+                                local.add(slot, None);
                             }
                         }
                     }
                 }
+            }
+            if p.group == GKind::Nothing {
                 if count > 0 {
                     table.acc(w, UNSET)?.add_many(count, &ms);
                     st.rows += count;
                 }
-            } else if let Some(ids) = direct {
-                let ids = ids.get(i..j).unwrap_or_default();
-                match (full, p.measure) {
-                    (Some(nums), _) => {
-                        local.add_all_mapped(ids, &keys.slots, nums.get(i..j).unwrap_or_default())
-                    }
-                    (None, false) => local.count_mapped(ids, &keys.slots),
-                    (None, true) => {
-                        for (r, &id) in (i..j).zip(ids) {
-                            local.add(keys.slots.get(id as usize).copied().unwrap_or(1) as usize, measure(r));
-                        }
-                    }
-                }
-                st.rows += local.flush(table, w)?;
-            } else if p.group == GKind::Field && count_bits(sel, i, j) == (j - i) as u64 {
-                // Every row of the run selected: a plain pass over slots.
-                let slots = keys.rows.get(i..j).unwrap_or_default();
-                match (full, p.measure) {
-                    (Some(nums), _) => local.add_all(slots, nums.get(i..j).unwrap_or_default()),
-                    (None, false) => {
-                        for &slot in slots {
-                            local.add(slot as usize, None);
-                        }
-                    }
-                    (None, true) => {
-                        for (r, &slot) in (i..j).zip(slots) {
-                            local.add(slot as usize, measure(r));
-                        }
-                    }
-                }
-                st.rows += local.flush(table, w)?;
             } else {
-                for wi in i / 64..j.div_ceil(64) {
-                    let mut bits = word_in(sel, wi, i, j);
-                    while bits != 0 {
-                        let r = wi * 64 + bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        let slot = match p.group {
-                            GKind::Field => keys.rows.get(r).copied().unwrap_or(1) as usize,
-                            GKind::Severity => Local::slot(u32::from(block.severity(r))),
-                            _ => Local::slot(source_group(table, remap, f, block.source(r))?),
-                        };
-                        if p.measure {
-                            local.add(slot, measure(r));
-                        } else {
-                            local.add(slot, None);
-                        }
-                    }
-                }
                 st.rows += local.flush(table, w)?;
             }
-            i = j.max(i + 1);
+            if const_window.is_some() || next == u64::MAX {
+                break;
+            }
         }
         Ok(())
     }
@@ -1673,6 +1772,9 @@ impl Worker {
             return Ok(());
         }
         let ts = self.block.timestamps().get(i).copied().ok_or(Error::Corrupt("block row"))?;
+        if ts < p.start || ts >= p.end {
+            return Ok(());
+        }
         let key = match p.group {
             GKind::Severity => u32::from(sev),
             GKind::Source => source_group(&mut self.table, &mut self.remap, f, src)?,
@@ -1814,7 +1916,9 @@ impl<E: Env> Talus<E> {
                 let sets = |k: u32| f.id_set(k);
                 may_match = Program::file_may_match(flt, &a.bound_tmp, &sets);
             }
-            let source = match q.source {
+            // A filter that requires one source narrows like a query source.
+            let named = q.source.or_else(|| q.filter.and_then(Filter::required_source));
+            let source = match named {
                 Some(name) => match f.source_id(name) {
                     Some(id) => Some(id),
                     None => {
@@ -1830,6 +1934,9 @@ impl<E: Env> Talus<E> {
             }
             let fi = u32::try_from(fi).map_err(|_| Error::TooLarge("files in one aggregation"))?;
             for b in f.blocks_in_range(q.start, q.end) {
+                if f.lanes() > 1 && !f.block_overlaps(b, q.start, q.end) {
+                    continue;
+                }
                 let b = u32::try_from(b).map_err(|_| Error::Corrupt("block number"))?;
                 a.units.push((fi, b));
             }

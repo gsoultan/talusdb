@@ -471,6 +471,30 @@ fn filters_match_brute_force_everywhere() {
 }
 
 #[test]
+fn series_ordered_files_match_brute_force() {
+    // Compacted blocks grouped by source and host (DESIGN.md 13.2.1):
+    // scans still come out in time order, and filters and aggregations
+    // find the same rows.
+    let rows = gen_rows(45, 6000);
+    for templates in [false, true] {
+        let env = SimEnv::new(45);
+        let o = Options { series_fields: Some(&["host", "code"]), ..opts(templates, false) };
+        let db = Talus::open_with(env.clone(), &PathBuf::from("/db"), o).unwrap();
+        write_all(&db, &rows, 97);
+        db.flush().unwrap();
+        assert!(db.compact().unwrap() > 0);
+        check(&db, &rows, "series, compacted");
+        check_aggs(&db, &rows, "series, compacted");
+        db.close().unwrap();
+        let db = Talus::open_with(env, &PathBuf::from("/db"), o).unwrap();
+        check(&db, &rows, "series, reopened");
+        // Compacting series-ordered files again keeps every row.
+        assert!(db.compact().unwrap() <= 1);
+        check_aggs(&db, &rows, "series, reopened");
+    }
+}
+
+#[test]
 fn id_lookups_skip_files_and_blocks() {
     let rows = gen_rows(43, 8000);
     let env = SimEnv::new(43);
