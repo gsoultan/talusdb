@@ -286,7 +286,7 @@ mod tests {
             let find = |id: u8| cols.iter().find(|c| c.col == id).map(bytes);
             // Only key 1 and 2 of the fields, as a query would.
             let fields = cols.iter().filter(|c| c.col == block::COL_FIELDS && c.key >= 1).map(bytes);
-            part.decode_columns(e.meta, find(1), find(2), find(3), fields, &mut codecs).unwrap();
+            part.decode_columns(e.meta, false, find(1), find(2), find(3), fields, &mut codecs).unwrap();
             assert_eq!(part.timestamps(), whole.timestamps());
             assert_eq!(part.sources(), whole.sources());
             assert_eq!(part.severities(), whole.severities());

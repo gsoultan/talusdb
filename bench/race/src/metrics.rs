@@ -111,7 +111,12 @@ pub(crate) fn run(out: &Path, threads: usize) {
     let dir = out.join("talus");
     let _ = std::fs::remove_dir_all(&dir);
     let c0 = cpu_secs();
-    let db = Talus::open_with(talus::RealEnv::new(), &dir, talus::Options::default()).unwrap();
+    // Series-ordered compaction (DESIGN.md 13.2.1) unless RACE_SERIES=0.
+    let series = std::env::var("RACE_SERIES").map_or(true, |v| v != "0");
+    let block_rows = std::env::var("RACE_BLOCK_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(16 << 10);
+    let opts =
+        talus::Options { series_fields: series.then_some(&["metric"][..]), block_rows, ..talus::Options::default() };
+    let db = Talus::open_with(talus::RealEnv::new(), &dir, opts).unwrap();
     let (ingest_s, ingest_cpu) = ingest(SAMPLES_PER_SERIES as usize, threads, |i| {
         thread_local!(static B: std::cell::RefCell<WriteBatch> = std::cell::RefCell::new(WriteBatch::with_capacity(256 << 10)));
         B.with(|b| {
@@ -132,7 +137,8 @@ pub(crate) fn run(out: &Path, threads: usize) {
     let t1 = Instant::now();
     db.flush().unwrap();
     let flush = t1.elapsed().as_secs_f64();
-    db.compact().unwrap();
+    // Compact until nothing is left to merge, as promtool's blocks are.
+    while db.compact().unwrap() > 0 {}
     let total_cpu = cpu_secs() - c0;
     let t = Times { ingest: ingest_s, ingest_cpu, flush, total_cpu };
 
@@ -188,7 +194,9 @@ pub(crate) fn run(out: &Path, threads: usize) {
 fn best_mut(mut f: impl FnMut() -> (u64, u64)) -> (f64, u64, u64) {
     let mut t = f64::MAX;
     let mut out = (0, 0);
-    for _ in 0..3 {
+    // RACE_RUNS: more runs, for profiling.
+    let runs: usize = std::env::var("RACE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    for _ in 0..runs {
         let t0 = Instant::now();
         out = f();
         t = t.min(t0.elapsed().as_secs_f64());

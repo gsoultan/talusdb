@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use talus_env::{Env, File};
 use talus_format::block::Columns;
+use talus_format::fields::Value;
 use talus_format::{BlockBuilder, Codecs, DecodedBlock, FileMeta, FileTables, FileWriter};
 
 use crate::arena::SourceDict;
@@ -59,6 +60,17 @@ impl<F: File> Write for EnvWriter<'_, F> {
         self.drain()
     }
 }
+
+/// Log line bytes after which a block is cut.
+const BLOCK_BODY_BYTES: usize = 1 << 20;
+
+/// Rows sorted together into series order before being cut into blocks:
+/// a series is one stretch of rows over this many rows of input, so a
+/// query for one series reads few blocks. About 100 bytes of memory each.
+const SERIES_ROWS: usize = 1 << 20;
+
+/// Log line bytes held for series sorting at most.
+const SERIES_BODY_BYTES: usize = 32 << 20;
 
 /// Most files merged at once on the size-tier path.
 const MAX_MERGE: usize = 32;
@@ -121,10 +133,16 @@ pub(crate) fn pick(files: &[FileInfo], target: u64, max_small: usize) -> Vec<u64
 
 #[derive(Default)]
 struct Input {
+    /// The file read, and its lane of blocks in time order.
+    file: usize,
+    lane: usize,
     next_block: usize,
     buf: Vec<u8>,
     block: DecodedBlock,
     pos: usize,
+    /// For a series-ordered block, its rows in time order; `pos` indexes
+    /// this. Empty for a block in time order.
+    order: Vec<u32>,
     /// File-local source id -> output id.
     remap: Vec<u32>,
     /// File-local field key id -> output id.
@@ -143,22 +161,215 @@ pub(crate) struct CompactScratch {
     block: Vec<u8>,
     pub write_buf: Vec<u8>,
     codecs: Codecs,
+    series: SeriesBuf,
+}
+
+/// A field value held by [`SeriesBuf`]; strings point into its bytes.
+#[derive(Clone, Copy)]
+enum Held {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(u32, u32),
+}
+
+/// One block's rows, held to be written grouped by series (DESIGN.md
+/// 13.2.1).
+#[derive(Default)]
+struct SeriesBuf {
+    ts: Vec<u64>,
+    meta: Vec<(u32, u8)>,
+    /// Per row: body and fields as ranges of `bytes` and `fields`, and its
+    /// sort key as a range of `keys`.
+    rows: Vec<[u32; 6]>,
+    bytes: Vec<u8>,
+    fields: Vec<(u32, Held)>,
+    keys: Vec<u8>,
+    order: Vec<u32>,
+    body_bytes: usize,
+    /// Output key id of each series field, once seen.
+    series_ids: Vec<Option<u32>>,
+}
+
+impl SeriesBuf {
+    fn clear(&mut self) {
+        self.ts.clear();
+        self.meta.clear();
+        self.rows.clear();
+        self.bytes.clear();
+        self.fields.clear();
+        self.keys.clear();
+        self.body_bytes = 0;
+    }
+
+    fn len(&self) -> usize {
+        self.ts.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ts.is_empty()
+    }
+
+    /// Log line bytes held (the block limit that matters).
+    fn body_bytes(&self) -> usize {
+        self.body_bytes
+    }
+
+    fn off(n: usize) -> Result<u32> {
+        u32::try_from(n).map_err(|_| Error::TooLarge("series block"))
+    }
+
+    /// Holds a row; `fields` are (output key id, value).
+    fn push<'v>(
+        &mut self,
+        ts: u64,
+        source: u32,
+        severity: u8,
+        body: &[u8],
+        fields: impl Iterator<Item = (u32, Value<'v>)>,
+    ) -> Result<()> {
+        let b0 = Self::off(self.bytes.len())?;
+        self.bytes.extend_from_slice(body);
+        self.body_bytes += body.len();
+        let b1 = Self::off(self.bytes.len())?;
+        let f0 = Self::off(self.fields.len())?;
+        for (k, v) in fields {
+            let h = match v {
+                Value::Int(x) => Held::Int(x),
+                Value::Float(x) => Held::Float(x),
+                Value::Bool(x) => Held::Bool(x),
+                Value::Str(x) => {
+                    let at = Self::off(self.bytes.len())?;
+                    self.bytes.extend_from_slice(x);
+                    Held::Str(at, Self::off(x.len())?)
+                }
+            };
+            self.fields.push((k, h));
+        }
+        let f1 = Self::off(self.fields.len())?;
+        // Sort key: source, then each series field's value (kind and
+        // bytes, or nothing if the row lacks it).
+        let k0 = Self::off(self.keys.len())?;
+        self.keys.extend_from_slice(&source.to_be_bytes());
+        for id in &self.series_ids {
+            let held = id.and_then(|id| {
+                self.fields
+                    .get(f0 as usize..f1 as usize)
+                    .and_then(|fs| fs.iter().find(|f| f.0 == id))
+                    .map(|f| f.1)
+            });
+            match held {
+                None => self.keys.push(0),
+                Some(Held::Int(x)) => {
+                    self.keys.push(1);
+                    self.keys.extend_from_slice(&((x as u64) ^ (1 << 63)).to_be_bytes());
+                }
+                Some(Held::Float(x)) => {
+                    self.keys.push(2);
+                    self.keys.extend_from_slice(&x.to_bits().to_be_bytes());
+                }
+                Some(Held::Bool(x)) => self.keys.extend_from_slice(&[3, u8::from(x)]),
+                Some(Held::Str(at, len)) => {
+                    self.keys.push(4);
+                    self.keys.extend_from_slice(&len.to_be_bytes());
+                    let v = self.bytes.get(at as usize..(at + len) as usize).unwrap_or_default();
+                    self.keys.extend_from_slice(v);
+                }
+            }
+        }
+        let k1 = Self::off(self.keys.len())?;
+        self.ts.push(ts);
+        self.meta.push((source, severity));
+        self.rows.push([b0, b1, f0, f1, k0, k1]);
+        Ok(())
+    }
+
+    /// Writes the held rows into `builder`, grouped by series, each group
+    /// in time order (ties in arrival order).
+    fn drain(
+        &mut self,
+        builder: &mut BlockBuilder,
+        block_rows: usize,
+        mut cut: impl FnMut(&mut BlockBuilder) -> Result<()>,
+    ) -> Result<()> {
+        let Self { ts, meta, rows, bytes, fields, keys, order, .. } = self;
+        order.clear();
+        order.extend(0..ts.len() as u32);
+        let key = |i: u32| {
+            let r = rows.get(i as usize).copied().unwrap_or_default();
+            keys.get(r[4] as usize..r[5] as usize).unwrap_or_default()
+        };
+        let at = |i: u32| ts.get(i as usize).copied().unwrap_or(0);
+        order.sort_by(|&a, &b| key(a).cmp(key(b)).then(at(a).cmp(&at(b))).then(a.cmp(&b)));
+        let mut last_src = None;
+        for &i in order.iter() {
+            let i = i as usize;
+            let (Some(&t), Some(&(src, sev)), Some(r)) = (ts.get(i), meta.get(i), rows.get(i)) else {
+                return Err(Error::Corrupt("series row"));
+            };
+            // A new source starts a new block once the block is a quarter
+            // full: a query for one source then reads few other rows.
+            if last_src.is_some_and(|s| s != src) && builder.rows() >= block_rows / 4 {
+                cut(builder)?;
+            }
+            last_src = Some(src);
+            builder.push(t, src, sev, bytes.get(r[0] as usize..r[1] as usize).unwrap_or_default())?;
+            for &(k, h) in fields.get(r[2] as usize..r[3] as usize).unwrap_or_default() {
+                let v = match h {
+                    Held::Int(x) => Value::Int(x),
+                    Held::Float(x) => Value::Float(x),
+                    Held::Bool(x) => Value::Bool(x),
+                    Held::Str(at, len) => {
+                        Value::Str(bytes.get(at as usize..(at + len) as usize).unwrap_or_default())
+                    }
+                };
+                builder.field(k, v)?;
+            }
+            if builder.rows() >= block_rows || builder.body_bytes() >= BLOCK_BODY_BYTES {
+                cut(builder)?;
+            }
+        }
+        // A block holds rows of one drain only, so its sources are sorted.
+        if builder.rows() > 0 {
+            cut(builder)?;
+        }
+        self.clear();
+        Ok(())
+    }
 }
 
 impl Input {
     /// Current row's timestamp, loading the next block if needed.
     fn settle<E: Env>(&mut self, file: &DataFile<E>, codecs: &mut Codecs) -> Result<Option<u64>> {
         loop {
-            if let Some(&ts) = self.block.timestamps().get(self.pos) {
+            if let Some(&ts) = self.block.timestamps().get(self.row()) {
                 return Ok(Some(ts));
+            }
+            while self.next_block < file.blocks() && file.lane_of(self.next_block) != self.lane {
+                self.next_block += 1;
             }
             if self.next_block >= file.blocks() {
                 return Ok(None);
             }
             file.read_block(self.next_block, &mut self.buf)?;
             self.block.decode(&self.buf, Columns::ALL, codecs)?;
+            self.order.clear();
+            if self.block.is_series() {
+                let ts = self.block.timestamps();
+                self.order.extend(0..ts.len() as u32);
+                self.order.sort_by_key(|&i| (ts.get(i as usize).copied().unwrap_or(0), i));
+            }
             self.next_block += 1;
             self.pos = 0;
+        }
+    }
+
+    /// The block row at `pos`.
+    fn row(&self) -> usize {
+        if self.order.is_empty() {
+            self.pos
+        } else {
+            self.order.get(self.pos).map_or(usize::MAX, |&r| r as usize)
         }
     }
 }
@@ -173,8 +384,16 @@ pub(crate) fn merge<E: Env, W: Write>(
     scratch: &mut CompactScratch,
 ) -> Result<FileMeta> {
     let (codec, block_rows) = (o.codec, o.block_rows);
-    let CompactScratch { inputs, heap, dict, keys, id_keys, builder, block, codecs, .. } = scratch;
+    // Stretches sorted by series: big, but at most about 256 blocks (lanes):
+    // 64 full blocks, or 256 cut early at a new source.
+    let group_rows = block_rows.saturating_mul(64).min(SERIES_ROWS).max(block_rows);
+    let CompactScratch { inputs, heap, dict, keys, id_keys, builder, block, codecs, series, .. } = scratch;
+    let names = o.series.unwrap_or_default();
+    series.clear();
+    series.series_ids.clear();
+    series.series_ids.resize(names.len(), None);
     builder.reset();
+    builder.set_series(o.series.is_some());
     builder.set_templates(templates);
     builder.set_tokens(o.tokens);
     builder.set_word_index(o.words);
@@ -183,12 +402,26 @@ pub(crate) fn merge<E: Env, W: Write>(
     keys.clear();
     dict.clear();
     heap.clear();
-    while inputs.len() < files.len() {
+    // One input per lane of each file: each reads its blocks in time order.
+    let total: usize = files.iter().map(|f| f.lanes()).sum();
+    while inputs.len() < total {
         inputs.push(Input::default());
     }
-    for (i, (inp, file)) in inputs.iter_mut().zip(files).enumerate() {
+    let mut i = 0;
+    for (fi, file) in files.iter().enumerate() {
+        for lane in 0..file.lanes() {
+            if let Some(inp) = inputs.get_mut(i) {
+                inp.file = fi;
+                inp.lane = lane;
+            }
+            i += 1;
+        }
+    }
+    for (i, inp) in inputs.iter_mut().take(total).enumerate() {
+        let file = files.get(inp.file).ok_or(Error::Corrupt("compaction input"))?;
         inp.next_block = 0;
         inp.pos = 0;
+        inp.order.clear();
         inp.block = DecodedBlock::new();
         inp.remap.clear();
         inp.remap.resize(file.source_ids(), UNSET);
@@ -200,30 +433,58 @@ pub(crate) fn merge<E: Env, W: Write>(
     }
     let mut fw = FileWriter::new(w);
     fw.set_cold(templates);
+    fw.set_series(o.series.is_some());
     while let Some(Reverse((_, i))) = heap.pop() {
-        let (Some(inp), Some(file)) = (inputs.get_mut(i), files.get(i)) else {
+        let Some(inp) = inputs.get_mut(i) else {
+            return Err(Error::Corrupt("compaction input"));
+        };
+        let Some(file) = files.get(inp.file) else {
             return Err(Error::Corrupt("compaction input"));
         };
         // Copy rows from this input while it stays the oldest.
         loop {
-            let Some(r) = inp.block.row(inp.pos) else { return Err(Error::Corrupt("block row")) };
+            let row = inp.row();
+            let Some(r) = inp.block.row(row) else { return Err(Error::Corrupt("block row")) };
             let slot = inp.remap.get_mut(r.source as usize).ok_or(Error::Corrupt("source id"))?;
             if *slot == UNSET {
                 *slot = dict.intern(file.source_name(r.source))?;
             }
-            builder.push(r.ts, *slot, r.severity, r.body)?;
+            // Output key ids of this row's fields, interned on first sight.
             for col in inp.block.fields().columns() {
-                let Some(v) = col.get(inp.pos) else { continue };
                 let k = inp.keys.get_mut(col.key as usize).ok_or(Error::Corrupt("field key id"))?;
-                if *k == UNSET {
-                    *k = datafile::intern_key(keys, id_keys, builder, o.id_fields, file.fields.get(col.key))?;
+                if *k == UNSET && col.has(row) {
+                    let name = file.fields.get(col.key);
+                    *k = datafile::intern_key(keys, id_keys, builder, o.id_fields, name)?;
+                    if let Some(p) = names.iter().position(|n| n.as_bytes() == name)
+                        && let Some(s) = series.series_ids.get_mut(p)
+                    {
+                        *s = Some(*k);
+                    }
                 }
-                builder.field(*k, v)?;
             }
-            if builder.rows() >= block_rows || builder.body_bytes() >= (1 << 20) {
-                block.clear();
-                builder.finish(codec, codecs, block)?;
-                fw.add_built(block, builder)?;
+            let ikeys = &inp.keys;
+            let row_fields = inp.block.fields().columns().iter().filter_map(|col| {
+                Some((ikeys.get(col.key as usize).copied().filter(|&k| k != UNSET)?, col.get(row)?))
+            });
+            if o.series.is_some() {
+                series.push(r.ts, *slot, r.severity, r.body, row_fields)?;
+                if series.len() >= group_rows || series.body_bytes() >= SERIES_BODY_BYTES {
+                    series.drain(builder, block_rows, |b| {
+                        block.clear();
+                        b.finish(codec, codecs, block)?;
+                        Ok(fw.add_built(block, b)?)
+                    })?;
+                }
+            } else {
+                builder.push(r.ts, *slot, r.severity, r.body)?;
+                for (k, v) in row_fields {
+                    builder.field(k, v)?;
+                }
+                if builder.rows() >= block_rows || builder.body_bytes() >= BLOCK_BODY_BYTES {
+                    block.clear();
+                    builder.finish(codec, codecs, block)?;
+                    fw.add_built(block, builder)?;
+                }
             }
             inp.pos += 1;
             match inp.settle(file, codecs)? {
@@ -235,6 +496,13 @@ pub(crate) fn merge<E: Env, W: Write>(
                 None => break,
             }
         }
+    }
+    if !series.is_empty() {
+        series.drain(builder, block_rows, |b| {
+            block.clear();
+            b.finish(codec, codecs, block)?;
+            Ok(fw.add_built(block, b)?)
+        })?;
     }
     if builder.rows() > 0 {
         block.clear();

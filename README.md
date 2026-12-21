@@ -70,9 +70,10 @@ file index (ClickHouse 2.5 ms, VictoriaLogs 23 ms) and errors by source
 rows per host in 11 ms (ClickHouse 12 ms, VictoriaLogs 214 ms) and rows
 per minute and status in 9 ms (27 and 179 ms); on one thread ClickHouse
 still leads on two of three group-bys. On metrics (1,000 series, 8.6 M
-samples) TalusDB answers PromQL-style sums and maxima across all series
-8 to 12x faster than Prometheus, while Prometheus is 8x faster at reading
-back one series and stores samples in 42% less space. Against RocksDB and Pebble
+samples), with compacted files sorted by series, TalusDB answers
+PromQL-style sums and maxima across all series 5 to 7x faster than
+Prometheus, reads back one series in 1.5 ms (Prometheus 1.8 ms) and
+stores 1.26 bytes per sample (Prometheus 1.89). Against RocksDB and Pebble
 without fields: 2 to 8x faster ingest with 1.6 to 3.5x less CPU, 2.4x less
 disk and 1.9 to 4.5x faster time-range scans. Details and caveats in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).

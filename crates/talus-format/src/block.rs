@@ -8,6 +8,12 @@
 //!
 //! Unknown column ids are skipped, so later versions can add columns that
 //! older readers ignore.
+//!
+//! Version 1 blocks hold rows in timestamp order. Version 2 blocks are
+//! **series-ordered** (DESIGN.md 13.2.1): rows grouped by series, each
+//! group in timestamp order, so the block as a whole is not; `min_ts` and
+//! `max_ts` are still its smallest and largest timestamps. Readers that
+//! need time order use [`DecodedBlock::runs`].
 
 use crate::bytescol::{self, Codec, Codecs};
 use crate::cursor::Cursor;
@@ -21,6 +27,7 @@ use crate::tscol::{self, TsScratch};
 
 const MAGIC: [u8; 4] = *b"TBK1";
 const VERSION: u8 = 1;
+const VERSION_SERIES: u8 = 2;
 const HEADER_LEN: usize = 4 + 1 + 4 + 8 + 8 + 1;
 
 /// Most rows one block may hold.
@@ -118,6 +125,10 @@ pub struct BlockBuilder {
     last_index: Vec<u8>,
     words: Option<WordIndexBuilder>,
     words_col: Vec<u8>,
+    /// Series-ordered: rows need not come in timestamp order.
+    series: bool,
+    min_ts: u64,
+    max_ts: u64,
 }
 
 impl BlockBuilder {
@@ -145,6 +156,13 @@ impl BlockBuilder {
             (false, Some(_)) => self.words = None,
             _ => {}
         }
+    }
+
+    /// Writes series-ordered blocks (version 2): rows may come in any
+    /// timestamp order, and the caller groups them by series, each group in
+    /// time order. Off by default.
+    pub fn set_series(&mut self, on: bool) {
+        self.series = on;
     }
 
     /// Builds a token set of the log lines of each block (see
@@ -205,8 +223,14 @@ impl BlockBuilder {
         if self.body.len() + body.len() > bytescol::MAX_RAW_BYTES {
             return Err(Error::TooLarge("body bytes per block"));
         }
-        if self.ts.last().is_some_and(|&last| ts < last) {
+        if !self.series && self.ts.last().is_some_and(|&last| ts < last) {
             return Err(Error::Unsorted);
+        }
+        if self.ts.is_empty() {
+            (self.min_ts, self.max_ts) = (ts, ts);
+        } else {
+            self.min_ts = self.min_ts.min(ts);
+            self.max_ts = self.max_ts.max(ts);
         }
         self.ts.push(ts);
         self.summary.add(source, severity);
@@ -224,13 +248,14 @@ impl BlockBuilder {
     /// Encodes the rows into `out` (appending) and clears the builder.
     pub fn finish(&mut self, codec: Codec, codecs: &mut Codecs, out: &mut Vec<u8>) -> Result<BlockMeta> {
         let start = out.len();
+        let empty = self.ts.is_empty();
         let meta = BlockMeta {
             rows: self.ts.len() as u32,
-            min_ts: self.ts.first().copied().unwrap_or(0),
-            max_ts: self.ts.last().copied().unwrap_or(0),
+            min_ts: if empty { 0 } else { self.min_ts },
+            max_ts: if empty { 0 } else { self.max_ts },
         };
         out.extend_from_slice(&MAGIC);
-        out.push(VERSION);
+        out.push(if self.series { VERSION_SERIES } else { VERSION });
         out.extend_from_slice(&meta.rows.to_le_bytes());
         out.extend_from_slice(&meta.min_ts.to_le_bytes());
         out.extend_from_slice(&meta.max_ts.to_le_bytes());
@@ -257,7 +282,11 @@ impl BlockBuilder {
         };
 
         let at = col(out, COL_TS);
-        tscol::encode(&self.ts, &mut self.scratch, out);
+        if self.series {
+            tscol::encode_runs(&self.ts, &mut self.scratch, out);
+        } else {
+            tscol::encode(&self.ts, &mut self.scratch, out);
+        }
         patch(out, at)?;
         let at = col(out, COL_SOURCE);
         intcol::encode(&self.source, out);
@@ -332,16 +361,26 @@ struct Parts<'a> {
     fields: &'a [u8],
     words: &'a [u8],
     templated: bool,
+    series: bool,
 }
 
 /// Reads a block's header without verifying its checksum.
 pub fn read_meta(block: &[u8]) -> Result<BlockMeta> {
+    read_header(block).map(|(m, _)| m)
+}
+
+/// Whether an encoded block is series-ordered (see the module docs).
+pub fn is_series(block: &[u8]) -> Result<bool> {
+    read_header(block).map(|(_, s)| s)
+}
+
+fn read_header(block: &[u8]) -> Result<(BlockMeta, bool)> {
     let mut c = Cursor::new(block);
     if c.array::<4>()? != MAGIC {
         return Err(Error::Corrupt("bad block magic"));
     }
     let v = c.u8()?;
-    if v != VERSION {
+    if v != VERSION && v != VERSION_SERIES {
         return Err(Error::UnsupportedVersion(v));
     }
     let rows = c.u32()?;
@@ -352,7 +391,7 @@ pub fn read_meta(block: &[u8]) -> Result<BlockMeta> {
     if meta.min_ts > meta.max_ts {
         return Err(Error::Corrupt("min_ts above max_ts"));
     }
-    Ok(meta)
+    Ok((meta, v == VERSION_SERIES))
 }
 
 fn parts(block: &[u8]) -> Result<Parts<'_>> {
@@ -363,10 +402,10 @@ fn parts(block: &[u8]) -> Result<Parts<'_>> {
     if crc32c::crc32c(data) != u32::from_le_bytes(crc_bytes) {
         return Err(Error::Checksum);
     }
-    let meta = read_meta(data)?;
+    let (meta, series) = read_header(data)?;
     let mut c = Cursor::new(data.get(HEADER_LEN - 1..).ok_or(Error::Corrupt("block header"))?);
     let ncols = c.u8()?;
-    let mut p = Parts { meta, ..Parts::default() };
+    let mut p = Parts { meta, series, ..Parts::default() };
     let mut seen = 0u8;
     for _ in 0..ncols {
         let id = c.u8()?;
@@ -421,6 +460,9 @@ pub fn for_each_column(block: &[u8], mut f: impl FnMut(u8, usize, &[u8])) -> Res
 /// Decodes only frame heads and one frame of the timestamp column.
 pub fn seek(block: &[u8], target: u64, scratch: &mut TsScratch) -> Result<usize> {
     let p = parts(block)?;
+    if p.series {
+        return Err(Error::Corrupt("seek in a series-ordered block"));
+    }
     if target <= p.meta.min_ts {
         return Ok(0);
     }
@@ -452,6 +494,11 @@ pub struct DecodedBlock {
     fields_at: (usize, usize),
     /// The same for the word index column.
     words_at: (usize, usize),
+    /// Series-ordered (version 2).
+    series: bool,
+    /// For series-ordered blocks, where each run of rows in timestamp order
+    /// ends (exclusive), computed on decode.
+    runs: Vec<u32>,
 }
 
 impl DecodedBlock {
@@ -476,13 +523,19 @@ impl DecodedBlock {
             false => (p.words.as_ptr() as usize - block.as_ptr() as usize, p.words.len()),
         };
         self.meta = p.meta;
+        self.series = p.series;
         self.ts.clear();
         self.source.clear();
         self.severity.clear();
         self.offs.clear();
         self.body.clear();
+        self.runs.clear();
         if cols.has(COL_TS) {
-            tscol::decode(p.ts, n, &mut self.scratch, &mut self.ts)?;
+            match p.series {
+                true => tscol::decode_runs(p.ts, n, &mut self.scratch, &mut self.ts, &mut self.runs)?,
+                false => tscol::decode(p.ts, n, &mut self.scratch, &mut self.ts)?,
+            }
+            self.check_ts()?;
         }
         if cols.has(COL_SOURCE) {
             intcol::decode(&mut Cursor::new(p.source), n, &mut self.source)?;
@@ -522,9 +575,11 @@ impl DecodedBlock {
     /// timestamps, sources and severities if given, and field columns in
     /// block order. `meta` comes from the file index. Bodies cannot be
     /// loaded afterwards; decode the whole block for those.
+    #[allow(clippy::too_many_arguments)] // one per column, as the file's column map gives them
     pub fn decode_columns<'b>(
         &mut self,
         meta: BlockMeta,
+        series: bool,
         ts: Option<&[u8]>,
         source: Option<&[u8]>,
         severity: Option<&[u8]>,
@@ -537,6 +592,8 @@ impl DecodedBlock {
         }
         let n = meta.rows as usize;
         self.meta = meta;
+        self.series = series;
+        self.runs.clear();
         // No block buffer matches: later body and field loads refuse.
         self.body_at = (0, 0, usize::MAX, false);
         self.fields_at = (0, 0);
@@ -548,12 +605,11 @@ impl DecodedBlock {
         self.body.clear();
         let mut cols = Columns::NONE;
         if let Some(b) = ts {
-            tscol::decode(b, n, &mut self.scratch, &mut self.ts)?;
-            if self.ts.first().is_some_and(|&t| t != meta.min_ts)
-                || self.ts.last().is_some_and(|&t| t != meta.max_ts)
-            {
-                return Err(Error::Corrupt("timestamps do not match the index"));
+            match series {
+                true => tscol::decode_runs(b, n, &mut self.scratch, &mut self.ts, &mut self.runs)?,
+                false => tscol::decode(b, n, &mut self.scratch, &mut self.ts)?,
             }
+            self.check_ts()?;
             cols = cols.with(COL_TS);
         }
         if let Some(b) = source {
@@ -576,6 +632,51 @@ impl DecodedBlock {
         }
         self.cols = Some(cols.with(COL_FIELDS));
         Ok(())
+    }
+
+    /// Checks the decoded timestamps against the header: first and last for
+    /// a block in time order; smallest and largest, and the runs, for a
+    /// series-ordered one.
+    fn check_ts(&mut self) -> Result<()> {
+        let meta = self.meta;
+        if !self.series {
+            if self.ts.first().is_some_and(|&t| t != meta.min_ts)
+                || self.ts.last().is_some_and(|&t| t != meta.max_ts)
+            {
+                return Err(Error::Corrupt("timestamps do not match the index"));
+            }
+            return Ok(());
+        }
+        // Runs come from the column (tscol::decode_runs); each starts at
+        // its smallest timestamp and ends at its largest.
+        let mut from = 0usize;
+        let (mut lo, mut hi) = (None::<u64>, None::<u64>);
+        for &end in &self.runs {
+            let (Some(&a), Some(&z)) = (self.ts.get(from), self.ts.get((end as usize).wrapping_sub(1)))
+            else {
+                return Err(Error::Corrupt("timestamp runs"));
+            };
+            lo = Some(lo.map_or(a, |l| l.min(a)));
+            hi = Some(hi.map_or(z, |h| h.max(z)));
+            from = end as usize;
+        }
+        if lo.is_some_and(|t| t != meta.min_ts) || hi.is_some_and(|t| t != meta.max_ts) {
+            return Err(Error::Corrupt("timestamps do not match the index"));
+        }
+        Ok(())
+    }
+
+    /// Whether the last decoded block is series-ordered: its rows are in
+    /// timestamp order only within each of [`DecodedBlock::runs`].
+    pub fn is_series(&self) -> bool {
+        self.series
+    }
+
+    /// Where each run of rows in timestamp order ends (exclusive), for a
+    /// series-ordered block with timestamps decoded; empty otherwise (the
+    /// whole block is one run).
+    pub fn runs(&self) -> &[u32] {
+        &self.runs
     }
 
     /// The word index column of `block` (after a [`DecodedBlock::decode`]
