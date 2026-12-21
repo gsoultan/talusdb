@@ -714,9 +714,7 @@ What exists now (`talus-format/src/fields.rs`, `fuse.rs`,
   both directions), and a filter is a flat node vector, at most
   `MAX_DEPTH` (256) deep, so evaluation never recurses without bound.
 
-Not yet: filters in aggregations (step 7; `Talus::aggregate` refuses a
-query with a filter rather than ignore it), the text query syntax (step
-7), regular expressions, group by fields (step 7), JSON body parsing,
+Not yet: the text query syntax, regular expressions, JSON body parsing,
 per-field index settings, and a block cache (DESIGN 9: the OS page
 cache already holds compressed blocks; a cache of decompressed blocks will
 be measured with the server, where the same queries repeat).
@@ -766,7 +764,37 @@ Built in step 5c (`Talus::aggregate`, `crates/talus/src/agg.rs`):
   The longest piece is searched across all the block's lines at once, and
   only lines containing it are matched, in one pass that walks the
   template and the line together.
-- Not yet: `top N`, percentiles, and group by fields (steps 6 and 7).
+
+Built in step 7:
+
+- **Filters** (8.4.1) inside aggregations: blocks are pruned by the file
+  and block indexes like a scan, then filtered 64 rows at a time, and
+  matching rows are counted in parallel without being ordered. A block
+  the filter matches whole, with no grouping or measure that needs rows,
+  is still counted from its summary.
+- **Group by any field** (`Aggregate::by_field`): one bucket per value in
+  each window, with rows that lack the field in a `Key::Missing` bucket
+  (sorted last). Values are interned once per query; inside a block,
+  dictionary ids map to group slots once, and rows add into a per-block
+  array that is merged into the query table once per group.
+- **Measure a field** (`Aggregate::measure`): sum, min, max and avg of an
+  integer (or bool) field, instead of a number from a message pattern;
+  asking for both is an error. Rows without it, or with a float value, are
+  counted but not measured (`Bucket::measured`).
+- **Top N** (`Aggregate::top`): the N groups with the most rows in each
+  window, ties broken by key.
+- **Text from templates.** A text filter on a templated (cold) block is
+  first checked against the templates: a needle with no digit, whose
+  first and last bytes are not hex letters, cannot overlap a variable
+  (a run of hex digits with at least one digit), so it is in a row's line
+  exactly when it is in the row's template literal text. Each template is
+  checked once; rows of templates that cannot tell (and other needles) are
+  rebuilt as before. Scans use the same path.
+- Only the columns the query needs are decoded: fields by key, and no
+  source or severity column unless filtered or grouped on.
+- Not yet: percentiles, grouping by two fields at once, and reading only
+  the needed columns of a block from disk (today the whole block is read
+  and its checksum verified, which is most of the cost of a group-by).
 
 ### 8.6 Cost and zero allocation
 
@@ -1350,6 +1378,14 @@ inside TalusDB.
 7. Aggregations (count, count by, histogram, top N) and the text query syntax,
    with step 6 filters inside aggregations (counted in parallel, without
    ordering rows).
+   Done in 7: filters inside aggregations, group by any field, measures of
+   a field, top N per window, and text counted from templates in the cold
+   tier (8.5). Raced against ClickHouse 26.12 and VictoriaLogs 1.121
+   (BENCHMARKS.md): counting rows that contain a word takes 30 ms in the
+   cold tier (ClickHouse 113 ms, 3.7x) and 112 ms on recent data (level);
+   grouping by a field trails ClickHouse by 1.2 to 3.5x (whole blocks read
+   for one column) and beats VictoriaLogs by 1.6 to 5.4x. The text query
+   syntax is deferred to its own step.
 8. Extensions (section 13): numeric series, entity index and latest-value
    table, standing queries, then SIEM (hash chain, WORM, encryption) and IoT
    (small mode, file adoption for sync).

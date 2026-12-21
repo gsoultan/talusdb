@@ -41,11 +41,11 @@ joins across tables. Use a general database such as Postgres for those.
 
 Status: early. Writes, crash recovery, time-range scans, retention (by age
 and by disk size), background compaction into zstd files, log templates
-for data older than a day, fast aggregations (counts, histograms, group by
-source or severity, sum / min / max / avg of a number in a message), and
-structured fields with filters and indexes work end to end (build steps 3
-to 6 of [docs/DESIGN.md](docs/DESIGN.md)); filtered aggregations and the
-text query language come next.
+for data older than a day, structured fields with filters and indexes, and
+fast aggregations (counts and histograms, group by source, severity or any
+field, top N, sum / min / max / avg of a field or of a number in a message,
+with any filter, text included) work end to end (build steps 3 to 7 of
+[docs/DESIGN.md](docs/DESIGN.md)); the text query language comes next.
 
 Rows can carry typed fields (`status`, `host`, `trace_id`, ...), stored as
 columns. Filters combine fields, severity, source and text
@@ -60,11 +60,12 @@ VictoriaLogs and RocksDB: TalusDB finds every row of one trace in 2.3 ms
 errors of one host in 5 ms (10.5, 82 and 40 ms), and slow requests in a
 time range in 7.8 ms (10, 45 and 258 ms), with 41% less disk than
 ClickHouse and 22% less than VictoriaLogs (62% and 50% less for data older
-than a day). Full-text substring search is slower than ClickHouse (232
-against 108 ms, every block has matches) and level with VictoriaLogs.
-Aggregations are fastest of the four on every query: a count over 1 M rows
-in 0.1 ms from the file index (ClickHouse 2.9 ms, VictoriaLogs 21 ms) and
-errors by source in 10 ms (40 and 56 ms). Against RocksDB and Pebble
+than a day). Counting rows that contain a word takes 30 ms for data older
+than a day (ClickHouse 113 ms, VictoriaLogs 236 ms) and 112 ms for recent
+data, level with ClickHouse. A count over 1 M rows takes 0.1 ms from the
+file index (ClickHouse 3.0 ms, VictoriaLogs 23 ms) and errors by source
+10 ms (19 and 59 ms). Grouping by a field is where ClickHouse leads: rows
+per host in 37 ms against 13 ms (VictoriaLogs 198 ms). Against RocksDB and Pebble
 without fields: 2 to 8x faster ingest with 1.6 to 3.5x less CPU, 2.4x less
 disk and 1.9 to 4.5x faster time-range scans. Details and caveats in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -110,6 +111,14 @@ for b in agg.buckets() {
 db.aggregate(&Aggregate::count(Query::range(start, end)).window(minute).message("GET /api {*} took {}ms"), &mut agg)?;
 for b in agg.buckets() {
     println!("{} {} requests, avg {:?} ms", b.window, b.count, b.avg());
+}
+
+// The 10 hosts with the most server errors that mention a timeout, with
+// their slowest request.
+let slow = field("status").ge(500) & text("timeout");
+db.aggregate(&Aggregate::count(Query::all().filter(&slow)).by_field("host").measure("latency_ms").top(10), &mut agg)?;
+for b in agg.buckets() {
+    println!("{:?} {} errors, max {} ms", b.key, b.count, b.max);
 }
 ```
 

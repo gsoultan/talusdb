@@ -1,5 +1,5 @@
 """VictoriaLogs side of the aggregation and field races (BENCHMARKS.md,
-steps 5c and 6).
+steps 5c, 6 and 7).
 
 Start VictoriaLogs, load the JSON lines from `talus-race export` (see
 BENCHMARKS.md), then run:
@@ -7,7 +7,8 @@ BENCHMARKS.md), then run:
     python victorialogs.py <data.bin> [url] [label] [export dir]
 
 Prints one JSON line with the four aggregation queries in LogsQL, plus the
-four field queries when <export dir> (with its queries.json) is given; each
+field and group-by-field queries when <export dir> (with its queries.json)
+is given; each
 reports (n, sum) checksums like ../src/main.rs.
 """
 
@@ -81,6 +82,23 @@ if len(sys.argv) > 4:
             "slow": (
                 f"_time:[{rfc3339(P['span_lo'])}, {rfc3339(P['span_hi'])}) status:=200 latency_ms:>1900 {SUM}",
                 total,
+            ),
+            # Group by fields (step 7): (groups, checksum).
+            "by_host": (
+                "* | stats by (host) sum(latency_ms) s",
+                lambda rs: (len(rs), sum(int(float(r["s"])) for r in rs)),
+            ),
+            "top_hosts": (
+                "status:>=500 | stats by (host) count() c | sort by (c desc) limit 10",
+                lambda rs: (len(rs), sum(int(r["c"]) for r in rs)),
+            ),
+            "text_by_status": (
+                f'*{P["text"]}* | stats by (status) sum(latency_ms) s',
+                lambda rs: (len(rs), sum(int(float(r["s"])) for r in rs)),
+            ),
+            "status_per_min": (
+                "* | stats by (_time:1m, status) count() c",
+                lambda rs: (len(rs), sum(int(r["c"]) for r in rs)),
             ),
         }
     )
