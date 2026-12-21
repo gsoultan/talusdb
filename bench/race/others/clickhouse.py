@@ -1,5 +1,5 @@
 """ClickHouse side of the aggregation and field races (BENCHMARKS.md, steps
-5c and 6).
+5c, 6 and 7).
 
 Runs the ClickHouse engine in process with chdb (`pip install chdb`), on a
 MergeTree table ordered by time with ClickHouse's default LZ4 compression.
@@ -7,8 +7,8 @@ MergeTree table ordered by time with ClickHouse's default LZ4 compression.
     python clickhouse.py <export dir> <db dir> [max_threads]
 
 <export dir> comes from `talus-race export <data.bin> <dir> 4`. Prints one
-JSON line with ingest time, disk use, the four aggregation queries and the
-four field queries; each query reports (n, sum) checksums like
+JSON line with ingest time, disk use, the four aggregation queries, the
+field queries and the group-by-field queries; each query reports (n, sum) checksums like
 ../src/main.rs. The field columns get the skip indexes the OpenTelemetry
 ClickHouse exporter uses: a bloom filter on trace_id and a token bloom
 filter on the body.
@@ -81,6 +81,14 @@ QUERIES.update(
         "text_token": f"{FIELD}race.logs WHERE hasToken(body, '{P['text']}')",
         "slow": f"{FIELD}race.logs WHERE ts >= {P['span_lo']} AND ts < {P['span_hi']} "
         "AND status = 200 AND latency_ms > 1900",
+        # Group by fields (step 7): (groups, checksum).
+        "by_host": "SELECT count(), sum(s) FROM (SELECT host, sum(latency_ms) AS s FROM race.logs GROUP BY host)",
+        "top_hosts": "SELECT count(), sum(c) FROM (SELECT host, count() AS c FROM race.logs WHERE status >= 500 "
+        "GROUP BY host ORDER BY c DESC LIMIT 10)",
+        "text_by_status": "SELECT count(), sum(s) FROM (SELECT status, sum(latency_ms) AS s FROM race.logs "
+        f"WHERE position(body, '{P['text']}') > 0 GROUP BY status)",
+        "status_per_min": f"SELECT count(), sum(c) FROM (SELECT intDiv(ts, {60 * SEC}) AS w, status, count() AS c "
+        "FROM race.logs GROUP BY w, status)",
     }
 )
 

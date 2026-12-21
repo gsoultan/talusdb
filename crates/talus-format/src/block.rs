@@ -49,6 +49,8 @@ pub struct Columns(u8);
 impl Columns {
     /// Every column.
     pub const ALL: Columns = Columns(0xff);
+    /// No column (only the row count); add some with [`Columns::with`].
+    pub const NONE: Columns = Columns(0);
     /// Timestamps only.
     pub const TS: Columns = Columns(1 << COL_TS);
     /// Everything but bodies; load those later with
@@ -557,6 +559,36 @@ impl DecodedBlock {
         }
         let col = block.get(at..at + len).ok_or(Error::Corrupt("body column"))?;
         self.templates.matches(col, self.meta.rows as usize, codecs, pat, f)
+    }
+
+    /// For a templated block (see [`DecodedBlock::is_templated`]) after a
+    /// [`DecodedBlock::decode`] of the same `block`: prepares a text
+    /// search that looks at templates first (see
+    /// [`TemplateDecoder::text_rows`]). Returns `false`, doing nothing, for
+    /// other blocks.
+    pub fn text_prepare(&mut self, block: &[u8], codecs: &mut Codecs) -> Result<bool> {
+        let (at, len, total, templated) = self.body_at;
+        if !templated {
+            return Ok(false);
+        }
+        if block.len() != total || self.cols.is_none() {
+            return Err(Error::Corrupt("not the decoded block"));
+        }
+        let col = block.get(at..at + len).ok_or(Error::Corrupt("body column"))?;
+        self.templates.text_prepare(col, self.meta.rows as usize, codecs)?;
+        Ok(true)
+    }
+
+    /// After [`DecodedBlock::text_prepare`]: the rows of `cand` that surely
+    /// contain `needle` (`hits`) and those to rebuild to tell (`unsure`).
+    pub fn text_rows(
+        &mut self,
+        needle: &[u8],
+        cand: &[u64],
+        hits: &mut Vec<u64>,
+        unsure: &mut Vec<u64>,
+    ) -> Result<()> {
+        self.templates.text_rows(needle, cand, hits, unsure)
     }
 
     /// Field columns (empty unless decoded with [`COL_FIELDS`]).
