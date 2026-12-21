@@ -16,6 +16,8 @@ use talus_format::fields::{
     self, BlockIndex, DecodedFields, FieldCol, KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_STR, RawIter, Value,
 };
 use talus_format::fuse::HashSet;
+use talus_format::textindex::{self, WordIndexReader};
+use talus_format::{Codecs, DecodedBlock};
 
 use crate::error::{Error, Result};
 
@@ -175,6 +177,11 @@ impl Filter {
     /// Whether the filter has field conditions.
     pub(crate) fn has_fields(&self) -> bool {
         self.fields
+    }
+
+    /// Whether the filter reads the source or severity of rows.
+    pub(crate) fn has_meta(&self) -> bool {
+        self.nodes.iter().any(|n| matches!(n, Node::Severity { .. } | Node::Source { .. }))
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -491,8 +498,16 @@ pub(crate) struct Program {
     /// Per node: index into `finders` for text nodes.
     finder_of: Vec<u32>,
     finders: Vec<(Vec<u8>, Finder<'static>)>,
+    /// Text nodes of the prepared filter (the first entries of `finders`).
+    texts: usize,
     pool: Vec<Vec<u64>>,
     dict_hits: Vec<u64>,
+    /// Per text node: rows of the current templated block that contain
+    /// its needle, and rows to rebuild to tell ([`Program::texts_templated`]).
+    text_hits: Vec<Vec<u64>>,
+    unsure: Vec<Vec<u64>>,
+    any_unsure: Vec<u64>,
+    words: WordIndexReader,
 }
 
 impl fmt::Debug for Program {
@@ -529,10 +544,94 @@ impl Program {
                 k += 1;
             }
         }
+        self.texts = k;
         while self.pool.len() < f.depth + 2 {
             self.pool.push(Vec::new());
         }
+        while self.text_hits.len() < k {
+            self.text_hits.push(Vec::new());
+            self.unsure.push(Vec::new());
+        }
         Ok(())
+    }
+
+    /// Whether every text condition can be answered from a word index
+    /// ([`talus_format::textindex::answers`]).
+    pub fn texts_from_words(&self) -> bool {
+        self.texts > 0 && self.finders.iter().take(self.texts).all(|(n, _)| textindex::answers(n))
+    }
+
+    /// Finds, for each text condition, the rows of a block with `rows` rows
+    /// whose line contains its needle, from the block's word index column
+    /// `col`, without reading a line. Call only if
+    /// [`Program::texts_from_words`]; then evaluate with
+    /// [`BlockRows::texts`] set.
+    pub fn texts_indexed(&mut self, col: &[u8], rows: usize, codecs: &mut Codecs) -> Result<()> {
+        let Program { finders, texts, text_hits, words, .. } = self;
+        let outs = text_hits.get_mut(..*texts).ok_or(Error::Corrupt("text conditions"))?;
+        let f: &[(Vec<u8>, Finder<'static>)] = finders;
+        words.rows_containing(
+            col,
+            rows,
+            codecs,
+            |k, w| f.get(k).is_some_and(|(_, fd)| fd.find(w).is_some()),
+            outs,
+        )?;
+        Ok(())
+    }
+
+    /// For a templated block after `block.decode(buf, ..)`: finds, for each
+    /// text condition, the rows of `cand` whose line contains its needle,
+    /// from the templates first, rebuilding only the rows the templates
+    /// cannot tell (see [`talus_format::template::TemplateDecoder::text_rows`]).
+    /// Then evaluate with [`BlockRows::texts`] set. Returns `false`, doing
+    /// nothing, for blocks that are not templated.
+    pub fn texts_templated(
+        &mut self,
+        block: &mut DecodedBlock,
+        buf: &[u8],
+        cand: &[u64],
+        codecs: &mut Codecs,
+    ) -> Result<bool> {
+        if !block.text_prepare(buf, codecs)? {
+            return Ok(false);
+        }
+        let Program { finders, texts, text_hits, unsure, any_unsure, .. } = self;
+        any_unsure.clear();
+        any_unsure.resize(cand.len(), 0);
+        for ((needle, _), (hits, uns)) in
+            finders.iter().zip(text_hits.iter_mut().zip(unsure.iter_mut())).take(*texts)
+        {
+            block.text_rows(needle, cand, hits, uns)?;
+            for (a, u) in any_unsure.iter_mut().zip(uns.iter()) {
+                *a |= u;
+            }
+        }
+        if any_unsure.iter().all(|&w| w == 0) {
+            return Ok(true);
+        }
+        let au: &[u64] = any_unsure;
+        block.decode_bodies_where(buf, |i| au.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1), codecs)?;
+        let Some((body, offs)) = block.body_buffer() else { return Err(Error::Corrupt("bodies")) };
+        for ((_, fd), (hits, uns)) in finders.iter().zip(text_hits.iter_mut().zip(unsure.iter())).take(*texts)
+        {
+            for (w, &word) in uns.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let j = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let r = w * 64 + j;
+                    let a = offs.get(r).copied().unwrap_or(0) as usize;
+                    let b = offs.get(r + 1).copied().unwrap_or(0) as usize;
+                    if fd.find(body.get(a..b).unwrap_or_default()).is_some()
+                        && let Some(h) = hits.get_mut(w)
+                    {
+                        *h |= 1 << j;
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Binds field keys and source names of `f` to `r`'s ids, into `out`
@@ -749,8 +848,8 @@ impl Program {
         exact: bool,
         out: &mut Vec<u64>,
     ) -> Result<()> {
-        let Program { pool, finders, finder_of, dict_hits } = self;
-        let mut ctx = Eval { f, rows, finders, finder_of, bound, dict_hits, exact };
+        let Program { pool, finders, finder_of, dict_hits, text_hits, .. } = self;
+        let mut ctx = Eval { f, rows, finders, finder_of, bound, dict_hits, exact, text_hits };
         let words = cand.len();
         for p in pool.iter_mut() {
             p.clear();
@@ -800,7 +899,7 @@ impl Program {
 }
 
 /// Values of `key` in raw fields, the last one of each kind.
-fn last_per_kind<'a>(raw: &'a [u8], key: &'a [u8]) -> impl Iterator<Item = Value<'a>> + 'a {
+pub(crate) fn last_per_kind<'a>(raw: &'a [u8], key: &'a [u8]) -> impl Iterator<Item = Value<'a>> + 'a {
     let mut last: [Option<Value<'a>>; 4] = [None; 4];
     for (k, v) in RawIter::new(raw) {
         if k == key
@@ -860,6 +959,9 @@ pub(crate) struct BlockRows<'a> {
     pub fields: &'a DecodedFields,
     /// Bodies back to back and `n + 1` offsets, if decoded.
     pub bodies: Option<(&'a [u8], &'a [u64])>,
+    /// Text conditions read the rows found by
+    /// [`Program::texts_templated`] instead of `bodies`.
+    pub texts: bool,
 }
 
 struct Eval<'a, 'b> {
@@ -870,6 +972,7 @@ struct Eval<'a, 'b> {
     bound: &'a [u32],
     dict_hits: &'a mut Vec<u64>,
     exact: bool,
+    text_hits: &'a [Vec<u64>],
 }
 
 /// Sets bit `j` of `out` for each `j` where `pred(vals[j])` (for `j < n`).
@@ -877,9 +980,15 @@ struct Eval<'a, 'b> {
 fn mask_vals(out: &mut [u64], vals: &[u64], pred: impl Fn(u64) -> bool) {
     let (chunks, rest) = vals.as_chunks::<64>();
     for (w, c) in out.iter_mut().zip(chunks) {
+        // Eight results as bytes of 0 or 1, gathered into eight bits by
+        // one multiply: the compiler vectorizes the compares.
         let mut m = 0u64;
-        for (j, &v) in c.iter().enumerate() {
-            m |= u64::from(pred(v)) << j;
+        for (k, c8) in c.as_chunks::<8>().0.iter().enumerate() {
+            let mut b = [0u8; 8];
+            for (x, &v) in b.iter_mut().zip(c8) {
+                *x = u8::from(pred(v));
+            }
+            m |= (u64::from_le_bytes(b).wrapping_mul(0x0102_0408_1020_4080) >> 56) << (k * 8);
         }
         *w = m;
     }
@@ -996,7 +1105,27 @@ impl Eval<'_, '_> {
                     let Some(c) = rows.fields.column(id, k) else { continue };
                     tmp.fill(0);
                     match (lit, k) {
-                        (Lit::Int(l), KIND_INT) => mask_vals(tmp, &c.nums, |v| cmp_i(op, v as i64, l)),
+                        (Lit::Int(l), KIND_INT)
+                            if !c.int_values.is_empty() && c.codes.len() == c.nums.len() =>
+                        {
+                            // Ids into a short sorted list of values: the
+                            // values that match are a run of ids, found
+                            // once; each row compares its id to the run.
+                            let vals = &c.int_values;
+                            let lo = vals.iter().position(|&v| cmp_i(op, v as i64, l)).unwrap_or(vals.len());
+                            let hi =
+                                lo + vals.iter().skip(lo).take_while(|&&v| cmp_i(op, v as i64, l)).count();
+                            let (lo, hi) = (lo as u64, hi as u64);
+                            mask_vals(tmp, &c.codes, |id| id.wrapping_sub(lo) < hi - lo)
+                        }
+                        // One loop per operator, so each compiles to plain compares.
+                        (Lit::Int(l), KIND_INT) => match op {
+                            Op::Eq => mask_vals(tmp, &c.nums, |v| v as i64 == l),
+                            Op::Lt => mask_vals(tmp, &c.nums, |v| (v as i64) < l),
+                            Op::Le => mask_vals(tmp, &c.nums, |v| v as i64 <= l),
+                            Op::Gt => mask_vals(tmp, &c.nums, |v| v as i64 > l),
+                            Op::Ge => mask_vals(tmp, &c.nums, |v| v as i64 >= l),
+                        },
                         (Lit::Int(l), _) => {
                             mask_vals(tmp, &c.nums, |v| cmp_f(op, f64::from_bits(v), l as f64))
                         }
@@ -1025,6 +1154,14 @@ impl Eval<'_, '_> {
                 }
                 out.fill(0);
                 let k = self.finder_of.get(i as usize).copied().unwrap_or(UNBOUND);
+                if self.rows.texts {
+                    if let Some(h) = self.text_hits.get(k as usize) {
+                        for (o, x) in out.iter_mut().zip(h) {
+                            *o = *x;
+                        }
+                    }
+                    return Ok(());
+                }
                 let (Some((needle, fd)), Some((buf, offs))) =
                     (self.finders.get(k as usize), self.rows.bodies)
                 else {
@@ -1139,9 +1276,13 @@ fn text_mask(
     let end = offs.get(n).copied().unwrap_or(0) as usize;
     let hay = buf.get(..end).unwrap_or_default();
     let mut at = 0usize;
+    let mut r = 0usize;
     while let Some(p) = hay.get(at..).and_then(|h| fd.find(h)).map(|p| p + at) {
         // The row holding byte p: the last row starting at or before it.
-        let r = offs.partition_point(|&o| o as usize <= p).saturating_sub(1);
+        // Matches come in order, so walk on from the last one.
+        while offs.get(r + 1).is_some_and(|&o| o as usize <= p) {
+            r += 1;
+        }
         let row_end = offs.get(r + 1).copied().unwrap_or(0) as usize;
         if p + nlen > row_end {
             // The match runs into the next line: look again one byte on.

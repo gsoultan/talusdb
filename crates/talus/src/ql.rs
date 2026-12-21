@@ -95,7 +95,7 @@ pub struct TextAggregate {
     /// Bucket width in nanoseconds; 0 for one bucket.
     pub window: u64,
     /// Grouping inside each window.
-    pub group: GroupBy,
+    pub group: GroupBy<'static>,
     /// Lowest severity counted (from a top-level `level >= x`).
     pub min_severity: u8,
     /// Message pattern, from `| match "..."`.
@@ -158,6 +158,8 @@ impl TextQuery {
             window: a.window,
             group: a.group,
             message: a.message.as_deref(),
+            measure: None,
+            top: 0,
         })
     }
 }
@@ -463,7 +465,7 @@ struct Stages {
     sort: Option<bool>,
     limit: Option<u64>,
     fields: Option<(Vec<String>, bool)>,
-    agg: Option<(u64, GroupBy)>,
+    agg: Option<(u64, GroupBy<'static>)>,
     message: Option<String>,
     scan_at: Option<usize>,
     agg_at: Option<usize>,

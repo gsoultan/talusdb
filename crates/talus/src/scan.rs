@@ -392,7 +392,7 @@ fn prev_set(bits: &[u64], from: usize) -> Option<usize> {
 }
 
 /// Sets `bits` to rows `lo..hi` of a block of `n` rows.
-fn range_bits(bits: &mut Vec<u64>, n: usize, lo: usize, hi: usize) {
+pub(crate) fn range_bits(bits: &mut Vec<u64>, n: usize, lo: usize, hi: usize) {
     bits.clear();
     bits.resize(n.div_ceil(64), 0);
     for (w, word) in bits.iter_mut().enumerate() {
@@ -470,7 +470,7 @@ struct Shared<'a> {
 
 /// Whether bit `i` of `sel` is set.
 #[inline]
-fn bit(sel: &[u64], i: usize) -> bool {
+pub(crate) fn bit(sel: &[u64], i: usize) -> bool {
     sel.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1)
 }
 
@@ -518,7 +518,7 @@ impl Work {
                 *word = m;
             }
         }
-        let mut bodies = false;
+        let (mut bodies, mut texts) = (false, false);
         if let Some(f) = q.filter {
             if f.has_text() {
                 // Everything but text first, to read only bodies that matter.
@@ -528,6 +528,7 @@ impl Work {
                     severities: self.block.severities(),
                     fields: self.block.fields(),
                     bodies: None,
+                    texts: false,
                 };
                 prog.eval_block(f, l.bound, &rows, &self.sel, false, tmp)?;
                 self.sel.clear();
@@ -535,16 +536,23 @@ impl Work {
                 if next_set(&self.sel, 0).is_none() {
                     return Ok(false);
                 }
-                let sel = &self.sel;
-                self.block.decode_bodies_where(&self.buf, |i| bit(sel, i), codecs)?;
-                bodies = true;
+                // Templated blocks: from the templates first, rebuilding
+                // only the rows they cannot tell.
+                if prog.texts_templated(&mut self.block, &self.buf, &self.sel, codecs)? {
+                    texts = true;
+                } else {
+                    let sel = &self.sel;
+                    self.block.decode_bodies_where(&self.buf, |i| bit(sel, i), codecs)?;
+                    bodies = true;
+                }
             }
             let rows = BlockRows {
                 n,
                 sources: self.block.sources(),
                 severities: self.block.severities(),
                 fields: self.block.fields(),
-                bodies: self.block.body_buffer(),
+                bodies: if bodies { self.block.body_buffer() } else { None },
+                texts,
             };
             prog.eval_block(f, l.bound, &rows, &self.sel, true, tmp)?;
             self.sel.clear();
