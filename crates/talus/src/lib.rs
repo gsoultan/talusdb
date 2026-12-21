@@ -43,14 +43,20 @@ mod compact;
 mod datafile;
 mod db;
 mod error;
+mod filter;
 mod manifest;
 mod scan;
 
 pub use agg::{AggStats, Aggregate, Aggregator, Bucket, GroupBy, Key, MAX_BUCKETS};
-pub use batch::{MAX_BODY, MAX_SOURCE, WriteBatch};
+pub use batch::{MAX_BODY, MAX_FIELDS_BYTES, MAX_SOURCE, WriteBatch};
 pub use db::{DropStats, Options, Stats, Talus};
 pub use error::{Error, Result};
-pub use scan::{Query, Row, ScanStats, Scanner};
+pub use filter::{
+    FieldRef, Filter, MAX_DEPTH, field, severity_at_least, severity_at_most, severity_is, source_in,
+    source_is, text,
+};
+pub use scan::{FieldIter, Fields, Query, Row, ScanStats, Scanner};
 pub use talus_env::{Env, Faults, RealEnv, SimEnv};
 pub use talus_format::Codec;
+pub use talus_format::fields::Value;
 pub use talus_wal::{Durability, Options as WalOptions};

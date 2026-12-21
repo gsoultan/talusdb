@@ -10,6 +10,22 @@ pub fn put_u64(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
+/// Writes `v` as a varint into `buf` and returns its length.
+#[inline]
+pub fn put_array(buf: &mut [u8; 10], mut v: u64) -> usize {
+    let mut n = 0;
+    for b in buf.iter_mut() {
+        n += 1;
+        if v < 0x80 {
+            *b = v as u8;
+            break;
+        }
+        *b = (v as u8) | 0x80;
+        v >>= 7;
+    }
+    n
+}
+
 /// Number of bytes [`put_u64`] writes for `v`.
 #[inline]
 pub fn len_u64(v: u64) -> usize {

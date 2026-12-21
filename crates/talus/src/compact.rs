@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use talus_env::{Env, File};
 use talus_format::block::Columns;
-use talus_format::{BlockBuilder, Codec, Codecs, DecodedBlock, FileMeta, FileTables, FileWriter};
+use talus_format::{BlockBuilder, Codecs, DecodedBlock, FileMeta, FileTables, FileWriter};
 
 use crate::arena::SourceDict;
-use crate::datafile::DataFile;
+use crate::datafile::{self, DataFile, WriteOpts};
 use crate::db::FileInfo;
 use crate::error::{Error, Result};
 
@@ -127,6 +127,8 @@ struct Input {
     pos: usize,
     /// File-local source id -> output id.
     remap: Vec<u32>,
+    /// File-local field key id -> output id.
+    keys: Vec<u32>,
 }
 
 /// Reusable buffers for compaction.
@@ -135,6 +137,8 @@ pub(crate) struct CompactScratch {
     inputs: Vec<Input>,
     heap: BinaryHeap<Reverse<(u64, usize)>>,
     dict: SourceDict,
+    keys: SourceDict,
+    id_keys: Vec<u32>,
     builder: BlockBuilder,
     block: Vec<u8>,
     pub write_buf: Vec<u8>,
@@ -163,14 +167,19 @@ impl Input {
 pub(crate) fn merge<E: Env, W: Write>(
     files: &[Arc<DataFile<E>>],
     w: W,
-    codec: Codec,
+    o: WriteOpts<'_>,
     templates: bool,
-    block_rows: usize,
     file_seq: u64,
     scratch: &mut CompactScratch,
 ) -> Result<FileMeta> {
-    let CompactScratch { inputs, heap, dict, builder, block, codecs, .. } = scratch;
+    let (codec, block_rows) = (o.codec, o.block_rows);
+    let CompactScratch { inputs, heap, dict, keys, id_keys, builder, block, codecs, .. } = scratch;
+    builder.reset();
     builder.set_templates(templates);
+    builder.set_tokens(o.tokens);
+    builder.set_id_keys(&[]);
+    id_keys.clear();
+    keys.clear();
     dict.clear();
     heap.clear();
     while inputs.len() < files.len() {
@@ -182,6 +191,8 @@ pub(crate) fn merge<E: Env, W: Write>(
         inp.block = DecodedBlock::new();
         inp.remap.clear();
         inp.remap.resize(file.source_ids(), UNSET);
+        inp.keys.clear();
+        inp.keys.resize(file.fields.ids(), UNSET);
         if let Some(ts) = inp.settle(file, codecs)? {
             heap.push(Reverse((ts, i)));
         }
@@ -200,10 +211,18 @@ pub(crate) fn merge<E: Env, W: Write>(
                 *slot = dict.intern(file.source_name(r.source))?;
             }
             builder.push(r.ts, *slot, r.severity, r.body)?;
+            for col in inp.block.fields().columns() {
+                let Some(v) = col.get(inp.pos) else { continue };
+                let k = inp.keys.get_mut(col.key as usize).ok_or(Error::Corrupt("field key id"))?;
+                if *k == UNSET {
+                    *k = datafile::intern_key(keys, id_keys, builder, o.id_fields, file.fields.get(col.key))?;
+                }
+                builder.field(*k, v)?;
+            }
             if builder.rows() >= block_rows || builder.body_bytes() >= (1 << 20) {
                 block.clear();
                 builder.finish(codec, codecs, block)?;
-                fw.add_block_with(block, builder.summary())?;
+                fw.add_built(block, builder)?;
             }
             inp.pos += 1;
             match inp.settle(file, codecs)? {
@@ -219,7 +238,7 @@ pub(crate) fn merge<E: Env, W: Write>(
     if builder.rows() > 0 {
         block.clear();
         builder.finish(codec, codecs, block)?;
-        fw.add_block_with(block, builder.summary())?;
+        fw.add_built(block, builder)?;
     }
     // Free decoded blocks of big inputs; keep the small buffers.
     for inp in inputs.iter_mut() {
@@ -227,7 +246,9 @@ pub(crate) fn merge<E: Env, W: Write>(
     }
     let sources: Vec<(u32, &[u8])> =
         (0..dict.len() as u32).map(|id| (id, dict.get(id).unwrap_or_default())).collect();
-    let tables = FileTables { file_seq, sources: &sources, ..FileTables::default() };
+    let fields: Vec<(u32, &[u8])> =
+        (0..keys.len() as u32).map(|id| (id, keys.get(id).unwrap_or_default())).collect();
+    let tables = FileTables { file_seq, sources: &sources, fields: &fields, ..FileTables::default() };
     let (_, meta) = fw.finish_with(&tables)?;
     Ok(meta)
 }

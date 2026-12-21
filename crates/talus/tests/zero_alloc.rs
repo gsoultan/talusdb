@@ -1,7 +1,9 @@
 #![allow(missing_docs, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 //! Steady-state writes and repeated scans allocate nothing (DESIGN.md 10).
 
-use talus::{Aggregate, Durability, Options, Query, RealEnv, Talus, WriteBatch};
+use talus::{
+    Aggregate, Durability, Options, Query, RealEnv, Talus, WriteBatch, field, severity_at_least, text,
+};
 use talus_testkit::{CountingAllocator, LogGen};
 
 #[global_allocator]
@@ -18,6 +20,7 @@ fn writes_and_scans_do_not_allocate() {
     let mut g = LogGen::new(1, 20);
     let mut body = Vec::new();
     let mut src = Vec::new();
+    let mut id = Vec::new();
     let mut b = WriteBatch::with_capacity(64 << 10);
     let mut write = |db: &Talus, batches: usize, d: Durability| {
         for _ in 0..batches {
@@ -28,6 +31,13 @@ fn writes_and_scans_do_not_allocate() {
                 src.extend_from_slice(b"service-");
                 src.push(b'a' + r.source as u8);
                 b.push(r.ts, &src, r.severity, &body).unwrap();
+                // Fields: an integer, a low-cardinality string, a unique id.
+                b.field("status", 200 + i64::from(r.severity) * 50).unwrap();
+                b.field("host", &src[..]).unwrap();
+                id.clear();
+                id.extend_from_slice(b"trace-");
+                id.extend_from_slice(&r.ts.to_le_bytes()[..6]);
+                b.field("trace_id", &id[..]).unwrap();
             }
             db.write_with(&b, d).unwrap();
         }
@@ -59,6 +69,7 @@ fn writes_and_scans_do_not_allocate() {
     });
     assert!(st.rows > 50_000 && st.memory_rows > 0, "{st:?}");
     assert_eq!(allocs, 0, "repeated scan allocated");
+    filtered_scans_do_not_allocate(&db, &mut s);
     drop(db);
 
     // Compacted files store bodies as templates; rebuilding lines while
@@ -77,6 +88,7 @@ fn writes_and_scans_do_not_allocate() {
     let (st, allocs) = ALLOC.count(|| db.scan(&q, &mut s, |_| true).unwrap());
     assert!(st.rows > 50_000, "{st:?}");
     assert_eq!(allocs, 0, "repeated scan of compacted files allocated");
+    filtered_scans_do_not_allocate(&db, &mut s);
 
     // Repeated aggregations reuse their tables and buffers.
     let mut a = db.aggregator();
@@ -97,4 +109,34 @@ fn writes_and_scans_do_not_allocate() {
     }
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Filtered scans, oldest and newest first, reuse the scanner's buffers once
+/// they have run once.
+fn filtered_scans_do_not_allocate(db: &Talus, s: &mut talus::Scanner<RealEnv>) {
+    let filters = [
+        field("status").ge(400),
+        field("host").eq("service-c") & !text("health"),
+        text("timeout") | severity_at_least(6),
+        field("trace_id").eq("trace-nothere"),
+        field("host").starts_with("service") & field("status").between(200, 300),
+    ];
+    for f in &filters {
+        let sel = ["status"];
+        for q in [
+            Query::all().filter(f),
+            Query::all().filter(f).newest_first().limit(500),
+            Query::all().filter(f).select(&sel).without_body(),
+        ] {
+            db.scan(&q, s, |_| true).unwrap();
+            let (st, allocs) = ALLOC.count(|| {
+                db.scan(&q, s, |r| {
+                    let _ = r.fields.get("status");
+                    true
+                })
+                .unwrap()
+            });
+            assert_eq!(allocs, 0, "repeated filtered scan {f:?} allocated ({st:?})");
+        }
+    }
 }

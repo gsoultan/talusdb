@@ -119,6 +119,10 @@ pub(crate) struct Arena {
     sev: Vec<u8>,
     ends: Vec<u32>,
     body: Vec<u8>,
+    /// Raw fields of each row (see `talus_format::fields`), and where each
+    /// row's fields end.
+    fends: Vec<u32>,
+    fields: Vec<u8>,
     dict: SourceDict,
     cap_rows: usize,
     cap_bytes: usize,
@@ -137,6 +141,7 @@ pub(crate) struct ArenaRow<'a> {
     pub source: u32,
     pub severity: u8,
     pub body: &'a [u8],
+    pub fields: &'a [u8],
 }
 
 impl Arena {
@@ -147,6 +152,8 @@ impl Arena {
             sev: Vec::with_capacity(cap_rows),
             ends: Vec::with_capacity(cap_rows),
             body: Vec::with_capacity(cap_bytes),
+            fends: Vec::with_capacity(cap_rows),
+            fields: Vec::new(),
             dict: SourceDict::default(),
             cap_rows,
             cap_bytes,
@@ -167,7 +174,8 @@ impl Arena {
 
     /// True if `rows` more rows with `body` more bytes fit.
     pub fn fits(&self, rows: usize, body: u64) -> bool {
-        self.ts.len() + rows <= self.cap_rows && self.body.len() as u64 + body <= self.cap_bytes as u64
+        self.ts.len() + rows <= self.cap_rows
+            && (self.body.len() + self.fields.len()) as u64 + body <= self.cap_bytes as u64
     }
 
     /// True if an empty buffer of this size could hold the batch.
@@ -190,11 +198,14 @@ impl Arena {
     /// Appends the rows of an encoded batch stored in the log at `at`..`end`.
     /// The caller checked [`Arena::fits`].
     pub fn insert(&mut self, batch_bytes: &[u8], at: Lsn, end: Lsn) -> Result<()> {
-        let Self { ts, src, sev, ends, body, dict, min_ts, max_ts, .. } = self;
+        let Self { ts, src, sev, ends, body, fends, fields, dict, min_ts, max_ts, .. } = self;
         batch::for_each_row(batch_bytes, |r| {
             let id = dict.intern(r.source)?;
             body.extend_from_slice(r.body);
             let e = u32::try_from(body.len()).map_err(|_| Error::TooLarge("buffer bytes"))?;
+            fields.extend_from_slice(r.fields);
+            let fe = u32::try_from(fields.len()).map_err(|_| Error::TooLarge("buffer bytes"))?;
+            fends.push(fe);
             ts.push(r.ts);
             src.push(id);
             sev.push(r.severity);
@@ -219,11 +230,14 @@ impl Arena {
     pub fn row(&self, i: usize) -> Option<ArenaRow<'_>> {
         let end = *self.ends.get(i)? as usize;
         let start = if i == 0 { 0 } else { *self.ends.get(i - 1)? as usize };
+        let fend = *self.fends.get(i)? as usize;
+        let fstart = if i == 0 { 0 } else { *self.fends.get(i - 1)? as usize };
         Some(ArenaRow {
             ts: *self.ts.get(i)?,
             source: *self.src.get(i)?,
             severity: *self.sev.get(i)?,
             body: self.body.get(start..end)?,
+            fields: self.fields.get(fstart..fend)?,
         })
     }
 
@@ -234,6 +248,8 @@ impl Arena {
         self.sev.clear();
         self.ends.clear();
         self.body.clear();
+        self.fends.clear();
+        self.fields.clear();
         self.dict.clear();
         self.first = None;
         self.end = Lsn::default();

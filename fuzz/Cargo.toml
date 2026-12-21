@@ -48,3 +48,17 @@ path = "fuzz_targets/pattern_match.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fields_decode"
+path = "fuzz_targets/fields_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fields_round_trip"
+path = "fuzz_targets/fields_round_trip.rs"
+test = false
+doc = false
+bench = false
