@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+talus = { path = "../crates/talus" }
 talus-format = { path = "../crates/talus-format" }
 
 # Kept out of the main workspace: needs nightly and cargo-fuzz.
@@ -59,6 +60,13 @@ bench = false
 [[bin]]
 name = "fields_round_trip"
 path = "fuzz_targets/fields_round_trip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "query_parse"
+path = "fuzz_targets/query_parse.rs"
 test = false
 doc = false
 bench = false
