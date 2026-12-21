@@ -792,9 +792,40 @@ Built in step 7:
   rebuilt as before. Scans use the same path.
 - Only the columns the query needs are decoded: fields by key, and no
   source or severity column unless filtered or grouped on.
-- Not yet: percentiles, grouping by two fields at once, and reading only
-  the needed columns of a block from disk (today the whole block is read
-  and its checksum verified, which is most of the cost of a group-by).
+- Not yet: percentiles and grouping by two fields at once.
+
+### 8.5.1 Column maps: reading only the columns a query uses
+
+A block keeps all its columns together (timestamps, sources, severities,
+log lines, fields), which suits returning rows. An aggregation over one or
+two fields used to read the whole block (about 250 KB) and check its
+CRC32C to use a few KB of it. Data files now carry a **column map**: for
+each block, where every column lies in it, with its own CRC32C, and each
+field column inside the field column separately (format in
+`talus-format/src/colmap.rs`).
+
+- Aggregations that do not read log lines fetch only the columns they
+  need, with one positioned read per run of nearby columns, and check each
+  against its own checksum. Group by `host` with a sum of `latency_ms`
+  reads 22 KB of a 250 to 320 KB block. Queries that read log lines (text
+  filters, message patterns) still read whole blocks.
+- The map sits between the last block and the fields section, flagged in
+  the footer; its last 8 bytes give its length. Readers that do not know
+  it never read those bytes (blocks are found from the index), so files
+  stay readable by older versions, and older files are read whole as
+  before. It adds about 0.04% to a file and is kept in memory per open
+  file (about 120 bytes per block).
+- Dictionaries of string fields are written in byte order, so blocks with
+  the same set of values (the 200 hosts of every block in the race) have
+  the same entries; a group-by maps the entries to groups once and reuses
+  that for every following block with equal entries.
+- Integer columns stored as ids into a short list (`status`) keep the ids
+  after decoding: grouping takes a group per id, and a comparison
+  (`status >= 500`) is decided once per listed value, then looked up by id.
+- Bit-unpacking is specialized per width (values of up to 16 bits come out
+  eight at a time from one 128-bit load), and rows whose group and
+  measured number are both present add to per-group counters without
+  per-row branches.
 
 ### 8.6 Cost and zero allocation
 

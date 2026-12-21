@@ -64,7 +64,8 @@ impl Columns {
         Columns(self.0 | (1 << col))
     }
 
-    fn has(self, col: u8) -> bool {
+    /// Whether the set holds column id `col`.
+    pub fn has(self, col: u8) -> bool {
         col < 8 && self.0 & (1 << col) != 0
     }
 }
@@ -363,6 +364,25 @@ fn parts(block: &[u8]) -> Result<Parts<'_>> {
     Ok(p)
 }
 
+/// Calls `f(id, offset, bytes)` for each column of an encoded block, in
+/// block order, without verifying its checksum (see [`crate::colmap`]).
+pub fn for_each_column(block: &[u8], mut f: impl FnMut(u8, usize, &[u8])) -> Result<()> {
+    let data = block.get(..block.len().saturating_sub(4)).ok_or(Error::Corrupt("block too short"))?;
+    read_meta(data)?;
+    let mut c = Cursor::new(data.get(HEADER_LEN - 1..).ok_or(Error::Corrupt("block header"))?);
+    let ncols = c.u8()?;
+    for _ in 0..ncols {
+        let id = c.u8()?;
+        let len = c.u32()? as usize;
+        let at = data.len() - c.remaining().len();
+        f(id, at, c.bytes(len)?);
+    }
+    if !c.is_empty() {
+        return Err(Error::Corrupt("trailing bytes in block"));
+    }
+    Ok(())
+}
+
 /// Index of the first row with timestamp `>= target` (or the row count).
 /// Decodes only frame heads and one frame of the timestamp column.
 pub fn seek(block: &[u8], target: u64, scratch: &mut TsScratch) -> Result<usize> {
@@ -454,6 +474,66 @@ impl DecodedBlock {
             self.offs.push(off);
         }
         self.cols = Some(cols);
+        Ok(())
+    }
+
+    /// Decodes a block from columns read on their own (see
+    /// [`crate::colmap`]), each already checked against its checksum:
+    /// timestamps, sources and severities if given, and field columns in
+    /// block order. `meta` comes from the file index. Bodies cannot be
+    /// loaded afterwards; decode the whole block for those.
+    pub fn decode_columns<'b>(
+        &mut self,
+        meta: BlockMeta,
+        ts: Option<&[u8]>,
+        source: Option<&[u8]>,
+        severity: Option<&[u8]>,
+        fields: impl Iterator<Item = &'b [u8]>,
+        codecs: &mut Codecs,
+    ) -> Result<()> {
+        self.cols = None;
+        if meta.rows as usize > MAX_ROWS {
+            return Err(Error::Corrupt("row count above limit"));
+        }
+        let n = meta.rows as usize;
+        self.meta = meta;
+        // No block buffer matches: later body and field loads refuse.
+        self.body_at = (0, 0, usize::MAX, false);
+        self.fields_at = (0, 0);
+        self.ts.clear();
+        self.source.clear();
+        self.severity.clear();
+        self.offs.clear();
+        self.body.clear();
+        let mut cols = Columns::NONE;
+        if let Some(b) = ts {
+            tscol::decode(b, n, &mut self.scratch, &mut self.ts)?;
+            if self.ts.first().is_some_and(|&t| t != meta.min_ts)
+                || self.ts.last().is_some_and(|&t| t != meta.max_ts)
+            {
+                return Err(Error::Corrupt("timestamps do not match the index"));
+            }
+            cols = cols.with(COL_TS);
+        }
+        if let Some(b) = source {
+            intcol::decode(&mut Cursor::new(b), n, &mut self.source)?;
+            if self.source.iter().any(|&s| s > u64::from(u32::MAX)) {
+                return Err(Error::Corrupt("source id above u32"));
+            }
+            cols = cols.with(COL_SOURCE);
+        }
+        if let Some(b) = severity {
+            intcol::decode(&mut Cursor::new(b), n, &mut self.severity)?;
+            if self.severity.iter().any(|&s| s > u64::from(u8::MAX)) {
+                return Err(Error::Corrupt("severity above u8"));
+            }
+            cols = cols.with(COL_SEVERITY);
+        }
+        self.fields.clear();
+        for b in fields {
+            self.fields.decode_one(b, n, codecs)?;
+        }
+        self.cols = Some(cols.with(COL_FIELDS));
         Ok(())
     }
 

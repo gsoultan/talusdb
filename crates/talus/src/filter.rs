@@ -953,9 +953,15 @@ struct Eval<'a, 'b> {
 fn mask_vals(out: &mut [u64], vals: &[u64], pred: impl Fn(u64) -> bool) {
     let (chunks, rest) = vals.as_chunks::<64>();
     for (w, c) in out.iter_mut().zip(chunks) {
+        // Eight results as bytes of 0 or 1, gathered into eight bits by
+        // one multiply: the compiler vectorizes the compares.
         let mut m = 0u64;
-        for (j, &v) in c.iter().enumerate() {
-            m |= u64::from(pred(v)) << j;
+        for (k, c8) in c.as_chunks::<8>().0.iter().enumerate() {
+            let mut b = [0u8; 8];
+            for (x, &v) in b.iter_mut().zip(c8) {
+                *x = u8::from(pred(v));
+            }
+            m |= (u64::from_le_bytes(b).wrapping_mul(0x0102_0408_1020_4080) >> 56) << (k * 8);
         }
         *w = m;
     }
@@ -1072,7 +1078,27 @@ impl Eval<'_, '_> {
                     let Some(c) = rows.fields.column(id, k) else { continue };
                     tmp.fill(0);
                     match (lit, k) {
-                        (Lit::Int(l), KIND_INT) => mask_vals(tmp, &c.nums, |v| cmp_i(op, v as i64, l)),
+                        (Lit::Int(l), KIND_INT)
+                            if !c.int_values.is_empty() && c.codes.len() == c.nums.len() =>
+                        {
+                            // Ids into a short sorted list of values: the
+                            // values that match are a run of ids, found
+                            // once; each row compares its id to the run.
+                            let vals = &c.int_values;
+                            let lo = vals.iter().position(|&v| cmp_i(op, v as i64, l)).unwrap_or(vals.len());
+                            let hi =
+                                lo + vals.iter().skip(lo).take_while(|&&v| cmp_i(op, v as i64, l)).count();
+                            let (lo, hi) = (lo as u64, hi as u64);
+                            mask_vals(tmp, &c.codes, |id| id >= lo && id < hi)
+                        }
+                        // One loop per operator, so each compiles to plain compares.
+                        (Lit::Int(l), KIND_INT) => match op {
+                            Op::Eq => mask_vals(tmp, &c.nums, |v| v as i64 == l),
+                            Op::Lt => mask_vals(tmp, &c.nums, |v| (v as i64) < l),
+                            Op::Le => mask_vals(tmp, &c.nums, |v| v as i64 <= l),
+                            Op::Gt => mask_vals(tmp, &c.nums, |v| v as i64 > l),
+                            Op::Ge => mask_vals(tmp, &c.nums, |v| v as i64 >= l),
+                        },
                         (Lit::Int(l), _) => {
                             mask_vals(tmp, &c.nums, |v| cmp_f(op, f64::from_bits(v), l as f64))
                         }

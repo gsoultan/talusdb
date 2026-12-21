@@ -2,6 +2,11 @@
 //! environments). Used by field columns.
 //!
 //! Layout: `[entry count varint][entries: byte column][ids: integer column]`.
+//!
+//! Writers since the column map (DESIGN.md 8.5.1) store entries in byte
+//! order, so blocks with the same set of values carry the same entries and
+//! readers can reuse what they worked out for the previous block (group
+//! ids, filter results). Readers do not rely on the order.
 
 use crate::bytescol::{self, Codec, Codecs};
 use crate::cursor::Cursor;
@@ -34,6 +39,11 @@ pub struct DictBuilder {
     entry_lens: Vec<u64>,
     bytes: Vec<u8>,
     ids: Vec<u64>,
+    order: Vec<u32>,
+    rank: Vec<u64>,
+    sorted_lens: Vec<u64>,
+    sorted_bytes: Vec<u8>,
+    sorted_ids: Vec<u64>,
 }
 
 impl DictBuilder {
@@ -113,11 +123,36 @@ impl DictBuilder {
         Ok(id)
     }
 
-    /// Appends the encoded column.
-    pub fn encode(&self, codec: Codec, codecs: &mut Codecs, out: &mut Vec<u8>) -> Result<()> {
-        varint::put_u64(out, self.entry_lens.len() as u64);
-        bytescol::encode(&self.entry_lens, &self.bytes, codec, codecs, out)?;
-        intcol::encode(&self.ids, out);
+    /// Appends the encoded column, entries in byte order.
+    pub fn encode(&mut self, codec: Codec, codecs: &mut Codecs, out: &mut Vec<u8>) -> Result<()> {
+        let n = self.entry_lens.len();
+        let Self { entry_off, entry_lens, bytes, order, rank, sorted_lens, sorted_bytes, .. } = self;
+        let entry = |i: u32| {
+            let off = entry_off.get(i as usize).copied().unwrap_or(0) as usize;
+            let len = entry_lens.get(i as usize).copied().unwrap_or(0) as usize;
+            bytes.get(off..off + len).unwrap_or(&[])
+        };
+        order.clear();
+        order.extend(0..n as u32);
+        order.sort_unstable_by(|&a, &b| entry(a).cmp(entry(b)));
+        rank.clear();
+        rank.resize(n, 0);
+        sorted_lens.clear();
+        sorted_bytes.clear();
+        for (new, &old) in order.iter().enumerate() {
+            if let Some(r) = rank.get_mut(old as usize) {
+                *r = new as u64;
+            }
+            let e = entry(old);
+            sorted_lens.push(e.len() as u64);
+            sorted_bytes.extend_from_slice(e);
+        }
+        self.sorted_ids.clear();
+        let rank = &self.rank;
+        self.sorted_ids.extend(self.ids.iter().map(|&id| rank.get(id as usize).copied().unwrap_or(0)));
+        varint::put_u64(out, n as u64);
+        bytescol::encode(&self.sorted_lens, &self.sorted_bytes, codec, codecs, out)?;
+        intcol::encode(&self.sorted_ids, out);
         Ok(())
     }
 }
@@ -137,12 +172,41 @@ impl DictColumn {
         Self::default()
     }
 
+    /// Decodes `count` rows, their ids into `ids` instead of the column
+    /// (whose own [`DictColumn::ids`] are then empty).
+    pub fn decode_ids_into(
+        &mut self,
+        cur: &mut Cursor<'_>,
+        count: usize,
+        codecs: &mut Codecs,
+        ids: &mut Vec<u64>,
+    ) -> Result<()> {
+        let mut own = core::mem::take(&mut self.ids);
+        own.clear();
+        let r = self.decode_to(cur, count, codecs, ids);
+        self.ids = own;
+        r
+    }
+
     /// Decodes `count` rows.
     pub fn decode(&mut self, cur: &mut Cursor<'_>, count: usize, codecs: &mut Codecs) -> Result<()> {
+        let mut ids = core::mem::take(&mut self.ids);
+        let r = self.decode_to(cur, count, codecs, &mut ids);
+        self.ids = ids;
+        r
+    }
+
+    fn decode_to(
+        &mut self,
+        cur: &mut Cursor<'_>,
+        count: usize,
+        codecs: &mut Codecs,
+        ids: &mut Vec<u64>,
+    ) -> Result<()> {
         let entries = cur.varint_len(count.max(1))?;
         bytescol::decode(cur, entries, codecs, &mut self.lens, &mut self.bytes)?;
-        intcol::decode(cur, count, &mut self.ids)?;
-        if self.ids.iter().any(|&id| id >= entries as u64) {
+        intcol::decode(cur, count, ids)?;
+        if ids.iter().any(|&id| id >= entries as u64) {
             return Err(Error::Corrupt("dictionary id out of range"));
         }
         self.offs.clear();
@@ -163,6 +227,12 @@ impl DictColumn {
         let off = self.offs.get(i).copied().unwrap_or(0) as usize;
         let len = self.lens.get(i).copied().unwrap_or(0) as usize;
         self.bytes.get(off..off + len).unwrap_or(&[])
+    }
+
+    /// The entries as stored: their lengths and their bytes back to back.
+    /// Two columns with equal entries have equal ids for equal values.
+    pub fn raw_entries(&self) -> (&[u64], &[u8]) {
+        (&self.lens, &self.bytes)
     }
 
     /// Value of dictionary entry `id`.
