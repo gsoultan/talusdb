@@ -584,6 +584,40 @@ year of data" fast: the query checks ~9,000 in-memory partition filters and
 opens only the few partitions that can contain the id. Cost: about 9–10 bits per
 distinct value per level.
 
+### 8.2.1 Word indexes: text search without reading lines
+
+Token filters (7.4) only say a block *may* hold a word; every row of a
+block that passes still has its line decompressed and searched. For
+recent data, where lines are zstd, that decompression is most of the cost
+of `text("timeout")`. So each block also carries a **word index** (block
+column 7, `talus_format::textindex`): every word of the block's lines, in
+byte order, and the rows each word is in.
+
+A word is a maximal run of ASCII letters and bytes of 0x80 or more (UTF-8
+letters count), at least 3 bytes long. A needle made only of such bytes, at
+least 3 long, cannot cross a digit, space or punctuation mark, so it lies
+inside one word, and the rows that contain it are exactly the rows of the
+words that contain it. Such a needle is answered from the index alone:
+the query reads the word column (through the column map, 8.5.1) instead of
+the lines, finds the words holding the needle (a substring check on each
+distinct word, not on each line) and ORs their rows. Other needles (with a
+digit, a space or punctuation, or shorter than 3) read lines as before.
+Matching stays exact and case-sensitive; the index never changes an
+answer, only how it is found.
+
+```text
+column:  n varint | lens intcol (n) | words byte column (n) | posting*
+posting: 0 u8 | bitmap of rows                     (frequent words)
+         1 u8 | count varint | intcol of row gaps   (rare words)
+```
+
+Each posting takes whichever form is smaller. On the race data (10 M
+access-log rows) the index costs 2.4 bytes a row on recent data and 3.3 in
+the cold tier, and makes `text("timeout")` 4 to 6x faster. The index is written by
+compaction and, with `token_sets_on_flush`, at flush; `Options::word_index`
+(on by default) turns it off. Older readers skip column 7, and files
+without it are searched as before.
+
 ### 8.3 Filter language
 
 Supported filter terms:
@@ -759,8 +793,7 @@ What exists now (`talus-format/src/fields.rs`, `fuse.rs`,
   both directions), and a filter is a flat node vector, at most
   `MAX_DEPTH` (256) deep, so evaluation never recurses without bound.
 
-Not yet: filters in aggregations (step 7; `Talus::aggregate` refuses a
-query with a filter rather than ignore it), regular expressions, group by fields (step 7), JSON body parsing,
+Not yet: regular expressions, JSON body parsing,
 per-field index settings, and a block cache (DESIGN 9: the OS page
 cache already holds compressed blocks; a cache of decompressed blocks will
 be measured with the server, where the same queries repeat).
@@ -810,7 +843,68 @@ Built in step 5c (`Talus::aggregate`, `crates/talus/src/agg.rs`):
   The longest piece is searched across all the block's lines at once, and
   only lines containing it are matched, in one pass that walks the
   template and the line together.
-- Not yet: `top N`, percentiles, and group by fields (steps 6 and 7).
+
+Built in step 7:
+
+- **Filters** (8.4.1) inside aggregations: blocks are pruned by the file
+  and block indexes like a scan, then filtered 64 rows at a time, and
+  matching rows are counted in parallel without being ordered. A block
+  the filter matches whole, with no grouping or measure that needs rows,
+  is still counted from its summary.
+- **Group by any field** (`Aggregate::by_field`): one bucket per value in
+  each window, with rows that lack the field in a `Key::Missing` bucket
+  (sorted last). Values are interned once per query; inside a block,
+  dictionary ids map to group slots once, and rows add into a per-block
+  array that is merged into the query table once per group.
+- **Measure a field** (`Aggregate::measure`): sum, min, max and avg of an
+  integer (or bool) field, instead of a number from a message pattern;
+  asking for both is an error. Rows without it, or with a float value, are
+  counted but not measured (`Bucket::measured`).
+- **Top N** (`Aggregate::top`): the N groups with the most rows in each
+  window, ties broken by key.
+- **Text from templates.** A text filter on a templated (cold) block is
+  first checked against the templates: a needle with no digit, whose
+  first and last bytes are not hex letters, cannot overlap a variable
+  (a run of hex digits with at least one digit), so it is in a row's line
+  exactly when it is in the row's template literal text. Each template is
+  checked once; rows of templates that cannot tell (and other needles) are
+  rebuilt as before. Scans use the same path.
+- Only the columns the query needs are decoded: fields by key, and no
+  source or severity column unless filtered or grouped on.
+- Not yet: percentiles and grouping by two fields at once.
+
+### 8.5.1 Column maps: reading only the columns a query uses
+
+A block keeps all its columns together (timestamps, sources, severities,
+log lines, fields), which suits returning rows. An aggregation over one or
+two fields used to read the whole block (about 250 KB) and check its
+CRC32C to use a few KB of it. Data files now carry a **column map**: for
+each block, where every column lies in it, with its own CRC32C, and each
+field column inside the field column separately (format in
+`talus-format/src/colmap.rs`).
+
+- Aggregations that do not read log lines fetch only the columns they
+  need, with one positioned read per run of nearby columns, and check each
+  against its own checksum. Group by `host` with a sum of `latency_ms`
+  reads 22 KB of a 250 to 320 KB block. Queries that read log lines (text
+  filters, message patterns) still read whole blocks.
+- The map sits between the last block and the fields section, flagged in
+  the footer; its last 8 bytes give its length. Readers that do not know
+  it never read those bytes (blocks are found from the index), so files
+  stay readable by older versions, and older files are read whole as
+  before. It adds about 0.04% to a file and is kept in memory per open
+  file (about 120 bytes per block).
+- Dictionaries of string fields are written in byte order, so blocks with
+  the same set of values (the 200 hosts of every block in the race) have
+  the same entries; a group-by maps the entries to groups once and reuses
+  that for every following block with equal entries.
+- Integer columns stored as ids into a short list (`status`) keep the ids
+  after decoding: grouping takes a group per id, and a comparison
+  (`status >= 500`) is decided once per listed value, then looked up by id.
+- Bit-unpacking is specialized per width (values of up to 16 bits come out
+  eight at a time from one 128-bit load), and rows whose group and
+  measured number are both present add to per-group counters without
+  per-row branches.
 
 ### 8.6 Cost and zero allocation
 
@@ -1403,8 +1497,15 @@ inside TalusDB.
 7. Aggregations (count, count by, histogram, top N) and the text query syntax,
    with step 6 filters inside aggregations (counted in parallel, without
    ordering rows).
-   Done in 7: the text query syntax (8.3), compiled to the builder's
-   filters, queries and aggregations.
+   Done in 7: filters inside aggregations, group by any field, measures of
+   a field, top N per window, text counted from templates in the cold
+   tier (8.5), and the text query syntax (8.3), compiled to the builder's
+   filters, queries and aggregations. Raced against ClickHouse 26.12 and
+   VictoriaLogs 1.121 (BENCHMARKS.md): counting rows that contain a word
+   takes 30 ms in the cold tier (ClickHouse 113 ms, 3.7x) and 112 ms on
+   recent data (level); grouping by a field trails ClickHouse by 1.2 to
+   3.5x (whole blocks read for one column) and beats VictoriaLogs by 1.6
+   to 5.4x.
 8. Extensions (section 13): numeric series, entity index and latest-value
    table, standing queries, then SIEM (hash chain, WORM, encryption) and IoT
    (small mode, file adoption for sync).

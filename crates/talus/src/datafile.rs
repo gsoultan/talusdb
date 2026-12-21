@@ -5,6 +5,9 @@ use core::ops::Range;
 use std::path::Path;
 
 use talus_env::{Env, File, OpenMode};
+use talus_format::DecodedBlock;
+use talus_format::block::{COL_FIELDS, COL_SEVERITY, COL_SOURCE, COL_TS, COL_WORDS, Columns};
+use talus_format::colmap::{self, ColRange, ColumnMap};
 use talus_format::fields::{BlockIndex, RawIter};
 use talus_format::file::{self, FOOTER_LEN};
 use talus_format::fuse::HashSet;
@@ -104,7 +107,12 @@ pub(crate) struct DataFile<E: Env> {
     /// start in it, if the file has one.
     summaries: Vec<u8>,
     summary_at: Vec<u32>,
+    /// Where each column of each block lies, if the file says.
+    colmap: Option<ColumnMap>,
 }
+
+/// Wanted column ranges closer than this are fetched in one read.
+const COLUMN_GAP: u32 = 8 << 10;
 
 impl<E: Env> DataFile<E> {
     /// Opens a data file, reading and verifying its tail.
@@ -131,6 +139,19 @@ impl<E: Env> DataFile<E> {
             field_offs.extend(chunks.iter().map(|c| u32::from_le_bytes(*c)));
             ids.extend_from_slice(sec.ids());
         }
+        let colmap = match meta.colmap {
+            false => None,
+            true => {
+                let end = r.blocks_end();
+                let mut trailer = [0u8; 8];
+                file.read_exact_at(&mut trailer, end.checked_sub(8).ok_or(Error::Corrupt("column map"))?)?;
+                let len = colmap::section_len(trailer);
+                let at = end.checked_sub(len).ok_or(Error::Corrupt("column map"))?;
+                let mut sec = vec![0u8; usize::try_from(len).map_err(|_| Error::Corrupt("column map"))?];
+                file.read_exact_at(&mut sec, at)?;
+                Some(r.open_column_map(&sec)?)
+            }
+        };
         let (mut summaries, mut summary_at) = (Vec::new(), Vec::new());
         if let Some(sec) = r.summaries() {
             talus_format::summary::split(sec, meta.blocks as usize, &mut summary_at)?;
@@ -149,6 +170,7 @@ impl<E: Env> DataFile<E> {
             ids,
             summaries,
             summary_at,
+            colmap,
         })
     }
 
@@ -248,6 +270,124 @@ impl<E: Env> DataFile<E> {
         found
     }
 
+    /// Reads the columns of block `i` that `want` accepts into `buf`
+    /// and verifies each against its checksum.
+    /// `got` receives each column read and where it starts in `buf`, in
+    /// block order. Columns close together are fetched in one read.
+    /// Returns `false` (reading nothing) if the file has no column map.
+    pub fn read_columns(
+        &self,
+        i: usize,
+        want: impl Fn(&ColRange) -> bool,
+        buf: &mut Vec<u8>,
+        got: &mut Vec<(ColRange, usize)>,
+    ) -> Result<bool> {
+        let Some(map) = &self.colmap else { return Ok(false) };
+        let e = self.entries.get(i).ok_or(Error::Corrupt("block number"))?;
+        got.clear();
+        // `buf` only grows: bytes past what is read are left as they are,
+        // so it is not zeroed block after block.
+        let mut used = 0usize;
+        colmap::for_each_range(map.entry(i)?, |r| {
+            if want(&r) {
+                got.push((r, 0));
+            }
+        })?;
+        let mut k = 0;
+        while k < got.len() {
+            // A run of wanted columns with small gaps: one read.
+            let Some(&(first, _)) = got.get(k) else { break };
+            let mut end = first.off + first.len;
+            let mut j = k + 1;
+            while let Some(&(r, _)) = got.get(j) {
+                if r.off.saturating_sub(end) > COLUMN_GAP {
+                    break;
+                }
+                end = r.off + r.len;
+                j += 1;
+            }
+            let at = used;
+            used += (end - first.off) as usize;
+            if buf.len() < used {
+                buf.resize(used, 0);
+            }
+            let dst = buf.get_mut(at..used).ok_or(Error::Corrupt("column read"))?;
+            self.file.read_exact_at(dst, e.offset + u64::from(first.off))?;
+            for (r, start) in got.get_mut(k..j).unwrap_or_default() {
+                *start = at + (r.off - first.off) as usize;
+                r.check(buf.get(*start..*start + r.len as usize).ok_or(Error::Corrupt("column read"))?)?;
+            }
+            k = j;
+        }
+        Ok(true)
+    }
+
+    /// Whether the column map says block `i` has column `col` (false
+    /// without a map).
+    pub fn block_has(&self, i: usize, col: u8) -> bool {
+        let Some(map) = &self.colmap else { return false };
+        let mut found = false;
+        let _ = map.entry(i).map(|e| colmap::for_each_range(e, |r| found |= r.col == col));
+        found
+    }
+
+    /// Decodes block `i` into `block`: the columns in `cols` and, if
+    /// `fields`, the field columns whose key `keep` accepts. Reads only
+    /// those columns when the file has a column map and `whole` is false;
+    /// otherwise reads the whole block into `buf`, so bodies can be loaded
+    /// afterwards. Returns whether the whole block was read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_block(
+        &self,
+        i: usize,
+        cols: Columns,
+        fields: bool,
+        keep: impl Fn(u32) -> bool,
+        whole: bool,
+        buf: &mut Vec<u8>,
+        got: &mut Vec<(ColRange, usize)>,
+        block: &mut DecodedBlock,
+        codecs: &mut Codecs,
+    ) -> Result<bool> {
+        let partial = !whole
+            && self.read_columns(
+                i,
+                |r| match r.col {
+                    COL_FIELDS => fields && keep(r.key),
+                    COL_WORDS => cols.has(COL_WORDS),
+                    c => cols.has(c),
+                },
+                buf,
+                got,
+            )?;
+        if partial {
+            let meta = self.block_meta(i).ok_or(Error::Corrupt("block number"))?;
+            let b: &[u8] = buf;
+            let col = |id: u8| {
+                got.iter().find(|(r, _)| r.col == id).and_then(|&(r, at)| b.get(at..at + r.len as usize))
+            };
+            let flds = got
+                .iter()
+                .filter(|(r, _)| r.col == COL_FIELDS)
+                .filter_map(|&(r, at)| b.get(at..at + r.len as usize));
+            block.decode_columns(
+                meta,
+                col(COL_TS).filter(|_| cols.has(COL_TS)),
+                col(COL_SOURCE).filter(|_| cols.has(COL_SOURCE)),
+                col(COL_SEVERITY).filter(|_| cols.has(COL_SEVERITY)),
+                flds,
+                codecs,
+            )?;
+            return Ok(false);
+        }
+        self.read_block(i, buf)?;
+        block.decode(buf, cols, codecs)?;
+        if fields {
+            block.decode_fields_where(buf, keep, codecs)?;
+        }
+        Ok(true)
+    }
+
     /// Reads block `i` into `buf`.
     pub fn read_block(&self, i: usize, buf: &mut Vec<u8>) -> Result<()> {
         let e = self.entries.get(i).ok_or(Error::Corrupt("block number"))?;
@@ -308,6 +448,8 @@ pub(crate) struct WriteOpts<'a> {
     pub block_rows: usize,
     /// Build token sets of log lines.
     pub tokens: bool,
+    /// Build word indexes of log lines.
+    pub words: bool,
     /// Fields whose values go into file-level id sets.
     pub id_fields: &'a [&'a str],
 }
@@ -343,6 +485,7 @@ pub(crate) fn encode(
     builder.reset();
     builder.set_id_keys(&[]);
     builder.set_tokens(o.tokens);
+    builder.set_word_index(o.words);
     order.clear();
     order.extend(arena.timestamps().iter().enumerate().map(|(i, &ts)| (ts, i as u32)));
     // (ts, arrival) keys are unique, so the unstable sort is deterministic and

@@ -1,7 +1,7 @@
 //! Data files (`.tsst`): blocks in time order, a block index and a footer.
 //!
 //! ```text
-//! block 0 | ... | block n | fields | summaries | tables | index (32 bytes per block) | footer (64 bytes)
+//! block 0 | ... | block n | [column map] | fields | summaries | tables | index (32 bytes per block) | footer (64 bytes)
 //!
 //! index entry: offset u64 | len u32 | rows u32 | min_ts u64 | max_ts u64
 //! footer:      magic "TSST" | version u8 | flags u8 | pad 2
@@ -30,7 +30,10 @@
 //! allowed); bit 1 on files with a summaries section ([`crate::summary`]),
 //! whose length (checksum included) is `summaries_len`. Older files have no
 //! flags and 0 there; older readers skip the section, since the tables are
-//! found from the index offset.
+//! found from the index offset. Bit 2 is set on files with a column map
+//! ([`crate::colmap`]) right after the last block, ending where the fields
+//! section (or else the summaries, or the tables) begins; its last 8 bytes
+//! give its length. Older readers never read those bytes.
 //!
 //! Blocks are sorted by time and do not overlap, so a time range maps to a
 //! contiguous run of blocks found by binary search.
@@ -44,6 +47,7 @@ use core::ops::Range;
 use std::io::Write;
 
 use crate::block::{self, BlockBuilder, BlockMeta};
+use crate::colmap::ColumnMap;
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
 use crate::fuse::{FuseBuilder, HashSet};
@@ -70,10 +74,13 @@ pub struct FileMeta {
     pub max_ts: u64,
     /// Written for the cold tier: bodies may be stored as log templates.
     pub cold: bool,
+    /// Has a column map ([`crate::colmap`]).
+    pub colmap: bool,
 }
 
 const FLAG_COLD: u8 = 1;
 const FLAG_SUMMARY: u8 = 2;
+const FLAG_COLMAP: u8 = 4;
 
 /// One block index entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +106,9 @@ pub struct FileWriter<W: Write> {
     entry_offs: Vec<u32>,
     has_fields: bool,
     ids: Vec<(u32, FuseBuilder)>,
+    colmap: Vec<u8>,
+    colmap_starts: Vec<u32>,
+    scratch: Vec<u64>,
 }
 
 impl<W: Write> FileWriter<W> {
@@ -115,6 +125,9 @@ impl<W: Write> FileWriter<W> {
             entry_offs: Vec::new(),
             has_fields: false,
             ids: Vec::new(),
+            colmap: Vec::new(),
+            colmap_starts: vec![0],
+            scratch: Vec::new(),
         }
     }
 
@@ -186,6 +199,8 @@ impl<W: Write> FileWriter<W> {
             return Err(Error::Unsorted);
         }
         let len = u32::try_from(block.len()).map_err(|_| Error::TooLarge("block"))?;
+        crate::colmap::entry_of(block, &mut self.scratch, &mut self.colmap)?;
+        self.colmap_starts.push(u32::try_from(self.colmap.len()).map_err(|_| Error::TooLarge("column map"))?);
         self.w.write_all(block)?;
         self.index.extend_from_slice(&self.offset.to_le_bytes());
         self.index.extend_from_slice(&len.to_le_bytes());
@@ -214,6 +229,13 @@ impl<W: Write> FileWriter<W> {
         let mut tb = Vec::new();
         tables::encode(t, &mut tb)?;
         let tables_len = u32::try_from(tb.len()).map_err(|_| Error::TooLarge("tables"))?;
+        if self.meta.blocks > 0 {
+            let mut sec = Vec::with_capacity(self.colmap.len() + self.colmap_starts.len() * 4 + 8);
+            crate::colmap::finish(&self.colmap, &self.colmap_starts, &mut sec)?;
+            self.w.write_all(&sec)?;
+            self.offset += sec.len() as u64;
+            self.meta.colmap = true;
+        }
         let (mut fields_len, mut fields_tail) = (0u32, 0u32);
         if self.has_fields {
             let mut tail = Vec::with_capacity(self.entry_offs.len() * 4 + 64);
@@ -249,7 +271,11 @@ impl<W: Write> FileWriter<W> {
         let mut f = Vec::with_capacity(FOOTER_LEN);
         f.extend_from_slice(&MAGIC);
         f.push(VERSION);
-        f.push(if self.meta.cold { FLAG_COLD } else { 0 } | if self.summarized { FLAG_SUMMARY } else { 0 });
+        f.push(
+            if self.meta.cold { FLAG_COLD } else { 0 }
+                | if self.summarized { FLAG_SUMMARY } else { 0 }
+                | if self.meta.colmap { FLAG_COLMAP } else { 0 },
+        );
         f.extend_from_slice(&[0; 2]);
         let _ = index_at;
         f.extend_from_slice(&fields_len.to_le_bytes());
@@ -283,6 +309,8 @@ pub struct FileReader<'a> {
     meta: FileMeta,
     summaries: Option<&'a [u8]>,
     fields: Option<FieldSection<'a>>,
+    /// File offset where blocks end (and the column map, if any, too).
+    blocks_end: u64,
 }
 
 /// Where a file's fields section lies, and its in-memory tail.
@@ -389,7 +417,8 @@ fn parse_footer(footer: &[u8]) -> Result<Footer> {
     let summaries_len = c.u32()?;
     let summaries_len = if flags & FLAG_SUMMARY != 0 { summaries_len } else { 0 };
     let cold = flags & FLAG_COLD != 0;
-    let meta = FileMeta { blocks, rows: c.u64()?, min_ts: c.u64()?, max_ts: c.u64()?, cold };
+    let colmap = flags & FLAG_COLMAP != 0 && v != VERSION_V2;
+    let meta = FileMeta { blocks, rows: c.u64()?, min_ts: c.u64()?, max_ts: c.u64()?, cold, colmap };
     Ok(Footer {
         version: v,
         index_at,
@@ -494,7 +523,7 @@ impl<'a> FileReader<'a> {
                 Some(FieldSection { start, offsets, ids })
             }
         };
-        let r = Self { data, base, index, tables, meta, summaries, fields };
+        let r = Self { data, base, index, tables, meta, summaries, fields, blocks_end };
         // Validate every entry once so later lookups cannot go out of bounds.
         // Blocks end where the fields (or else the summaries, or the tables)
         // begin.
@@ -540,6 +569,52 @@ impl<'a> FileReader<'a> {
         let start = at.checked_sub(self.base).ok_or(Error::Corrupt("entry outside data"))? as usize;
         let bytes = self.data.get(start..start + len as usize).ok_or(Error::Corrupt("entry outside data"))?;
         check_entry(bytes).map(Some)
+    }
+
+    /// File offset where the blocks end, and the column map with them if
+    /// the file has one ([`FileMeta::colmap`]): the map's last 8 bytes
+    /// are right before this offset ([`crate::colmap::section_len`]).
+    pub fn blocks_end(&self) -> u64 {
+        self.blocks_end
+    }
+
+    /// Verifies a column map section read from just before
+    /// [`FileReader::blocks_end`] and checks that it fits the blocks.
+    pub fn open_column_map(&self, section: &[u8]) -> Result<ColumnMap> {
+        let start = self.blocks_end.checked_sub(section.len() as u64).ok_or(Error::Corrupt("column map"))?;
+        let blocks = self.meta.blocks as usize;
+        let map = ColumnMap::parse(section, blocks)?;
+        for i in 0..blocks {
+            let e = self.entry(i)?;
+            if e.offset + u64::from(e.len) > start {
+                return Err(Error::Corrupt("block overlaps the column map"));
+            }
+            let mut bad = false;
+            crate::colmap::for_each_range(map.entry(i)?, |r| {
+                bad |= u64::from(r.off) + u64::from(r.len) > u64::from(e.len);
+            })?;
+            if bad {
+                return Err(Error::Corrupt("column map range outside its block"));
+            }
+        }
+        Ok(map)
+    }
+
+    /// The column map, if the file has one and it lies in memory.
+    pub fn column_map(&self) -> Result<Option<ColumnMap>> {
+        if !self.meta.colmap {
+            return Ok(None);
+        }
+        let end = self.blocks_end.checked_sub(self.base).ok_or(Error::Corrupt("column map outside data"))?;
+        let end = usize::try_from(end).map_err(|_| Error::Corrupt("column map"))?;
+        let mut trailer = [0u8; 8];
+        let t = self.data.get(end.saturating_sub(8)..end).ok_or(Error::Corrupt("column map outside data"))?;
+        trailer.copy_from_slice(t);
+        let len =
+            usize::try_from(crate::colmap::section_len(trailer)).map_err(|_| Error::Corrupt("column map"))?;
+        let at = end.checked_sub(len).ok_or(Error::Corrupt("column map"))?;
+        self.open_column_map(self.data.get(at..end).ok_or(Error::Corrupt("column map outside data"))?)
+            .map(Some)
     }
 
     /// Name tables and origin of the file.

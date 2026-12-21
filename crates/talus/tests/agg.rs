@@ -93,13 +93,14 @@ struct Spec {
     msg: Option<Msg>,
 }
 
-type Want = BTreeMap<(u64, Vec<u8>), (u64, u128, u64, u64)>;
+type Want = BTreeMap<(u64, Vec<u8>), (u64, i128, i64, i64)>;
 
 fn key_bytes(k: Key<'_>) -> Vec<u8> {
     match k {
         Key::All => Vec::new(),
         Key::Source(s) => s.to_vec(),
         Key::Severity(s) => vec![s],
+        Key::Value(_) | Key::Missing => panic!("not grouped by a field"),
     }
 }
 
@@ -125,16 +126,17 @@ fn brute(rows: &[Rec], q: &Spec) -> Want {
             G::Source => src.clone(),
             G::Severity => vec![*sev],
         };
-        let e = out.entry((window, key)).or_insert((0, 0, u64::MAX, 0));
+        let e = out.entry((window, key)).or_insert((0, 0, i64::MAX, 0));
         e.0 += 1;
         if let Some(v) = v {
-            e.1 += u128::from(v);
+            let v = v as i64;
+            e.1 += i128::from(v);
             e.2 = e.2.min(v);
             e.3 = e.3.max(v);
         }
     }
     for e in out.values_mut() {
-        if e.2 == u64::MAX {
+        if e.2 == i64::MAX {
             e.2 = 0;
         }
     }

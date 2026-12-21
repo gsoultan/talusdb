@@ -226,7 +226,8 @@ for this work:
   `INSERT ... SELECT` from a RowBinary file, then `OPTIMIZE FINAL`. Queries
   in SQL; the latency query uses `startsWith`, `position` and `extract`.
   Script: [clickhouse.py](../bench/race/others/clickhouse.py).
-- **VictoriaLogs** v1.121.0 (built from source), sources as log streams,
+- **VictoriaLogs** v1.121.0 (built from source; v1.56.0, the official
+  binary, from step 8), sources as log streams,
   loaded as JSON lines over HTTP by 4 clients, then flushed and merged.
   Queries in LogsQL (`stats by (_time:1s) count()`, `extract`, ...).
   Script: [victorialogs.py](../bench/race/others/victorialogs.py).
@@ -338,9 +339,8 @@ same counts and sums. Best of three, one session, raw output in
   which decompresses at about a third of the speed of ClickHouse's LZ4
   (TalusDB's data is 41% smaller for it), and the scan API returns each
   matching row in time order, while ClickHouse only counts. The cold
-  tier also rebuilds the matching lines from templates. Counting with a
-  text filter inside `Talus::aggregate`, without ordering rows, comes with
-  step 7.
+  tier also rebuilds the matching lines from templates. Step 7 counts
+  with a text filter inside `Talus::aggregate` (below).
 - **Storage:** 41% less than ClickHouse and 22% less than VictoriaLogs on
   recent data; the cold tier 62% and 50% less. The fields add 7 to 8
   bytes a row to TalusDB: 5.6 to 6.2 for the field columns (half of it
@@ -357,6 +357,210 @@ found a bug: binary fuse filter construction could fail for some set sizes
 (about 11,500 keys), which stopped compaction; a filter is now grown until
 it builds, and a set that cannot be built is stored as "matches
 everything" (DESIGN.md 8.4.1).
+
+### Grouping by fields and counting text (step 7)
+
+Step 7 lets `Talus::aggregate` group by any field
+(`Aggregate::by_field`), sum, min, max and average a number field
+(`measure`), keep the biggest groups of each window (`top`), and take any
+filter, text included (DESIGN.md 8.5). The race adds four group-by
+queries, and its text and slow queries from step 6 now go through
+`aggregate` (count and summed `latency_ms`, no rows returned, like the
+SQL). Each returns the number of groups and a checksum:
+
+- **by_host**: rows and summed `latency_ms` per host (200 groups).
+- **top_hosts**: the 10 hosts with the most `status >= 500` rows.
+- **text_by_status**: rows containing `timeout` per status, with summed
+  `latency_ms`.
+- **status_per_min**: rows per minute and status (108 groups).
+
+Same data, settings and scripts as above, with ClickHouse now 26.12 (chdb
+4.5.1). All engines returned the same counts and sums. Best of three, one
+session, raw output in
+[step7-groups.jsonl](../bench/race/results/step7-groups.jsonl).
+
+| Engine | text | slow | by_host | top_hosts | text_by_status | status_per_min |
+|---|---|---|---|---|---|---|
+| **TalusDB, recent data** | 112 ms | **2.6 ms** | 37 ms | 35 ms | 138 ms | 39 ms |
+| **TalusDB, cold tier** | **30 ms** | **2.1 ms** | 33 ms | 30 ms | **50 ms** | 32 ms |
+| ClickHouse | 113 ms | 5.5 ms | **13 ms** | **10 ms** | 112 ms | **27 ms** |
+| VictoriaLogs | 236 ms | 34 ms | 198 ms | 57 ms | 235 ms | 129 ms |
+| *One thread:* | | | | | | |
+| TalusDB, recent / cold | 453 / **114 ms** | 11.8 / 9.1 ms | 152 / 126 ms | 147 / 119 ms | 536 / **201 ms** | 149 / 128 ms |
+| ClickHouse | 374 ms | **7.6 ms** | **36 ms** | **20 ms** | 389 ms | **95 ms** |
+
+The step 6 queries moved too: hist 18 ms (ClickHouse 12), errors 10 ms
+(19), latency 128 ms (186), trace 2.2 ms (4.1), last_errors 3.8 ms (7.3),
+count 0.1 ms (3.0). Disk per row: TalusDB 27.8 B recent and 17.9 B cold,
+ClickHouse 40.1 B, VictoriaLogs 35.8 B.
+
+- **text** in the cold tier is 3.7x faster than ClickHouse (3.3x on one
+  thread) and 25x faster than before (761 ms). A substring that cannot
+  hold a variable (no digit, and no hex letter at either end) can only lie
+  in a template's fixed text, so each template is checked once and its
+  rows counted without rebuilding a line; only rows of templates that
+  cannot tell are rebuilt. On recent data TalusDB is level with ClickHouse
+  with threads (112 against 113 ms, down from 232 ms through the scan
+  API) and 21% behind on one thread: the cost is decompressing every log
+  line, and recent compacted files are zstd, which is about a third of the
+  speed of ClickHouse's LZ4 (and 31% smaller on disk here).
+- **slow** is 2.1 to 2.6x faster than ClickHouse with threads, and now
+  12 to 55% behind on one thread.
+- **Grouping by a field** is where ClickHouse leads: 2.8x on by_host and
+  3.5x on top_hosts with threads, 1.2 to 1.4x on status_per_min. TalusDB
+  reads and checks a whole block (about 250 KB, CRC32C included) to use
+  one or two of its columns, and spends the rest unpacking bit-packed ids
+  and adding rows one at a time. Reading only the columns a query needs
+  is a file format change, made in the next section. TalusDB is 1.6 to
+  5.4x faster than VictoriaLogs on all four.
+- **text_by_status** follows text: 2.2x faster than ClickHouse in the cold
+  tier, 23% behind on recent data.
+
+### Column maps: grouping reads only its columns (step 7b)
+
+Data files now carry a column map (DESIGN.md 8.5.1): the offset, length
+and CRC32C of every column of every block, each field's column included.
+A group-by reads the time, field and measured columns it needs and
+nothing else (by_host reads about 2.5 MB of a 280 MB file instead of all
+of it), checks each piece's own checksum, and decodes dictionary ids
+straight into its group slots. Dictionaries are now sorted, so a group's
+slot is reused from block to block and `status >= 500` on a dictionary
+column is one range of ids. Disk per row is unchanged (27.75 B).
+
+Same data and scripts as step 7. This time TalusDB and ClickHouse ran
+alternately in one session, three rounds each, best of each; all engines
+returned the same counts and sums. Raw output in
+[step7b-colmap.jsonl](../bench/race/results/step7b-colmap.jsonl).
+
+| Engine | by_host | top_hosts | status_per_min | text | text_by_status | slow |
+|---|---|---|---|---|---|---|
+| **TalusDB, recent data** | **11.0 ms** | **10.4 ms** | **9.5 ms** | 120 ms | **115 ms** | **0.8 ms** |
+| TalusDB, cold tier | 15.4 ms | 14.5 ms | 10.5 ms | **31 ms** | **33 ms** | 1.4 ms |
+| TalusDB, step 7 | 37 ms | 35 ms | 39 ms | 112 ms | 138 ms | 2.6 ms |
+| ClickHouse | 14.8 ms | 11.7 ms | 28.8 ms | 117 ms | 128 ms | 5.7 ms |
+| *One thread:* | | | | | | |
+| TalusDB, recent / cold | 43 / 43 ms | 42 / 43 ms | **34** / 58 ms | 436 / **118 ms** | 484 / **106 ms** | **3.7** / 5.8 ms |
+| ClickHouse | **37 ms** | **21 ms** | 100 ms | 386 ms | 403 ms | 8.5 ms |
+
+- **Grouping, with threads**: TalusDB is now ahead of ClickHouse on all
+  three group-bys: 1.3x on by_host, 1.1x on top_hosts and 3x on
+  status_per_min, from 2.8x, 3.5x and 1.4x behind in step 7.
+- **Grouping, one thread**: status_per_min is 2.9x faster than
+  ClickHouse, but by_host is still 16% behind and top_hosts 2x behind.
+  ClickHouse filters `status >= 500` and counts per host on a column
+  that is one byte per row after its own dictionary; TalusDB still
+  unpacks bit-packed codes per block. With four threads the gap is
+  closed, since each thread has whole files to itself.
+- The other queries keep their lead or gain from reading fewer bytes:
+  hist 6.5 ms (ClickHouse 13.5), errors 6.2 ms (22.7), latency 122 ms
+  (190), trace 2.3 ms (4.1), last_errors 3.0 ms (9.1), count 0.1 ms (3.1).
+- **text** is unchanged (level with ClickHouse on recent data, 3.8x
+  faster in the cold tier): it still decompresses every log line of the
+  blocks a token filter cannot skip. The next section changes that.
+
+### Word indexes: text search without reading lines (step 7c)
+
+Each block now carries a word index (DESIGN.md 8.2.1): every word of 3 or
+more letters in its lines and the rows it is in. A search for letters
+only, like `text("timeout")`, reads that column through the column map
+and checks each distinct word once, instead of decompressing every line;
+the rows found are the same. Searches with digits, spaces or punctuation
+read lines as before.
+
+Same data and scripts; TalusDB and ClickHouse alternating in one session,
+best of each, same counts and sums from all. Raw output in
+[step7c-words.jsonl](../bench/race/results/step7c-words.jsonl).
+
+| Engine | text | text_by_status | disk per row |
+|---|---|---|---|
+| **TalusDB, recent data** | **29.5 ms** | **34.5 ms** | 30.2 B |
+| **TalusDB, cold tier** | **18.7 ms** | **25.8 ms** | 21.2 B |
+| TalusDB, step 7b (recent / cold) | 120 / 31 ms | 115 / 33 ms | 27.75 / 17.9 B |
+| ClickHouse | 103 ms | 120 ms | 40.1 B |
+| VictoriaLogs (step 7) | 236 ms | 235 ms | 35.8 B |
+| *One thread:* | | | |
+| TalusDB, recent / cold | **122** / **56 ms** | **144** / **72 ms** | |
+| ClickHouse | 380 ms | 418 ms | |
+
+- **text** on recent data is 4x faster than before and 3.5x faster than
+  ClickHouse (3.1x on one thread); in the cold tier 5.5x faster than
+  ClickHouse. text_by_status follows: 3.5x faster than ClickHouse.
+- **Cost**: 2.4 B a row (9%) on recent data and 3.3 B (18%) in the cold
+  tier, where lines are already small. TalusDB still uses 25% less disk
+  than ClickHouse on recent data and 47% less in the cold tier.
+  `Options::word_index = false` leaves the index out.
+- Ingest is unchanged: the index is built by compaction (and at flush
+  only with `token_sets_on_flush`).
+- The other queries do not read the index and did not move (by_host
+  11.0 ms, status_per_min 8.9 ms, slow 1.0 ms).
+
+### The wider race: logs against ClickHouse and VictoriaLogs, metrics against Prometheus (step 8)
+
+**Logs.** The step 7 log race once more, with VictoriaLogs now at its
+latest release (v1.56.0, the official binary) and TalusDB with column maps
+and word indexes. Four threads, best of each; all engines returned the
+same counts and sums. TalusDB and ClickHouse from step 7c; VictoriaLogs
+raw output in
+[step8-victorialogs.jsonl](../bench/race/results/step8-victorialogs.jsonl).
+
+| Query | TalusDB recent | TalusDB cold | ClickHouse 26.12 | VictoriaLogs 1.56 |
+|---|---|---|---|---|
+| count | **0.1 ms** | **0.1 ms** | 2.5 ms | 23 ms |
+| hist | **6.8 ms** | 10.2 ms | 10.9 ms | 51 ms |
+| errors | **6.4 ms** | 9.1 ms | 17.9 ms | 55 ms |
+| latency | 124 ms | **91 ms** | 166 ms | 297 ms |
+| trace | **2.5 ms** | 3.3 ms | 3.7 ms | 2.9 ms |
+| last_errors | **3.7 ms** | 3.8 ms | 7.6 ms | 62 ms |
+| slow | **1.0 ms** | 1.4 ms | 5.1 ms | 35 ms |
+| text | 29.5 ms | **18.7 ms** | 103 ms | 223 ms |
+| text_by_status | 34.5 ms | **25.8 ms** | 120 ms | 279 ms |
+| by_host | **11.0 ms** | 17.4 ms | 12.4 ms | 214 ms |
+| top_hosts | 10.7 ms | 16.2 ms | **10.6 ms** | 68 ms |
+| status_per_min | **8.9 ms** | 13.8 ms | 27.3 ms | 179 ms |
+| disk per row | 30.2 B | **21.2 B** | 40.1 B | 35.6 B |
+
+TalusDB is fastest or level on every query with threads; top_hosts is a
+tie with ClickHouse (10.7 against 10.6 ms). On one thread (VictoriaLogs
+with `GOMAXPROCS=1`: text 591 ms, by_host 678 ms, status_per_min 518 ms)
+ClickHouse still leads by_host and top_hosts, as in step 7b.
+
+**Metrics.** Prometheus is a metrics database, so it gets a metrics
+workload (`talus-race metrics`, `others/prometheus.py`): one day of
+samples every 10 seconds from 200 hosts and 5 gauges, 1,000 series and
+8.64 M samples. TalusDB stores each sample as a row (host as source,
+`metric` and `value` fields); Prometheus 3.8.1 gets the same samples as
+OpenMetrics through `promtool tsdb create-blocks-from openmetrics`, then
+serves them with compaction finished. Queries in PromQL over HTTP
+against `Talus::aggregate` and `scan`; both returned the same counts and
+sums. Best of three, three rounds; raw output in
+[step8-metrics.jsonl](../bench/race/results/step8-metrics.jsonl).
+
+| Query (PromQL) | TalusDB | TalusDB, one thread | Prometheus |
+|---|---|---|---|
+| last: `cpu{host="host-007"}` | **0.1 ms** | **0.1 ms** | 0.6 ms |
+| series_per_min: `sum_over_time(cpu{host="host-007"}[1m])`, 1 day, step 1m | 12.4 ms | 48 ms | **1.5 ms** |
+| sum_by_host: `sum by (host) (sum_over_time(requests[1d]))` | **10.0 ms** | 39 ms | 77 ms |
+| max_per_5min: `max(max_over_time(cpu[5m]))`, step 5m | **7.5 ms** | 29 ms | 84 ms |
+| total_per_min: `sum(sum_over_time(requests[1m]))`, step 1m | **8.7 ms** | 34 ms | 105 ms |
+| disk per sample | 3.24 B | | **1.89 B** |
+| load 8.64 M samples | **0.47 s** (1.7 s CPU) | | 28.3 s (promtool backfill) |
+
+- **Across many series** TalusDB is 7.7 to 12x faster than Prometheus
+  with threads and 2 to 3x on one thread: it reads two columns of
+  compact blocks, where PromQL decodes every series' chunks and builds
+  a step-by-step result for each before combining them.
+- **One series over a day** is where Prometheus leads, 8x: its index
+  goes straight to the one series' chunks, while TalusDB blocks hold
+  every host's samples of a time span and are read whole for those two
+  columns. Sorting rows by source within compacted files would close
+  this; it is not done.
+- **Disk**: Prometheus's Gorilla encoding (delta-of-delta times, XOR
+  floats) takes 42% less space than TalusDB's general columns.
+- **Load** is not a like-for-like number: Prometheus normally scrapes,
+  and its backfill tool is single-threaded. TalusDB's figure is its
+  ordinary write path with 4 writers.
+- Prometheus times include HTTP and JSON (under 0.5 ms for these small
+  results); TalusDB's are in-process calls.
 
 ## Caveats (read these)
 
@@ -406,6 +610,10 @@ for f in /tmp/race/export/part-*.jsonl; do      # in parts of 100k lines
 done
 curl http://127.0.0.1:9428/internal/force_flush
 python others/victorialogs.py /tmp/race/data.bin http://127.0.0.1:9428 victorialogs /tmp/race/export
+# Metrics against Prometheus (step 8): writes /tmp/met/metrics.om and
+# runs TalusDB, then backfills and queries Prometheus.
+$R metrics /tmp/met 4
+python others/prometheus.py /tmp/met <dir with prometheus and promtool>
 ```
 
 For TalusDB alone: `cargo bench -p talus --bench ingest`.

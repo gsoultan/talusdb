@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use talus::{
-    Filter, Options, Query, SimEnv, Talus, Value, WriteBatch, field, severity_at_least, severity_is,
-    source_in, source_is, text,
+    Aggregate, Filter, Key, Options, Query, SimEnv, Talus, Value, WriteBatch, field, severity_at_least,
+    severity_is, source_in, source_is, text,
 };
 use talus_testkit::LogGen;
 
@@ -260,6 +260,9 @@ fn filters(rows: &[Rec]) -> Vec<M> {
         M::Cmp("lat", ">", V::I(50)),
         M::Not(Box::new(M::Exists("host"))),
         M::Text("timeout".into()),
+        M::Text("imeou".into()),
+        M::Text("Timeout".into()),
+        M::Not(Box::new(M::Text("upstream".into()))),
         M::Text("connection refused".into()),
         M::And(Box::new(M::Cmp("status", ">=", V::I(500))), Box::new(M::Text("GET".into()))),
         M::Or(Box::new(M::Sev(6, u8::MAX)), Box::new(M::Not(Box::new(M::Text("api".into()))))),
@@ -551,8 +554,256 @@ fn field_errors() {
     db.write(&b).unwrap();
     let mut s = db.scanner();
     assert!(db.scan(&Query::all().filter(&deep), &mut s, |_| true).is_err());
-    // Aggregations refuse filters rather than ignore them.
-    let f = field("ok").eq(true);
     let mut a = db.aggregator();
-    assert!(db.aggregate(&talus::Aggregate::count(Query::all().filter(&f)), &mut a).is_err());
+    assert!(db.aggregate(&Aggregate::count(Query::all().filter(&deep)), &mut a).is_err());
+    // A field and a number of the message cannot both be measured.
+    let q = Aggregate::count(Query::all()).message("x {}").measure("ok");
+    assert!(matches!(db.aggregate(&q, &mut a), Err(talus::Error::InvalidQuery(_))));
+    let f = field("ok").eq(true);
+    db.aggregate(&Aggregate::count(Query::all().filter(&f)).measure("ok"), &mut a).unwrap();
+    let b: Vec<_> = a.buckets().collect();
+    assert_eq!((b.len(), b[0].count, b[0].measured, b[0].sum, b[0].avg()), (1, 1, 1, 1, Some(1.0)));
+}
+
+// ---------------------------------------------------------------------------
+// Aggregations with filters, field groups and measured fields (step 7)
+
+#[derive(Debug, Clone, Copy)]
+enum AggGroup {
+    Nothing,
+    Source,
+    Severity,
+    Field(&'static str),
+}
+
+/// (window, group) to (count, measured, sum, min, max).
+type AggOut = std::collections::BTreeMap<(u64, String), (u64, u64, i128, i64, i64)>;
+
+fn group_name(r: &Rec, g: AggGroup) -> String {
+    match g {
+        AggGroup::Nothing => String::new(),
+        AggGroup::Source => r.src.clone(),
+        AggGroup::Severity => r.sev.to_string(),
+        AggGroup::Field(k) => match r.values(k).first() {
+            Some(v) => format!("{:?}", v.value()),
+            None => "<missing>".to_string(),
+        },
+    }
+}
+
+fn key_name(k: Key<'_>) -> String {
+    match k {
+        Key::All => String::new(),
+        Key::Source(s) => String::from_utf8_lossy(s).into_owned(),
+        Key::Severity(s) => s.to_string(),
+        Key::Value(v) => format!("{v:?}"),
+        Key::Missing => "<missing>".to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn agg_model(
+    rows: &[Rec],
+    m: &M,
+    start: u64,
+    end: u64,
+    window: u64,
+    g: AggGroup,
+    measure: Option<&str>,
+    min_sev: u8,
+) -> AggOut {
+    let mut out = AggOut::new();
+    for r in rows.iter().filter(|r| r.ts >= start && r.ts < end && r.sev >= min_sev && m.eval(r)) {
+        let w = if window == 0 { start } else { r.ts - r.ts % window };
+        let e = out.entry((w, group_name(r, g))).or_insert((0, 0, 0, i64::MAX, i64::MIN));
+        e.0 += 1;
+        let v = measure.and_then(|k| {
+            r.values(k).iter().find_map(|v| match v {
+                V::I(i) => Some(*i),
+                V::B(b) => Some(i64::from(*b)),
+                _ => None,
+            })
+        });
+        if let Some(v) = v {
+            e.1 += 1;
+            e.2 += i128::from(v);
+            e.3 = e.3.min(v);
+            e.4 = e.4.max(v);
+        }
+    }
+    for e in out.values_mut() {
+        if e.1 == 0 {
+            (e.3, e.4) = (0, 0);
+        }
+    }
+    out
+}
+
+fn check_aggs<E: talus::Env>(db: &Talus<E>, rows: &[Rec], what: &str) -> talus::AggStats {
+    let mut a = db.aggregator();
+    let lo = rows.iter().map(|r| r.ts).min().unwrap();
+    let hi = rows.iter().map(|r| r.ts).max().unwrap() + 1;
+    let ms = 1_000_000;
+    let groups = [
+        AggGroup::Nothing,
+        AggGroup::Field("status"),
+        AggGroup::Field("host"),
+        AggGroup::Field("code"),
+        AggGroup::Field("lat"),
+        AggGroup::Field("ok"),
+        AggGroup::Field("trace_id"),
+        AggGroup::Field("nope"),
+        AggGroup::Source,
+        AggGroup::Severity,
+    ];
+    let measures = [None, Some("status"), Some("lat"), Some("neg"), Some("ok"), Some("nope")];
+    let mut rng = Rng(91);
+    let mut total = talus::AggStats::default();
+    for (i, m) in filters(rows).iter().enumerate() {
+        let f = m.filter();
+        let (start, end) = if i % 3 == 0 {
+            (0, u64::MAX)
+        } else {
+            let a = lo + rng.below(hi - lo);
+            (a, a + rng.below(hi - a + 1))
+        };
+        // Without a filter too, every fourth time.
+        let filtered = i % 4 != 1;
+        let m = if filtered { m.clone() } else { M::All };
+        let g = groups[i % groups.len()];
+        let measure = measures[rng.below(measures.len() as u64) as usize];
+        let window = [0, ms, 33 * ms, 1000 * ms][rng.below(4) as usize];
+        let min_sev = [0, 0, 4][rng.below(3) as usize];
+        let top = [0, 0, 1, 3][rng.below(4) as usize];
+        let mut q = Query::range(start, end);
+        if filtered {
+            q = q.filter(&f);
+        }
+        let mut agg = Aggregate::count(q).window(window).min_severity(min_sev).top(top);
+        agg = match g {
+            AggGroup::Nothing => agg,
+            AggGroup::Source => agg.by_source(),
+            AggGroup::Severity => agg.by_severity(),
+            AggGroup::Field(k) => agg.by_field(k),
+        };
+        if let Some(k) = measure {
+            agg = agg.measure(k);
+        }
+        let st = db.aggregate(&agg, &mut a).unwrap();
+        let want = agg_model(rows, &m, start, end, window, g, measure, min_sev);
+        let mut got = AggOut::new();
+        let mut per_window: std::collections::BTreeMap<u64, Vec<u64>> = Default::default();
+        let mut last: Option<(u64, u64)> = None;
+        for b in a.buckets() {
+            assert!(b.count > 0);
+            if top > 0 {
+                // By window, then most rows first.
+                if let Some((w, c)) = last {
+                    assert!(w < b.window || (w == b.window && c >= b.count), "{what}: top order");
+                }
+                last = Some((b.window, b.count));
+            }
+            per_window.entry(b.window).or_default().push(b.count);
+            let k = (b.window, key_name(b.key));
+            assert!(got.insert(k, (b.count, b.measured, b.sum, b.min, b.max)).is_none(), "{what}: duplicate");
+        }
+        let ctx = format!(
+            "{what}: {f:?} filtered={filtered} group={g:?} measure={measure:?} window={window} top={top}"
+        );
+        if top == 0 {
+            assert_eq!(got, want, "{ctx}");
+        } else {
+            // Every bucket returned is right, and no bucket left out of a
+            // window has more rows than one returned.
+            for (k, v) in &got {
+                assert_eq!(want.get(k), Some(v), "{ctx}: {k:?}");
+            }
+            for (w, counts) in &per_window {
+                let all: Vec<u64> = want.iter().filter(|(k, _)| k.0 == *w).map(|(_, v)| v.0).collect();
+                assert_eq!(counts.len(), all.len().min(top), "{ctx}: groups kept in window {w}");
+                let least = counts.iter().min().copied().unwrap_or(0);
+                let mut sorted = all.clone();
+                sorted.sort_unstable_by(|a, b| b.cmp(a));
+                assert!(sorted.get(counts.len()).is_none_or(|&c| c <= least), "{ctx}: not the top groups");
+            }
+            let windows: std::collections::BTreeSet<u64> = want.keys().map(|k| k.0).collect();
+            assert_eq!(windows.len(), per_window.len(), "{ctx}: windows");
+        }
+        let rows_counted: u64 = want.values().map(|v| v.0).sum();
+        assert_eq!(st.rows, rows_counted, "{ctx}: stats");
+        total.rows += st.rows;
+        total.blocks_skipped += st.blocks_skipped;
+        total.blocks_read += st.blocks_read;
+    }
+    total
+}
+
+#[test]
+fn aggregations_with_filters_and_field_groups_match_brute_force() {
+    let rows = gen_rows(47, 6000);
+    for (templates, flush_tokens) in [(false, false), (true, true)] {
+        let env = SimEnv::new(47);
+        let o = opts(templates, flush_tokens);
+        let db = Talus::open_with(env.clone(), &PathBuf::from("/db"), o).unwrap();
+        write_all(&db, &rows, 97);
+        assert!(db.stats().memory_rows > 0);
+        check_aggs(&db, &rows, "memory and files");
+        db.flush().unwrap();
+        let st = check_aggs(&db, &rows, "flushed");
+        assert!(st.blocks_skipped > 0 && st.blocks_read > 0, "{st:?}");
+        assert!(db.compact().unwrap() > 0);
+        let st = check_aggs(&db, &rows, "compacted");
+        assert!(st.blocks_skipped > 0 && st.blocks_read > 0, "{st:?}");
+        db.close().unwrap();
+        let db = Talus::open_with(env, &PathBuf::from("/db"), o).unwrap();
+        check_aggs(&db, &rows, "reopened");
+    }
+}
+
+#[test]
+fn group_by_field_orders_values_and_counts_text() {
+    let env = SimEnv::new(48);
+    let db = Talus::open_with(env, &PathBuf::from("/db"), opts(false, false)).unwrap();
+    let mut b = WriteBatch::new();
+    let lines = [
+        (503, "api-2", "GET /a upstream timeout", 900),
+        (200, "api-1", "GET /a ok", 12),
+        (503, "api-1", "POST /b upstream timeout", 1500),
+        (-1, "api-1", "GET /c timeout while reading", 30),
+        (200, "api-2", "GET /a ok", 8),
+    ];
+    for (i, (status, host, line, lat)) in lines.iter().enumerate() {
+        b.push(1000 + i as u64, b"web", 3, line.as_bytes()).unwrap();
+        b.field("status", *status).unwrap();
+        b.field("host", *host).unwrap();
+        b.field("latency_ms", *lat).unwrap();
+    }
+    b.push(2000, b"web", 3, b"no fields, timeout").unwrap();
+    db.write(&b).unwrap();
+    let mut a = db.aggregator();
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().unwrap();
+        }
+        let t = text("timeout");
+        db.aggregate(
+            &Aggregate::count(Query::all().filter(&t)).by_field("status").measure("latency_ms"),
+            &mut a,
+        )
+        .unwrap();
+        let got: Vec<_> = a.buckets().map(|b| (b.key, b.count, b.measured, b.sum, b.min, b.max)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (Key::Value(Value::Int(-1)), 1, 1, 30, 30, 30),
+                (Key::Value(Value::Int(503)), 2, 2, 2400, 900, 1500),
+                (Key::Missing, 1, 0, 0, 0, 0),
+            ],
+            "flushed={flushed}"
+        );
+        // Top 1 host by rows.
+        db.aggregate(&Aggregate::count(Query::all()).by_field("host").top(1), &mut a).unwrap();
+        let got: Vec<_> = a.buckets().map(|b| (b.key, b.count)).collect();
+        assert_eq!(got, vec![(Key::Value(Value::Str(b"api-1")), 3)]);
+    }
 }
