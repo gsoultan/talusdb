@@ -4,6 +4,7 @@
 //! talus-race gen    <data.bin> <rows>
 //! talus-race talus  <data.bin> <dir> <threads>
 //! talus-race rocksdb <data.bin> <dir> <threads>
+//! talus-race metrics <out dir> <threads>    (see metrics.rs)
 //! ```
 //!
 //! The dataset is a sequence of rows in TalusDB's batch layout:
@@ -11,6 +12,8 @@
 //! (little endian). Every engine ingests it in batches of `BATCH` rows,
 //! batch `i` written by thread `i % threads`, then runs the same queries.
 //! Each prints one JSON line.
+
+mod metrics;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -859,10 +862,12 @@ fn main() {
                 run_rocksdb(&rows, raw, dir, threads);
             }
         }
+        // Metrics race against Prometheus: talus-race metrics <out dir> <threads>.
+        Some("metrics") => metrics::run(Path::new(&a[2]), a[3].parse().unwrap()),
         // Runs one query over an existing TalusDB directory, many times
         // (for profiling): talus-race repeat <dir> <query> <times>.
         Some("repeat") => repeat(Path::new(&a[2]), &a[3], a[4].parse().unwrap()),
-        _ => eprintln!("usage: talus-race gen <out> <rows> | talus|rocksdb <data> <dir> <threads>"),
+        _ => eprintln!("usage: talus-race gen <out> <rows> | talus|rocksdb <data> <dir> <threads> | metrics <out dir> <threads>"),
     }
 }
 
@@ -880,7 +885,9 @@ fn repeat(dir: &Path, query: &str, times: usize) {
             "by_host" => Aggregate::count(Query::all()).by_field("host").measure("latency_ms"),
             "top_hosts" => Aggregate::count(Query::all().filter(&f_5xx)).by_field("host").top(10),
             "text" => Aggregate::count(Query::all().filter(&f_text)).measure("latency_ms"),
-            "text_by_status" => Aggregate::count(Query::all().filter(&f_text)).by_field("status").measure("latency_ms"),
+            "text_by_status" => {
+                Aggregate::count(Query::all().filter(&f_text)).by_field("status").measure("latency_ms")
+            }
             "status_per_min" => Aggregate::count(Query::all()).window(LAT_WINDOW).by_field("status"),
             _ => panic!("unknown query"),
         };
@@ -894,5 +901,9 @@ fn repeat(dir: &Path, query: &str, times: usize) {
         std::hint::black_box(st);
     }
     let st = db.aggregate(&Aggregate::count(Query::all()).by_field("host"), &mut a).unwrap();
-    eprintln!("{query}: best {:.2} ms, mean {:.2} ms, {st:?}", best * 1e3, t0.elapsed().as_secs_f64() * 1e3 / times as f64);
+    eprintln!(
+        "{query}: best {:.2} ms, mean {:.2} ms, {st:?}",
+        best * 1e3,
+        t0.elapsed().as_secs_f64() * 1e3 / times as f64
+    );
 }
