@@ -367,11 +367,31 @@ impl Local {
 
     /// Adds rows with slots `slots` and measured numbers `nums`.
     fn add_all(&mut self, slots: &[u32], nums: &[u64]) {
-        let top = slots.iter().copied().max().unwrap_or(0) as usize;
+        let top = slots.iter().copied().max().unwrap_or(0);
+        self.add_full(top, slots.iter().copied(), nums);
+    }
+
+    /// Adds rows with dictionary ids `ids`, slot `map[id]`, and measured
+    /// numbers `nums`.
+    fn add_all_mapped(&mut self, ids: &[u64], map: &[u32], nums: &[u64]) {
+        let top = map.iter().copied().max().unwrap_or(0);
+        self.add_full(top, ids.iter().map(|&id| map.get(id as usize).copied().unwrap_or(1)), nums);
+    }
+
+    /// Counts rows with dictionary ids `ids`, slot `map[id]`.
+    fn count_mapped(&mut self, ids: &[u64], map: &[u32]) {
+        for &id in ids {
+            self.add(map.get(id as usize).copied().unwrap_or(1) as usize, None);
+        }
+    }
+
+    #[inline]
+    fn add_full(&mut self, top: u32, slots: impl Iterator<Item = u32>, nums: &[u64]) {
+        let top = top as usize;
         if top >= self.full.len() {
             self.full.resize((top + 1).next_power_of_two().max(512), Full::NONE);
         }
-        for (&s, &v) in slots.iter().zip(nums) {
+        for (s, &v) in slots.zip(nums) {
             let v = v as i64;
             if let Some(e) = self.full.get_mut(s as usize) {
                 if e.n == 0 {
@@ -611,7 +631,8 @@ impl GroupKeys {
 
     /// Sets the group slot in `rows` of every row that has a value in `c`.
     /// With `only`, just the rows set in it.
-    fn fill(&mut self, t: &mut Table, c: &FieldCol, only: Option<&[u64]>) -> Result<()> {
+    /// The slot of each id of string dictionary column `c`, in `slots`.
+    fn dict_slots(&mut self, t: &mut Table, c: &FieldCol) -> Result<()> {
         if c.kind == KIND_STR
             && let Some(d) = &c.dict
         {
@@ -630,6 +651,11 @@ impl GroupKeys {
                 self.slots_ok = true;
             }
         }
+        Ok(())
+    }
+
+    fn fill(&mut self, t: &mut Table, c: &FieldCol, only: Option<&[u64]>) -> Result<()> {
+        self.dict_slots(t, c)?;
         self.recent.clear();
         // Every row has a value: one plain pass, no bitmap.
         if c.present == self.rows.len() && c.nums.len() == self.rows.len() {
@@ -1490,7 +1516,22 @@ impl Worker {
 
         // Field groups: the group slot of every row, a column at a time
         // (later kinds first, so the first kind a row has wins).
-        if p.group == GKind::Field {
+        // One string dictionary column every row has, every row selected:
+        // slots straight from its ids, no per-row slot array.
+        let direct = match cols.group {
+            [None, None, None, Some(c)]
+                if p.group == GKind::Field
+                    && c.dict.is_some()
+                    && c.present == n
+                    && c.nums.len() == n
+                    && count_bits(sel, lo, hi) == (hi - lo) as u64 =>
+            {
+                keys.dict_slots(table, c)?;
+                Some(c.nums.as_slice())
+            }
+            _ => None,
+        };
+        if p.group == GKind::Field && direct.is_none() {
             keys.rows.clear();
             keys.rows.resize(n, Local::slot(MISSING) as u32);
             // Few rows selected: work out the slots of those rows only.
@@ -1531,6 +1572,20 @@ impl Worker {
                     table.acc(w, UNSET)?.add_many(count, &ms);
                     st.rows += count;
                 }
+            } else if let Some(ids) = direct {
+                let ids = ids.get(i..j).unwrap_or_default();
+                match (full, p.measure) {
+                    (Some(nums), _) => {
+                        local.add_all_mapped(ids, &keys.slots, nums.get(i..j).unwrap_or_default())
+                    }
+                    (None, false) => local.count_mapped(ids, &keys.slots),
+                    (None, true) => {
+                        for (r, &id) in (i..j).zip(ids) {
+                            local.add(keys.slots.get(id as usize).copied().unwrap_or(1) as usize, measure(r));
+                        }
+                    }
+                }
+                st.rows += local.flush(table, w)?;
             } else if p.group == GKind::Field && count_bits(sel, i, j) == (j - i) as u64 {
                 // Every row of the run selected: a plain pass over slots.
                 let slots = keys.rows.get(i..j).unwrap_or_default();

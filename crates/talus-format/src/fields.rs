@@ -892,8 +892,12 @@ impl FieldCol {
                                 return Err(Error::Corrupt("int dictionary id"));
                             }
                             self.int_values.extend_from_slice(u);
-                            self.nums
-                                .extend(self.codes.iter().map(|&d| u.get(d as usize).copied().unwrap_or(0)));
+                            // Ids are below 16: a lookup with no bounds check.
+                            self.nums.extend(
+                                self.codes.iter().map(|&d| {
+                                    uniq.get(d as usize & (INT_DICT_MAX - 1)).copied().unwrap_or(0)
+                                }),
+                            );
                             return self.finish_decode(&p);
                         }
                         intcol::decode(&mut p, present, &mut self.dense)?;
