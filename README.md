@@ -57,15 +57,17 @@ scans with a limit read only the newest blocks.
 Race on 10 million log rows with four fields each, against ClickHouse,
 VictoriaLogs and RocksDB: TalusDB finds every row of one trace in 2.3 ms
 (ClickHouse 4.1, VictoriaLogs 3.4, RocksDB 1.9 s), the last 100 server
-errors of one host in 5 ms (10.5, 82 and 40 ms), and slow requests in a
-time range in 7.8 ms (10, 45 and 258 ms), with 41% less disk than
-ClickHouse and 22% less than VictoriaLogs (62% and 50% less for data older
-than a day). Counting rows that contain a word takes 30 ms for data older
-than a day (ClickHouse 113 ms, VictoriaLogs 236 ms) and 112 ms for recent
+errors of one host in 3 ms (9.1, 82 and 40 ms), and slow requests in a
+time range in 0.8 ms (5.7, 45 and 258 ms), with 31% less disk than
+ClickHouse and 22% less than VictoriaLogs (55% and 50% less for data older
+than a day). Counting rows that contain a word takes 31 ms for data older
+than a day (ClickHouse 117 ms, VictoriaLogs 236 ms) and 120 ms for recent
 data, level with ClickHouse. A count over 1 M rows takes 0.1 ms from the
-file index (ClickHouse 3.0 ms, VictoriaLogs 23 ms) and errors by source
-10 ms (19 and 59 ms). Grouping by a field is where ClickHouse leads: rows
-per host in 37 ms against 13 ms (VictoriaLogs 198 ms). Against RocksDB and Pebble
+file index (ClickHouse 3.1 ms, VictoriaLogs 23 ms) and errors by source
+6 ms (23 and 59 ms). Grouping by a field reads only the columns it needs:
+rows per host in 11 ms (ClickHouse 15 ms, VictoriaLogs 198 ms) and rows
+per minute and status in 9.5 ms (29 and 129 ms); on one thread ClickHouse
+still leads on two of three group-bys. Against RocksDB and Pebble
 without fields: 2 to 8x faster ingest with 1.6 to 3.5x less CPU, 2.4x less
 disk and 1.9 to 4.5x faster time-range scans. Details and caveats in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
