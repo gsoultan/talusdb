@@ -113,6 +113,20 @@ for b in agg.buckets() {
 }
 ```
 
+## Collecting many nodes on a hub
+
+A database can stream everything written to it to a central hub, with no
+change to application code: a `SYNC` file in the database folder (or the
+`TALUS_HUB` and `TALUS_HUB_TOKEN` environment variables) switches it on.
+The node resumes exactly where it stopped after restarts and outages, keeps
+unsent data up to a size cap while offline, and the hub stores nothing
+twice. See [docs/SYNC.md](docs/SYNC.md).
+
+```sh
+TALUS_HUB_TOKENS=s3cret talus-hub serve --dir /var/lib/talus-hub --listen 0.0.0.0:7070
+TALUS_HUB_TOKEN=s3cret talus-hub enable /var/lib/myapp/logs --hub tcp://hub:7070 --node web-7
+```
+
 ## Building and testing
 
 ```sh
@@ -134,3 +148,5 @@ Crates so far:
 - `talus-wal`: segmented write-ahead log with group commit and crash-safe replay
 - `talus-env`: file/clock layer with a simulated environment for crash and fault tests
 - `talus-testkit`: allocation counter and log generator for tests and benchmarks
+- `talus-ship`: wire protocol and TCP transport for shipping a database's log to a hub
+- `talus-hub`: the hub that collects many nodes, as a library and the `talus-hub` binary

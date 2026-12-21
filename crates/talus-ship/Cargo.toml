@@ -1,0 +1,16 @@
+[package]
+name = "talus-ship"
+description = "Wire protocol and TCP transport for shipping TalusDB logs to a hub."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+crc32c.workspace = true
+lz4.workspace = true
+talus-wal.workspace = true
+
+[lints]
+workspace = true

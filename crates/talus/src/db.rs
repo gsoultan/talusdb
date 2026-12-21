@@ -18,6 +18,7 @@ use crate::compact::{self, CompactScratch, EnvWriter};
 use crate::datafile::{self, DataFile, FlushScratch, WriteOpts};
 use crate::error::{Error, Result};
 use crate::manifest::{self, Record};
+use crate::sync::{self, SyncConfig, SyncState, SyncStats};
 
 /// Database settings.
 #[derive(Debug, Clone, Copy)]
@@ -182,7 +183,7 @@ pub(crate) struct ShardState {
 
 pub(crate) struct Shard<E: Env> {
     id: u32,
-    wal: Wal<E>,
+    pub(crate) wal: Wal<E>,
     pub state: Mutex<ShardState>,
     /// Signalled when a flush finishes (writers waiting for room, `flush`).
     room: Condvar,
@@ -191,9 +192,9 @@ pub(crate) struct Shard<E: Env> {
 }
 
 pub(crate) struct Inner<E: Env> {
-    env: E,
+    pub(crate) env: E,
     data_dir: PathBuf,
-    opts: Options,
+    pub(crate) opts: Options,
     pub shards: Vec<Shard<E>>,
     /// Live data files of every shard. Lock order: `files`, then a shard's
     /// `state`; a flush moves rows from a shard buffer to a file holding
@@ -213,6 +214,8 @@ pub(crate) struct Inner<E: Env> {
     compactions: AtomicU64,
     /// One compaction at a time (background thread or `compact`).
     compact_lock: Mutex<CompactScratch>,
+    /// Hub sync, if switched on (DESIGN.md 13.5).
+    sync: Option<Arc<SyncState>>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -248,7 +251,7 @@ fn thread_slot() -> usize {
     })
 }
 
-fn shard_dir(dir: &Path, k: usize) -> PathBuf {
+pub(crate) fn shard_dir(dir: &Path, k: usize) -> PathBuf {
     dir.join("wal").join(format!("shard-{k:03}"))
 }
 
@@ -262,7 +265,42 @@ impl Talus<RealEnv> {
 impl<E: Env + Clone> Talus<E> {
     /// Opens (or creates) the database in `dir`, recovering anything a crash
     /// left in the write-ahead logs.
+    ///
+    /// If a `SYNC` file in `dir` or the `TALUS_HUB` and `TALUS_HUB_TOKEN`
+    /// environment variables are set, the database also streams its data to
+    /// that hub in the background (see [`crate::sync`]).
     pub fn open_with(env: E, dir: &Path, opts: Options) -> Result<Self> {
+        let sync = match SyncConfig::detect(&env, dir)? {
+            Some(cfg) => {
+                let shipper = talus_ship::TcpShipper::new(&cfg.hub, &cfg.token)
+                    .map_err(|_| Error::InvalidOptions("sync hub address"))?
+                    .with_timeout(Duration::from_secs(10));
+                Some((cfg, Box::new(shipper) as Box<dyn talus_ship::Shipper>))
+            }
+            None => None,
+        };
+        Self::open_inner(env, dir, opts, sync)
+    }
+
+    /// Opens the database and streams it to a hub through `shipper`, as
+    /// `config` says, whatever the `SYNC` file and environment say. For
+    /// tests and for custom transports.
+    pub fn open_synced(
+        env: E,
+        dir: &Path,
+        opts: Options,
+        config: SyncConfig,
+        shipper: Box<dyn talus_ship::Shipper>,
+    ) -> Result<Self> {
+        Self::open_inner(env, dir, opts, Some((config, shipper)))
+    }
+
+    fn open_inner(
+        env: E,
+        dir: &Path,
+        opts: Options,
+        sync: Option<(SyncConfig, Box<dyn talus_ship::Shipper>)>,
+    ) -> Result<Self> {
         opts.validate()?;
         let data_dir = dir.join("data");
         let manifest_dir = dir.join("manifest");
@@ -306,6 +344,16 @@ impl<E: Env + Clone> Talus<E> {
             files.push(Arc::new(f));
         }
         let next_file = state.next_file.max(state.files.keys().next_back().map_or(1, |n| n + 1)).max(1);
+        let sync = match sync {
+            Some((cfg, shipper)) => {
+                let s = sync::Setup::open(&env, dir, shards, cfg, shipper)?;
+                for k in 0..shards {
+                    s.set_flushed(k, state.replay_from.get(&(k as u32)).map_or(0, |l| l.segment));
+                }
+                Some(s)
+            }
+            None => None,
+        };
 
         // 3. Shards.
         let mut shard_list = Vec::with_capacity(shards);
@@ -344,6 +392,7 @@ impl<E: Env + Clone> Talus<E> {
             compaction: (Mutex::new((false, true)), Condvar::new()),
             compactions: AtomicU64::new(0),
             compact_lock: Mutex::new(CompactScratch::default()),
+            sync: sync.as_ref().map(|s| Arc::clone(&s.state)),
         });
 
         // 4. Replay each shard's log into memory, flushing inline when full.
@@ -391,6 +440,15 @@ impl<E: Env + Clone> Talus<E> {
             let t = std::thread::Builder::new()
                 .name("talus-retention".into())
                 .spawn(move || inner.retention_loop())
+                .map_err(Error::from)?;
+            threads.push(t);
+        }
+        if let Some(setup) = sync {
+            let inner = Arc::clone(&db.inner);
+            let dir = dir.to_path_buf();
+            let t = std::thread::Builder::new()
+                .name("talus-sync".into())
+                .spawn(move || sync::run(inner, dir, setup))
                 .map_err(Error::from)?;
             threads.push(t);
         }
@@ -535,7 +593,20 @@ impl<E: Env> Talus<E> {
         Ok(n)
     }
 
+    /// The options the database was opened with.
+    pub fn options(&self) -> &Options {
+        &self.inner.opts
+    }
+
+    /// What hub sync has done, or `None` if sync is off.
+    pub fn sync_stats(&self) -> Option<SyncStats> {
+        self.inner.sync.as_ref().map(|s| s.stats())
+    }
+
     fn shutdown(&mut self) {
+        if let Some(s) = &self.inner.sync {
+            s.request_stop();
+        }
         *lock(&self.inner.retention.0) = true;
         self.inner.retention.1.notify_all();
         lock(&self.inner.compaction.0).0 = true;
@@ -1000,7 +1071,12 @@ impl<E: Env> Inner<E> {
         // Log segments wholly before the flushed rows are no longer needed. A
         // failure here only leaves extra segments behind, which the next
         // successful release (or open) removes.
-        let _ = shard.wal.release_before(replay_from.segment);
+        // With hub sync on, segments the hub has not acknowledged stay too.
+        let release = match &self.sync {
+            Some(s) => s.release_limit(shard.id as usize, replay_from.segment),
+            None => replay_from.segment,
+        };
+        let _ = shard.wal.release_before(release);
         Ok(Some(file))
     }
 }

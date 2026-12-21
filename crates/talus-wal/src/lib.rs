@@ -41,9 +41,11 @@
 mod error;
 mod format;
 mod replay;
+mod tail;
 mod writer;
 
 pub use error::{Error, Result};
 pub use format::{HEADER_LEN, RECORD_HEADER_LEN};
 pub use replay::{ReplayStats, replay};
+pub use tail::{Tail, TailRead};
 pub use writer::{Durability, Lsn, Options, Stats, Wal};
