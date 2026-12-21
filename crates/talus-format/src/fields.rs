@@ -823,7 +823,9 @@ impl FieldCol {
                         r = if i == 0 {
                             gap
                         } else {
-                            r.checked_add(gap + 1).ok_or(Error::Corrupt("presence"))?
+                            gap.checked_add(1)
+                                .and_then(|g| r.checked_add(g))
+                                .ok_or(Error::Corrupt("presence"))?
                         };
                         if r >= rows as u64 {
                             return Err(Error::Corrupt("presence row out of range"));
@@ -1298,5 +1300,17 @@ mod tests {
         let mut t = Vec::new();
         for_each_inner_token(b"a connection refused b", |x| t.push(x.to_vec()));
         assert_eq!(t, vec![b"connection".to_vec(), b"refused".to_vec()]);
+    }
+
+    /// Fuzz find: a presence gap of `u64::MAX` overflowed `gap + 1`.
+    #[test]
+    fn huge_presence_gap_is_an_error() {
+        let data = [
+            253u8, 2, 2, 2, 255, 2, 2, 2, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1, 1, 255,
+            0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            255, 255, 255, 255, 1, 0, 1, 253, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 35, 42,
+        ];
+        let mut d = DecodedFields::new();
+        assert!(d.decode(&data[1..], 253 * 3, &mut Codecs::new()).is_err());
     }
 }
