@@ -383,9 +383,11 @@ fn compaction_keeps_every_row_and_shrinks_storage() {
 
     let o = compacting(3, 60_000);
     let db = Talus::open_with(env.clone(), &dir(), o).unwrap();
-    let n = db.compact().unwrap();
+    // The background thread starts with work pending and may finish the
+    // merges before `compact` runs, so count compactions since open.
+    db.compact().unwrap();
     let after = db.stats();
-    assert!(n > 0 && after.files < before.files, "{before:?} {after:?}");
+    assert!(after.compactions > 0 && after.files < before.files, "{before:?} {after:?}");
     assert!(after.file_bytes < before.file_bytes, "zstd should be smaller: {before:?} {after:?}");
     let got = collect(&db, &Query::all());
     assert_time_order(&got);
