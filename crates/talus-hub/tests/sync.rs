@@ -190,6 +190,8 @@ fn rows_reach_the_hub_tagged_with_their_node() {
     for (k, (i, n)) in rows.iter().enumerate() {
         assert_eq!((*i, n.as_str()), (k as i64, "edge-1"));
     }
+    // Rows can be read at the hub before the node hears that they arrived.
+    wait_for("acknowledgments", || stats(&node).records >= 20);
     let st = stats(&node);
     assert!(st.connected);
     assert_eq!(st.node, "edge-1");
