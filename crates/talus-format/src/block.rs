@@ -317,7 +317,7 @@ impl BlockBuilder {
             patch(out, at)?;
         }
 
-        let crc = crc32c::crc32c(out.get(start..).unwrap_or(&[]));
+        let crc = bytesum::crc32c(out.get(start..).unwrap_or(&[]));
         out.extend_from_slice(&crc.to_le_bytes());
 
         self.ts.clear();
@@ -399,7 +399,7 @@ fn parts(block: &[u8]) -> Result<Parts<'_>> {
     let (data, crc) = block.split_at(body_len);
     let mut crc_bytes = [0u8; 4];
     crc_bytes.copy_from_slice(crc);
-    if crc32c::crc32c(data) != u32::from_le_bytes(crc_bytes) {
+    if bytesum::crc32c(data) != u32::from_le_bytes(crc_bytes) {
         return Err(Error::Checksum);
     }
     let (meta, series) = read_header(data)?;
