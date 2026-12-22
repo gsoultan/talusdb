@@ -286,7 +286,7 @@ pub fn write_message(w: &mut impl Write, m: &Message<'_>, scratch: &mut Vec<u8>)
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "message too large"));
     }
     let len = (body.len() as u32).to_le_bytes();
-    let crc = crc32c::crc32c(body).to_le_bytes();
+    let crc = bytesum::crc32c(body).to_le_bytes();
     if let Some(h) = scratch.get_mut(..4) {
         h.copy_from_slice(&len);
     }
@@ -311,7 +311,7 @@ pub fn read_message<'b>(r: &mut impl Read, buf: &'b mut Vec<u8>) -> io::Result<M
     buf.clear();
     buf.resize(len, 0);
     r.read_exact(buf)?;
-    if crc32c::crc32c(buf) != u32::from_le_bytes(crc) {
+    if bytesum::crc32c(buf) != u32::from_le_bytes(crc) {
         return Err(bad("message checksum"));
     }
     Message::decode(buf)

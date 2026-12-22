@@ -8,9 +8,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-crc32c.workspace = true
+bytesum.workspace = true
 lz4.workspace = true
-memchr.workspace = true
+bytehunt.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]

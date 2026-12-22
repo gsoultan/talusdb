@@ -51,6 +51,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "bytehunt"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ccb0965b27ab41955e9ede24489690e70b0cbfece856116d1f4cbf3dde8e974"
+
+[[package]]
+name = "bytesum"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e98516e4dc46e2d16808fd7521b8285d60e70a46adb82e7d615bae5b7ee017b4"
+
+[[package]]
 name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -125,15 +137,6 @@ name = "clap_lex"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
-
-[[package]]
-name = "crc32c"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
-dependencies = [
- "rustc_version",
-]
 
 [[package]]
 name = "criterion"
@@ -487,15 +490,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
-name = "rustc_version"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
-dependencies = [
- "semver",
-]
-
-[[package]]
 name = "rustix"
 version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -528,12 +522,6 @@ checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
 ]
-
-[[package]]
-name = "semver"
-version = "1.0.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
@@ -610,8 +598,8 @@ dependencies = [
 name = "talus"
 version = "0.1.0"
 dependencies = [
+ "bytehunt",
  "looma",
- "memchr",
  "proptest",
  "talus-env",
  "talus-format",
@@ -631,10 +619,10 @@ dependencies = [
 name = "talus-format"
 version = "0.1.0"
 dependencies = [
- "crc32c",
+ "bytehunt",
+ "bytesum",
  "criterion",
  "lz4",
- "memchr",
  "proptest",
  "talus-testkit",
  "zstd",
@@ -655,7 +643,7 @@ dependencies = [
 name = "talus-ship"
 version = "0.1.0"
 dependencies = [
- "crc32c",
+ "bytesum",
  "lz4",
  "talus-wal",
 ]
@@ -668,7 +656,7 @@ version = "0.1.0"
 name = "talus-wal"
 version = "0.1.0"
 dependencies = [
- "crc32c",
+ "bytesum",
  "criterion",
  "proptest",
  "talus-env",

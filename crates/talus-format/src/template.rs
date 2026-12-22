@@ -186,7 +186,7 @@ pub struct Pattern {
     compiled: bool,
     /// Longest fixed piece of the pattern: a line without it cannot match,
     /// which is cheaper to rule out than matching the line.
-    needle: Option<memchr::memmem::Finder<'static>>,
+    needle: Option<bytehunt::Finder<'static>>,
     tmpl: Vec<u8>,
     measure: Option<usize>,
     /// (slot, kind, value, width) a matching line must have; the width is
@@ -296,7 +296,7 @@ impl Pattern {
         }
         if best.1 - best.0 >= 3 {
             let piece = self.line.get(best.0..best.1).unwrap_or_default();
-            self.needle = Some(memchr::memmem::Finder::new(piece).into_owned());
+            self.needle = Some(bytehunt::Finder::new(piece).into_owned());
         }
         self.compiled = true;
         Ok(())
@@ -963,7 +963,7 @@ impl TemplateDecoder {
         // Per template (and the raw id `nt`): 0 no, 1 yes, 2 unsure.
         self.kinds.clear();
         if literal_only {
-            let finder = memchr::memmem::Finder::new(needle);
+            let finder = bytehunt::Finder::new(needle);
             let p = self.payload.as_slice();
             for t in 0..nt {
                 let (a, b) =
