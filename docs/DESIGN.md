@@ -773,7 +773,7 @@ What exists now (`talus-format/src/fields.rs`, `fuse.rs`,
 - **Evaluation** runs one filter node at a time over the whole block, into
   64-row bitmaps, with the rows still possible passed down so `and`
   branches look only at surviving rows. String equality on a dictionary
-  column compares ids. Text runs last, with a `memchr` substring search
+  column compares ids. Text runs last, with a `bytehunt` substring search
   over the whole body buffer of a plain block, and only on candidate rows.
   Bodies are decompressed only for blocks with rows left; in the cold tier,
   only the selected rows are rebuilt from templates.
@@ -830,7 +830,7 @@ Built in step 5c (`Talus::aggregate`, `crates/talus/src/agg.rs`):
 - Templated (cold) blocks are matched against the pattern template by
   template, and numbers come from the variable columns without rebuilding a
   line. Plain blocks are decompressed; the longest literal of the pattern is
-  searched first (`memchr`), and only lines containing it are split.
+  searched first (`bytehunt`), and only lines containing it are split.
 - Blocks are shared out to the looma pool in fixed shares of a few blocks
   (so a repeated query gives each thread the same blocks). Each thread has
   its own buffers and group table; tables merge at the end. Repeated
@@ -1442,7 +1442,7 @@ talusdb/
   docs/DESIGN.md, docs/ARCHITECTURE.md
 ```
 
-Planned dependencies (kept small on purpose): `zstd`, `lz4_flex`, `crc32c`,
+Planned dependencies (kept small on purpose): `zstd`, `lz4_flex`, `bytesum`, `bytehunt`,
 `xorf` (binary fuse filters), `memmap2`, `parking_lot`, `thiserror`; dev:
 `criterion`, `proptest`, `tempfile`. No Tokio.
 

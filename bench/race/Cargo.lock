@@ -36,6 +36,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "bytehunt"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ccb0965b27ab41955e9ede24489690e70b0cbfece856116d1f4cbf3dde8e974"
+
+[[package]]
+name = "bytesum"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e98516e4dc46e2d16808fd7521b8285d60e70a46adb82e7d615bae5b7ee017b4"
+
+[[package]]
 name = "bzip2-sys"
 version = "0.1.13+1.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -81,15 +93,6 @@ dependencies = [
  "glob",
  "libc",
  "libloading",
-]
-
-[[package]]
-name = "crc32c"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
-dependencies = [
- "rustc_version",
 ]
 
 [[package]]
@@ -306,25 +309,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
-name = "rustc_version"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
-dependencies = [
- "semver",
-]
-
-[[package]]
 name = "rustflags"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a39e0e9135d7a7208ee80aa4e3e4b88f0f5ad7be92153ed70686c38a03db2e63"
-
-[[package]]
-name = "semver"
-version = "1.0.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "shlex"
@@ -353,10 +341,11 @@ dependencies = [
 name = "talus"
 version = "0.1.0"
 dependencies = [
+ "bytehunt",
  "looma",
- "memchr",
  "talus-env",
  "talus-format",
+ "talus-ship",
  "talus-wal",
 ]
 
@@ -368,9 +357,9 @@ version = "0.1.0"
 name = "talus-format"
 version = "0.1.0"
 dependencies = [
- "crc32c",
+ "bytehunt",
+ "bytesum",
  "lz4",
- "memchr",
  "zstd",
 ]
 
@@ -385,6 +374,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "talus-ship"
+version = "0.1.0"
+dependencies = [
+ "bytesum",
+ "lz4",
+ "talus-wal",
+]
+
+[[package]]
 name = "talus-testkit"
 version = "0.1.0"
 
@@ -392,7 +390,7 @@ version = "0.1.0"
 name = "talus-wal"
 version = "0.1.0"
 dependencies = [
- "crc32c",
+ "bytesum",
  "talus-env",
 ]
 

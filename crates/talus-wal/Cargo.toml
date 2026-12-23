@@ -8,7 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-crc32c.workspace = true
+bytesum.workspace = true
 talus-env.workspace = true
 
 [dev-dependencies]

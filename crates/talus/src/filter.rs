@@ -11,7 +11,7 @@
 use core::fmt;
 use core::ops;
 
-use memchr::memmem::Finder;
+use bytehunt::Finder;
 use talus_format::fields::{
     self, BlockIndex, DecodedFields, FieldCol, KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_STR, RawIter, Value,
 };

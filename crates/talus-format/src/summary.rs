@@ -81,7 +81,7 @@ pub fn split(section: &[u8], blocks: usize, offsets: &mut Vec<u32>) -> Result<()
     let (body, crc) = section.split_at(body_len);
     let mut c4 = [0u8; 4];
     c4.copy_from_slice(crc);
-    if crc32c::crc32c(body) != u32::from_le_bytes(c4) {
+    if bytesum::crc32c(body) != u32::from_le_bytes(c4) {
         return Err(Error::Checksum);
     }
     offsets.clear();
@@ -132,7 +132,7 @@ mod tests {
         b.finish(&mut sec);
         b.add(1, 1);
         b.finish(&mut sec);
-        let crc = crc32c::crc32c(&sec);
+        let crc = bytesum::crc32c(&sec);
         sec.extend_from_slice(&crc.to_le_bytes());
         let mut offs = Vec::new();
         split(&sec, 3, &mut offs).unwrap();
