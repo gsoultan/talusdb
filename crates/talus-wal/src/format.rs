@@ -42,7 +42,7 @@ pub(crate) fn header(segment: u64) -> [u8; HEADER_LEN] {
     {
         *d = *s;
     }
-    let crc = crc32c::crc32c(h.get(..HEADER_LEN - 4).unwrap_or_default());
+    let crc = bytesum::crc32c(h.get(..HEADER_LEN - 4).unwrap_or_default());
     if let Some(tail) = h.get_mut(HEADER_LEN - 4..) {
         tail.copy_from_slice(&crc.to_le_bytes());
     }
@@ -59,9 +59,9 @@ pub(crate) fn check_header(h: &[u8], segment: u64) -> Result<()> {
 #[inline]
 pub(crate) fn record_crc(segment: u64, payload: &[u8]) -> u32 {
     let len = payload.len() as u32;
-    let c = crc32c::crc32c(&segment.to_le_bytes());
-    let c = crc32c::crc32c_append(c, &len.to_le_bytes());
-    crc32c::crc32c_append(c, payload)
+    let c = bytesum::crc32c(&segment.to_le_bytes());
+    let c = bytesum::crc32c_append(c, &len.to_le_bytes());
+    bytesum::crc32c_append(c, payload)
 }
 
 /// Appends a framed record.
@@ -107,5 +107,12 @@ mod tests {
         assert_eq!(get_record(&b, 5), Some(&b"hello"[..]));
         assert_eq!(get_record(&b, 6), None);
         assert_eq!(get_record(&b[..10], 5), None);
+    }
+
+    /// Existing logs must stay readable whichever crate computes CRC-32C, so
+    /// this value is written out instead of computed.
+    #[test]
+    fn record_checksum_never_changes() {
+        assert_eq!(record_crc(5, b"hello"), 0x0a84_a139);
     }
 }

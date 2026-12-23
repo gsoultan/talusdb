@@ -59,7 +59,7 @@ impl ColRange {
 
     /// Checks `bytes` (the range read from the file) against the checksum.
     pub fn check(&self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() != self.len as usize || crc32c::crc32c(bytes) != self.crc {
+        if bytes.len() != self.len as usize || bytesum::crc32c(bytes) != self.crc {
             return Err(Error::Checksum);
         }
         Ok(())
@@ -92,7 +92,7 @@ pub fn entry_of(block: &[u8], scratch: &mut Vec<u64>, out: &mut Vec<u8>) -> Resu
                 kind: 0,
                 off: u32::try_from(off).map_err(|_| Error::TooLarge("block"))?,
                 len: u32::try_from(len).map_err(|_| Error::TooLarge("block"))?,
-                crc: crc32c::crc32c(b),
+                crc: bytesum::crc32c(b),
             })
         };
         if id != block::COL_FIELDS {
@@ -161,7 +161,7 @@ pub fn finish(entries: &[u8], starts: &[u32], out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&s.to_le_bytes());
     }
     let len = u32::try_from(out.len() - at).map_err(|_| Error::TooLarge("column map"))?;
-    let crc = crc32c::crc32c(out.get(at..).unwrap_or_default());
+    let crc = bytesum::crc32c(out.get(at..).unwrap_or_default());
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(())
@@ -188,7 +188,7 @@ impl ColumnMap {
         let n = section.len().checked_sub(8).ok_or(Error::Corrupt("column map too short"))?;
         let (body, trailer) = section.split_at(n);
         let mut c = Cursor::new(trailer);
-        if c.u32()? as usize != n || c.u32()? != crc32c::crc32c(body) {
+        if c.u32()? as usize != n || c.u32()? != bytesum::crc32c(body) {
             return Err(Error::Checksum);
         }
         let offs_len = (blocks + 1).checked_mul(4).ok_or(Error::Corrupt("column map"))?;

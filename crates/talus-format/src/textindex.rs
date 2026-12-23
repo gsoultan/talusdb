@@ -351,7 +351,7 @@ impl WordIndexReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use memchr::memmem::Finder;
+    use bytehunt::Finder;
     use proptest::prelude::*;
 
     fn index(lines: &[&[u8]]) -> Vec<u8> {

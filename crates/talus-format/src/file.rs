@@ -242,7 +242,7 @@ impl<W: Write> FileWriter<W> {
         let entry: &[u8] = if index.is_empty() { &[0, 0] } else { index };
         self.has_fields |= entry != [0, 0] || !ids.is_empty();
         self.entries.extend_from_slice(entry);
-        self.entries.extend_from_slice(&crc32c::crc32c(entry).to_le_bytes());
+        self.entries.extend_from_slice(&bytesum::crc32c(entry).to_le_bytes());
         self.entry_offs
             .push(u32::try_from(self.entries.len()).map_err(|_| Error::TooLarge("fields section"))?);
         for &(key, h) in ids {
@@ -320,7 +320,7 @@ impl<W: Write> FileWriter<W> {
                 varint::put_u64(&mut tail, u64::from(*key));
                 f.finish(&mut tail)?;
             }
-            let crc = crc32c::crc32c(&tail);
+            let crc = bytesum::crc32c(&tail);
             tail.extend_from_slice(&crc.to_le_bytes());
             fields_tail = u32::try_from(tail.len()).map_err(|_| Error::TooLarge("fields section"))?;
             fields_len = u32::try_from(self.entries.len() + tail.len())
@@ -331,7 +331,7 @@ impl<W: Write> FileWriter<W> {
         }
         let mut summaries_len = 0u32;
         if self.summarized {
-            let crc = crc32c::crc32c(&self.summaries);
+            let crc = bytesum::crc32c(&self.summaries);
             self.summaries.extend_from_slice(&crc.to_le_bytes());
             summaries_len = u32::try_from(self.summaries.len()).map_err(|_| Error::TooLarge("summaries"))?;
             self.w.write_all(&self.summaries)?;
@@ -357,10 +357,10 @@ impl<W: Write> FileWriter<W> {
         f.extend_from_slice(&self.meta.rows.to_le_bytes());
         f.extend_from_slice(&self.meta.min_ts.to_le_bytes());
         f.extend_from_slice(&self.meta.max_ts.to_le_bytes());
-        f.extend_from_slice(&crc32c::crc32c(&self.index).to_le_bytes());
+        f.extend_from_slice(&bytesum::crc32c(&self.index).to_le_bytes());
         f.extend_from_slice(&tables_len.to_le_bytes());
-        f.extend_from_slice(&crc32c::crc32c(&tb).to_le_bytes());
-        let crc = crc32c::crc32c(&f);
+        f.extend_from_slice(&bytesum::crc32c(&tb).to_le_bytes());
+        let crc = bytesum::crc32c(&f);
         f.extend_from_slice(&crc.to_le_bytes());
         self.w.write_all(&f)?;
         self.w.flush()?;
@@ -422,7 +422,7 @@ pub fn check_entry(bytes: &[u8]) -> Result<&[u8]> {
     let (body, crc) = bytes.split_at(n);
     let mut c = [0u8; 4];
     c.copy_from_slice(crc);
-    if crc32c::crc32c(body) != u32::from_le_bytes(c) {
+    if bytesum::crc32c(body) != u32::from_le_bytes(c) {
         return Err(Error::Checksum);
     }
     Ok(body)
@@ -462,7 +462,7 @@ fn parse_footer(footer: &[u8]) -> Result<Footer> {
     let (body, crc) = footer.split_at(FOOTER_LEN - 4);
     let mut crc_bytes = [0u8; 4];
     crc_bytes.copy_from_slice(crc);
-    if crc32c::crc32c(body) != u32::from_le_bytes(crc_bytes) {
+    if bytesum::crc32c(body) != u32::from_le_bytes(crc_bytes) {
         return Err(Error::Checksum);
     }
     let mut c = Cursor::new(body);
@@ -549,12 +549,12 @@ impl<'a> FileReader<'a> {
             return Err(Error::Corrupt("index does not end at footer"));
         }
         let index = data.get(index_at..footer_at).ok_or(Error::Corrupt("index"))?;
-        if crc32c::crc32c(index) != f.index_crc {
+        if bytesum::crc32c(index) != f.index_crc {
             return Err(Error::Checksum);
         }
         let tables_at = index_at.checked_sub(f.tables_len as usize).ok_or(Error::Corrupt("tables offset"))?;
         let tb = data.get(tables_at..index_at).ok_or(Error::Corrupt("tables"))?;
-        if crc32c::crc32c(tb) != f.tables_crc {
+        if bytesum::crc32c(tb) != f.tables_crc {
             return Err(Error::Checksum);
         }
         let tables = tables::decode(tb)?;
@@ -893,7 +893,7 @@ mod tests {
         let f = &mut file[n - FOOTER_LEN..];
         f[4] = 2;
         f[8..16].copy_from_slice(&index_at.to_le_bytes());
-        let crc = crc32c::crc32c(&f[..FOOTER_LEN - 4]);
+        let crc = bytesum::crc32c(&f[..FOOTER_LEN - 4]);
         f[FOOTER_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
         let r = FileReader::open(&file).unwrap();
         assert_eq!(r.meta().rows, 2);
