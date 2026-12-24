@@ -290,6 +290,7 @@ impl<E: Env + Clone> Talus<E> {
             Some(cfg) => {
                 let shipper = talus_ship::TcpShipper::new(&cfg.hub, &cfg.token)
                     .map_err(|_| Error::InvalidOptions("sync hub address"))?
+                    .with_ca(cfg.ca.clone())
                     .with_timeout(Duration::from_secs(10));
                 Some((cfg, Box::new(shipper) as Box<dyn talus_ship::Shipper>))
             }

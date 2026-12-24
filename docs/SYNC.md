@@ -11,8 +11,12 @@ this page is how to use it and what it guarantees.
 
 ```sh
 export TALUS_HUB_TOKENS=token-for-fleet-a,token-for-fleet-b
-talus-hub serve --dir /var/lib/talus-hub --listen 0.0.0.0:7070
+talus-hub serve --dir /var/lib/talus-hub --listen 0.0.0.0:7070 \
+  --tls-cert /etc/talus-hub/cert.pem --tls-key /etc/talus-hub/key.pem
 ```
+
+Without `--tls-cert` and `--tls-key` nothing is encrypted; see
+[Encryption](#encryption) for how to make them.
 
 The hub is an ordinary TalusDB database in `--dir`, so everything the
 engine does (fields, filters, aggregations, retention, compaction) works on
@@ -29,21 +33,61 @@ database, in this order:
 
    ```sh
    export TALUS_HUB_TOKEN=token-for-fleet-a
-   talus-hub enable /var/lib/myapp/logs --hub tcp://hub.internal:7070 --node web-7
+   talus-hub enable /var/lib/myapp/logs --hub tls://hub.internal:7070 \
+     --ca /etc/myapp/hub-cert.pem --node web-7
    ```
 
-   The file is readable by its owner only, since it holds the token.
+   Leave out `--ca` if the hub's certificate comes from an authority the
+   operating system trusts. The file is readable by its owner only, since it holds the token.
    `talus-hub disable DIR` removes it. Both take effect at the next open.
-2. The environment variables `TALUS_HUB` (`tcp://host:port`),
-   `TALUS_HUB_TOKEN` and optionally `TALUS_NODE`.
+2. The environment variables `TALUS_HUB` (`tls://host:port`),
+   `TALUS_HUB_TOKEN` and optionally `TALUS_HUB_CA` and `TALUS_NODE`.
 
 Without a node name, the database generates a random one once and keeps it
 in `ship/ID`. From Rust, `talus::sync::enable` writes the same file, and
 `Talus::sync_stats()` reports progress (connected, records and bytes
 acknowledged, positions, last error).
 
-`SYNC` file keys: `hub`, `token`, `node`, `max_backlog` (bytes, default
+`SYNC` file keys: `hub`, `token`, `ca` (absolute path), `node`, `max_backlog` (bytes, default
 1 GiB over all shards) and `poll_ms` (default 200).
+
+## Encryption
+
+A `tls://` hub address encrypts the connection with TLS 1.3. The node checks
+the hub's certificate before it sends its token, and stays disconnected if
+the check fails: it never falls back to plain TCP, and there is no setting
+to skip the check. Meanwhile its data waits in the log, and
+`SyncStats::last_error_message` says what is wrong.
+
+The certificate must name the host that is in the hub address. One from a
+public authority (such as Let's Encrypt) or your company's own works. To make
+one yourself:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 825 \
+  -keyout key.pem -out cert.pem -subj "/CN=hub.internal" \
+  -addext "subjectAltName=DNS:hub.internal" -addext "basicConstraints=critical,CA:FALSE"
+```
+
+Use `IP:10.0.0.5` in place of `DNS:hub.internal` if nodes connect to an
+address. Keep `key.pem` on the hub, and copy `cert.pem` to each node for
+`--ca`. With `--ca`, a node trusts only the certificates in that file. It
+reads the file at every connect; to replace a certificate, first put the old
+and the new one together in that file on the nodes, then restart the hub with
+the new one.
+
+A `tcp://` address (or one without a scheme) is not encrypted: anyone on the
+path can read the token and the data. Use it only inside a tunnel such as
+WireGuard.
+
+**Moving from `tcp://` to `tls://`:** restart the hub with a certificate, then
+run `talus-hub enable` with the new address on each node and reopen its
+database. Nodes keep their data while they cannot connect, up to
+`max_backlog`. Give the nodes new tokens at the same time, because the old
+ones have crossed the network in plain text.
+
+Programs that never sync can leave the TLS library out by building `talus`
+with `default-features = false`. A `tls://` address is then an error at open.
 
 ## How it works
 
@@ -81,14 +125,12 @@ log is not sent (the hub counts that as a gap).
 | Duplicates | None after a lost acknowledgment or a node restart. One gap: if the hub crashes after syncing a message's rows but before syncing its checkpoint, that message is resent and stored twice. |
 | Loss | None while the backlog fits `max_backlog`. Records that were written but not yet synced on the node when it lost power can reach the hub even though the node itself loses them. |
 | Recreated node database | Detected by a random incarnation number; the hub starts that node over. |
-| Security | Plain TCP. The token is checked in constant time but travels unencrypted: use a private network or a tunnel (WireGuard, SSH, stunnel) until TLS lands. |
+| Security | TLS 1.3 with `tls://` addresses; nothing is encrypted with `tcp://`. Tokens are checked in constant time. |
 
 ## Not built yet
 
 From DESIGN.md 13.5 and the server architecture, still to come:
 
-- TLS for the transport, and running the hub inside `talusdb-server`
-  (kinetio, shared auth and tenants).
 - **File sync**: uploading finished, compressed data files for the hub to
   adopt as they are, instead of re-encoding rows from the log. This needs
   the hub to map each file's source and field ids to its own and to drop the
