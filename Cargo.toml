@@ -32,7 +32,10 @@ talus-env = { path = "crates/talus-env" }
 talus-testkit = { path = "crates/talus-testkit" }
 talus-wal = { path = "crates/talus-wal" }
 talus = { path = "crates/talus" }
-talus-ship = { path = "crates/talus-ship" }
+talus-ship = { path = "crates/talus-ship", default-features = false }
+rustls = { version = "0.23.27", default-features = false, features = ["std", "aws_lc_rs"] }
+rustls-native-certs = "0.8"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 # No-panic policy (DESIGN.md 11.2): these lints fail the build.
 [workspace.lints.clippy]

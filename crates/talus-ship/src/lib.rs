@@ -7,14 +7,17 @@
 //! resumes exactly where it stopped.
 //!
 //! This crate has no engine dependency: it holds the wire format, the
-//! [`Shipper`] trait the engine drives, and [`TcpShipper`]. The hub side
+//! [`Shipper`] trait the engine drives, and [`TcpShipper`], which speaks TLS
+//! (`tls://` hubs, feature `tls`, on by default) or plain TCP. The hub side
 //! lives in `talus-hub`.
 
 #![forbid(unsafe_code)]
 
 mod client;
 pub mod proto;
+#[cfg(feature = "tls")]
+pub mod tls;
 
-pub use client::{Shipper, TcpShipper, parse_hub_addr};
+pub use client::{HubAddr, Shipper, TcpShipper, parse_hub_addr};
 pub use proto::{ErrorCode, Frames, Message};
 pub use talus_wal::Lsn;

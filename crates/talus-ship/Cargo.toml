@@ -1,6 +1,6 @@
 [package]
 name = "talus-ship"
-description = "Wire protocol and TCP transport for shipping TalusDB logs to a hub."
+description = "Wire protocol and TCP/TLS transport for shipping TalusDB logs to a hub."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,13 @@ rust-version.workspace = true
 bytesum.workspace = true
 lz4.workspace = true
 talus-wal.workspace = true
+rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
+
+[features]
+default = ["tls"]
+# Encrypted sync (tls:// hubs). Without it such an address is an error.
+tls = ["dep:rustls", "dep:rustls-native-certs"]
 
 [lints]
 workspace = true
