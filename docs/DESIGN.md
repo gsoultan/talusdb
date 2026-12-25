@@ -299,8 +299,11 @@ metrics expose it.
 At 1 GiB per file, 100 TB of compressed data is ~100,000 files. That is still a
 small manifest (tens of MB) and fine for one folder on ext4 / XFS, but the
 target file size grows automatically (up to 4 GiB) for databases over 10 TB,
-and file handles are opened lazily and closed by an LRU, so open-handle limits
-are never a problem.
+and at most `Options::max_open_files` data files (default 128) are open at
+once: a handle is opened when a read needs it and the least recently used one is
+closed, so open-handle limits are never a problem. If the process still runs out
+of handles, half of them are given up. A file deleted while a scan is reading it
+stays open until that scan is done.
 
 ### 6.4 Retention
 
