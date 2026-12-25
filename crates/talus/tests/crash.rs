@@ -71,6 +71,8 @@ fn run(seed: u64) {
 
     for _epoch in 0..4 {
         let faulty = rng.below(3) == 0;
+        // The disk fills up and gets space back, over and over.
+        let fills = !faulty && rng.below(2) == 0;
         let db = Talus::open_with(env.clone(), &dir, o).unwrap();
         check(&db, &attempted, &must, &gone);
         // A failed write can leave its row in the log, to appear after the
@@ -86,6 +88,9 @@ fn run(seed: u64) {
         }
         let ops = 50 + rng.below(250);
         for _ in 0..ops {
+            if fills && rng.below(8) == 0 {
+                env.set_faults(Faults { full: rng.below(2) == 0, ..Faults::default() });
+            }
             match rng.below(24) {
                 0 => match db.sync() {
                     Ok(()) => must.extend(since_durable.drain(..)),
@@ -103,7 +108,13 @@ fn run(seed: u64) {
                     if res.is_err() {
                         clean = false;
                     }
-                    assert_eq!(visible(&db), before, "compaction changed the visible rows");
+                    let after = visible(&db);
+                    if fills && o.max_disk_bytes.is_some() {
+                        // The flusher may delete old files meanwhile (below).
+                        assert!(after.is_subset(&before), "compaction added rows");
+                    } else {
+                        assert_eq!(after, before, "compaction changed the visible rows");
+                    }
                 }
                 2 | 3 => {
                     let res = if rng.below(2) == 0 {
@@ -153,9 +164,40 @@ fn run(seed: u64) {
                 }
             }
         }
+        if fills && rng.below(2) == 0 {
+            // With space again everything works, without reopening.
+            env.set_faults(Faults::default());
+            db.flush().unwrap();
+            must.extend(since_durable.drain(..));
+            b.clear();
+            let (ts, src, body) = row(next_id, &mut rng);
+            b.push(ts, &src, (next_id % 7) as u8, &body).unwrap();
+            if !next_id.is_multiple_of(3) {
+                b.field("id", next_id as i64).unwrap();
+                b.field("tag", if next_id.is_multiple_of(2) { "even" } else { "odd" }).unwrap();
+            }
+            attempted.insert(next_id, (ts, src));
+            db.write_with(&b, Durability::Synced).unwrap();
+            must.insert(next_id);
+            next_id += 1;
+            if o.max_disk_bytes.is_some() {
+                let visible = visible(&db);
+                must.retain(|id| visible.contains(id));
+            }
+            check(&db, &attempted, &must, &gone);
+        }
+        if fills && o.max_disk_bytes.is_some() {
+            // With a size limit, a full disk also makes the flusher delete
+            // the oldest files by itself. Let a pass under way finish (they
+            // run one at a time) and see what is left.
+            env.set_faults(Faults { write_error: 1.0, sync_error: 1.0, ..Faults::default() });
+            let _ = db.apply_retention();
+            let visible = visible(&db);
+            must.retain(|id| visible.contains(id));
+        }
         // Power loss: stop all I/O first so nothing the dying process does
         // afterwards reaches the disk, then lose everything unsynced.
-        env.set_faults(Faults { read_error: 1.0, write_error: 1.0, sync_error: 1.0, capacity: None });
+        env.set_faults(Faults { read_error: 1.0, write_error: 1.0, sync_error: 1.0, ..Faults::default() });
         env.crash();
         drop(db);
         env.set_faults(Faults::default());

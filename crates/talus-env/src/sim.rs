@@ -33,6 +33,9 @@ pub struct Faults {
     pub sync_error: f64,
     /// Total bytes the disk holds; writes past it fail with "storage full".
     pub capacity: Option<u64>,
+    /// The disk is full: every write fails with "storage full", after
+    /// writing a random part of the data, as real file systems do.
+    pub full: bool,
 }
 
 type NodeId = u64;
@@ -240,6 +243,14 @@ impl File for SimFile {
         if let Some(cap) = s.faults.capacity
             && s.used() + growth > cap
         {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, "simulated disk full"));
+        }
+        if s.faults.full {
+            let n = s.next_u64() as usize % buf.len().max(1);
+            let part = buf.get(..n).unwrap_or_default();
+            let node = s.node(self.id)?;
+            apply(&mut node.data, offset, part, u64::MAX);
+            node.pending.push((offset, part.to_vec(), u64::MAX));
             return Err(io::Error::new(io::ErrorKind::StorageFull, "simulated disk full"));
         }
         let node = s.node(self.id)?;
@@ -479,7 +490,7 @@ mod tests {
         fn faults_are_deterministic(seed: u64) {
             let run = || {
                 let (env, dir) = setup(seed);
-                env.set_faults(Faults { write_error: 0.3, sync_error: 0.3, read_error: 0.3, capacity: None });
+                env.set_faults(Faults { write_error: 0.3, sync_error: 0.3, read_error: 0.3, ..Faults::default() });
                 let f = env.open(&dir.join("f"), OpenMode::CreateNew).unwrap();
                 let mut results = Vec::new();
                 for i in 0..50u64 {
