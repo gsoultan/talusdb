@@ -17,6 +17,7 @@ use crate::batch::{self, WriteBatch};
 use crate::compact::{self, CompactScratch, EnvWriter};
 use crate::datafile::{self, DataFile, FlushScratch, WriteOpts};
 use crate::error::{Error, Result};
+use crate::handles::Handles;
 use crate::manifest::{self, Manifest, Record};
 use crate::sync::{self, SyncConfig, SyncState, SyncStats};
 
@@ -101,6 +102,10 @@ pub struct Options {
     /// cannot be read by versions before this option. Default `None`: rows
     /// in time order.
     pub series_fields: Option<&'static [&'static str]>,
+    /// Data files kept open at once (default 128). There can be any number
+    /// of files: the least recently read are closed, and opened again when
+    /// needed. Stay well below the process's limit (`ulimit -n`).
+    pub max_open_files: usize,
     /// What to do about damaged data files (failed checksums, files cut
     /// short or missing). On (the default): the database opens, and queries
     /// answer from everything that is readable and count what they left out
@@ -137,6 +142,7 @@ impl Default for Options {
             token_sets_on_flush: false,
             id_fields: &["trace_id", "span_id", "request_id"],
             series_fields: None,
+            max_open_files: 128,
             skip_damaged: true,
         }
     }
@@ -155,6 +161,9 @@ impl Options {
         }
         if !(1..=talus_format::block::MAX_ROWS).contains(&self.block_rows) {
             return Err(Error::InvalidOptions("block_rows must be 1..=1 Mi"));
+        }
+        if self.max_open_files == 0 {
+            return Err(Error::InvalidOptions("max_open_files must be at least 1"));
         }
         if self.wal.segment_size < 4 << 10 {
             return Err(Error::InvalidOptions("wal.segment_size must be at least 4 KiB"));
@@ -288,6 +297,7 @@ pub(crate) struct Inner<E: Env> {
     /// `state`; a flush moves rows from a shard buffer to a file holding
     /// both, so a scan holding both sees every row exactly once.
     pub files: Mutex<Vec<Arc<DataFile<E>>>>,
+    handles: Arc<Handles<E>>,
     manifest: Manifest<E>,
     next_file: AtomicU64,
     flushes: AtomicU64,
@@ -444,10 +454,11 @@ impl<E: Env + Clone> Talus<E> {
         }
         let mut files = Vec::with_capacity(state.files.len());
         let mut lost = Vec::new();
+        let handles = Handles::new(env.clone(), opts.max_open_files);
         for &no in state.files.keys() {
             let path = data_dir.join(datafile::file_name(no));
             let f = match env.exists(&path) {
-                true => DataFile::open(&env, &path, no),
+                true => DataFile::open(&handles, &path, no),
                 false => Err(Error::Corrupt("data file listed in the manifest is missing")),
             };
             match f {
@@ -504,6 +515,7 @@ impl<E: Env + Clone> Talus<E> {
             opts,
             shards: shard_list,
             files: Mutex::new(files),
+            handles,
             manifest: Manifest::new(mwal),
             next_file: AtomicU64::new(next_file),
             flushes: AtomicU64::new(0),
@@ -938,7 +950,7 @@ impl<E: Env> Inner<E> {
             let _ = self.env.remove(&tmp);
             return Err(e);
         }
-        let out = DataFile::open(&self.env, &path, no).inspect_err(|_| {
+        let out = DataFile::open(&self.handles, &path, no).inspect_err(|_| {
             let _ = self.env.remove(&path);
         })?;
         let rows: u64 = inputs.iter().map(|f| f.meta.rows).sum();
@@ -1048,9 +1060,9 @@ impl<E: Env> Inner<E> {
         // Hide the files even if logging failed: a failed (unsynced) record
         // may still be durable, so the drop may or may not survive a crash,
         // but readers never see a file that might already be deleted.
-        let st = self.retire(&chosen, None);
+        let (st, unused) = self.retire(&chosen, None);
         logged?;
-        self.unlink(&chosen)?;
+        self.unlink(&unused)?;
         set_reserve(&self.env, &self.dir);
         self.removed.fetch_add(st.files, Ordering::Relaxed);
         Ok(st)
@@ -1074,14 +1086,17 @@ impl<E: Env> Inner<E> {
         // live, never both. If logging fails nothing changes for readers:
         // both sides hold the same rows, and the next open sorts it out.
         self.manifest.append(&records)?;
-        self.retire(inputs, Some(output));
-        self.unlink(inputs)?;
+        let (_, unused) = self.retire(inputs, Some(output));
+        self.unlink(&unused)?;
         Ok(true)
     }
 
     /// Removes `nos` (sorted) from the readers' view, adding `add` in the
-    /// same step.
-    fn retire(&self, nos: &[u64], add: Option<DataFile<E>>) -> DropStats {
+    /// same step. Returns the files to delete from disk now: all, except
+    /// any still being read that cannot be kept open. Those are no longer in
+    /// the manifest, so the next open deletes them.
+    fn retire(&self, nos: &[u64], add: Option<DataFile<E>>) -> (DropStats, Vec<u64>) {
+        let mut unused = Vec::with_capacity(nos.len());
         let mut st = DropStats::default();
         let mut files = lock(&self.files);
         files.retain(|f| {
@@ -1090,13 +1105,17 @@ impl<E: Env> Inner<E> {
                 st.files += 1;
                 st.rows += f.meta.rows;
                 st.bytes += f.bytes;
+                // New scans need `files`, so this one's count can only fall.
+                if Arc::strong_count(f) == 1 || f.pin().is_ok() {
+                    unused.push(f.no);
+                }
             }
             !gone
         });
         if let Some(f) = add {
             files.push(Arc::new(f));
         }
-        st
+        (st, unused)
     }
 
     fn unlink(&self, nos: &[u64]) -> Result<()> {
@@ -1306,7 +1325,7 @@ impl<E: Env> Inner<E> {
             self.env.sync_dir(&self.data_dir)?;
             // Opened before it is logged: from then on nothing may fail, or
             // a second attempt would store the rows twice.
-            let file = DataFile::open(&self.env, &path, no)?;
+            let file = DataFile::open(&self.handles, &path, no)?;
             self.manifest.append(&[Record::AddFile { no, shard: shard.id, replay_from }])?;
             Ok(file)
         })();

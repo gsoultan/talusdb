@@ -44,6 +44,7 @@ mod datafile;
 mod db;
 mod error;
 mod filter;
+mod handles;
 mod manifest;
 mod ql;
 mod scan;
