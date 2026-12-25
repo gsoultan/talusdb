@@ -101,6 +101,15 @@ pub struct Options {
     /// cannot be read by versions before this option. Default `None`: rows
     /// in time order.
     pub series_fields: Option<&'static [&'static str]>,
+    /// What to do about damaged data files (failed checksums, files cut
+    /// short or missing). On (the default): the database opens, and queries
+    /// answer from everything that is readable and count what they left out
+    /// ([`crate::ScanStats::damaged_blocks`], [`Talus::health`]). Off:
+    /// opening, and every query that meets damage, fails instead. Either
+    /// way damaged files are never rewritten, and stay on disk until
+    /// retention or [`Talus::drop_before`] deletes them (a file whose time
+    /// range cannot be read is never deleted).
+    pub skip_damaged: bool,
 }
 
 impl Default for Options {
@@ -128,6 +137,7 @@ impl Default for Options {
             token_sets_on_flush: false,
             id_fields: &["trace_id", "span_id", "request_id"],
             series_fields: None,
+            skip_damaged: true,
         }
     }
 }
@@ -209,6 +219,29 @@ pub struct Stats {
     pub compactions: u64,
 }
 
+/// Problems found since open ([`Talus::health`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Health {
+    /// Data files found damaged. Damage is found when something reads it.
+    pub damaged: Vec<DamagedFile>,
+    /// Why the last background compaction failed, if it did.
+    pub compaction_error: Option<Error>,
+}
+
+/// A damaged data file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamagedFile {
+    /// Where it is.
+    pub path: PathBuf,
+    /// The first problem found.
+    pub error: Error,
+    /// Damaged blocks found so far; 0 if the file could not be opened.
+    pub blocks: u64,
+    /// Rows found unreadable so far; `None` if the file could not be
+    /// opened, so nothing in it can be read or counted.
+    pub rows: Option<u64>,
+}
+
 /// What a retention pass or drop deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DropStats {
@@ -267,6 +300,9 @@ pub(crate) struct Inner<E: Env> {
     /// Compaction thread: (stop, work pending) and its wake-up.
     compaction: (Mutex<(bool, bool)>, Condvar),
     compactions: AtomicU64,
+    compaction_error: Mutex<Option<Error>>,
+    /// Data files in the manifest that could not be opened.
+    lost: Vec<DamagedFile>,
     /// One compaction at a time (background thread or `compact`).
     compact_lock: Mutex<CompactScratch>,
     /// Hub sync, if switched on (DESIGN.md 13.5).
@@ -407,13 +443,21 @@ impl<E: Env + Clone> Talus<E> {
             env.sync_dir(&data_dir)?;
         }
         let mut files = Vec::with_capacity(state.files.len());
+        let mut lost = Vec::new();
         for &no in state.files.keys() {
             let path = data_dir.join(datafile::file_name(no));
-            if !env.exists(&path) {
-                return Err(Error::Corrupt("data file listed in the manifest is missing"));
+            let f = match env.exists(&path) {
+                true => DataFile::open(&env, &path, no),
+                false => Err(Error::Corrupt("data file listed in the manifest is missing")),
+            };
+            match f {
+                Ok(f) => files.push(Arc::new(f)),
+                // It stays in the manifest, so it is kept and reported again.
+                Err(error) if opts.skip_damaged && error.is_damage() => {
+                    lost.push(DamagedFile { path, error, blocks: 0, rows: None });
+                }
+                Err(e) => return Err(e),
             }
-            let f = DataFile::open(&env, &path, no)?;
-            files.push(Arc::new(f));
         }
         let next_file = state.next_file.max(state.files.keys().next_back().map_or(1, |n| n + 1)).max(1);
         let sync = match sync {
@@ -468,6 +512,8 @@ impl<E: Env + Clone> Talus<E> {
             retention: (Mutex::new(false), Condvar::new()),
             compaction: (Mutex::new((false, true)), Condvar::new()),
             compactions: AtomicU64::new(0),
+            compaction_error: Mutex::new(None),
+            lost,
             compact_lock: Mutex::new(CompactScratch::default()),
             sync: sync.as_ref().map(|s| Arc::clone(&s.state)),
             _lock: lock,
@@ -670,6 +716,19 @@ impl<E: Env> Talus<E> {
         st
     }
 
+    /// Problems found since open: damaged files, and a failing background
+    /// compaction. Empty when all is well.
+    pub fn health(&self) -> Health {
+        let mut damaged = self.inner.lost.clone();
+        for f in lock(&self.inner.files).iter() {
+            if let Some((error, blocks, rows)) = f.damage() {
+                let path = self.inner.data_dir.join(datafile::file_name(f.no));
+                damaged.push(DamagedFile { path, error, blocks, rows: Some(rows) });
+            }
+        }
+        Health { damaged, compaction_error: *lock(&self.inner.compaction_error) }
+    }
+
     /// Flushes memory to data files, syncs and closes. Dropping the database
     /// without `close` is also safe: unflushed rows are replayed from the log
     /// on the next open.
@@ -781,7 +840,9 @@ impl<E: Env> Inner<E> {
                 if lock(m).0 {
                     return;
                 }
-                match self.compact_once() {
+                let res = self.compact_once();
+                *lock(&self.compaction_error) = res.err();
+                match res {
                     Ok(true) => {}
                     // Nothing to do, or an error: the inputs stay as they
                     // are; the next flush wakes us to try again.
@@ -792,8 +853,19 @@ impl<E: Env> Inner<E> {
     }
 
     /// Merges one run of small files, if the policy finds one. Returns
-    /// whether it did.
+    /// whether it did. Files that turn out to be damaged are left alone.
     fn compact_once(&self) -> Result<bool> {
+        loop {
+            let mut inputs = Vec::new();
+            match self.compact_step(&mut inputs) {
+                // Ends: each time round, fewer files are intact.
+                Err(_) if inputs.iter().any(|f| !f.intact()) => {}
+                r => return r,
+            }
+        }
+    }
+
+    fn compact_step(&self, inputs: &mut Vec<Arc<DataFile<E>>>) -> Result<bool> {
         let target = self.opts.compaction_target_bytes;
         if target == 0 {
             return Ok(false);
@@ -809,10 +881,11 @@ impl<E: Env> Inner<E> {
                 f.meta.max_ts < now.saturating_sub(u64::try_from(age.as_nanos()).unwrap_or(u64::MAX))
             }
         };
-        let inputs: Vec<Arc<DataFile<E>>> = {
+        *inputs = {
             let files = lock(&self.files);
             let infos: Vec<FileInfo> = files
                 .iter()
+                .filter(|f| f.intact())
                 .map(|f| FileInfo { no: f.no, min_ts: f.meta.min_ts, max_ts: f.meta.max_ts, bytes: f.bytes })
                 .collect();
             let chosen = compact::pick(&infos, target, self.opts.compaction_max_small_files);
@@ -824,7 +897,7 @@ impl<E: Env> Inner<E> {
                 // this way at most once (the output is marked cold).
                 inputs = files
                     .iter()
-                    .filter(|f| !f.meta.cold && cold(f))
+                    .filter(|f| !f.meta.cold && cold(f) && f.intact())
                     .min_by_key(|f| (f.meta.min_ts, f.no))
                     .cloned()
                     .into_iter()
@@ -852,7 +925,7 @@ impl<E: Env> Inner<E> {
                 id_fields: self.opts.id_fields,
                 series: self.opts.series_fields,
             };
-            let res = compact::merge(&inputs, EnvWriter::new(&f, &mut buf), o, templates, no, &mut scratch);
+            let res = compact::merge(inputs, EnvWriter::new(&f, &mut buf), o, templates, no, &mut scratch);
             scratch.write_buf = buf;
             res?;
             f.sync_data()?;
@@ -865,13 +938,15 @@ impl<E: Env> Inner<E> {
             let _ = self.env.remove(&tmp);
             return Err(e);
         }
-        let out = DataFile::open(&self.env, &path, no)?;
+        let out = DataFile::open(&self.env, &path, no).inspect_err(|_| {
+            let _ = self.env.remove(&path);
+        })?;
         let rows: u64 = inputs.iter().map(|f| f.meta.rows).sum();
         if out.meta.rows != rows {
             let _ = self.env.remove(&path);
             return Err(Error::Corrupt("compaction lost rows"));
         }
-        drop(inputs);
+        inputs.clear();
         let swapped = {
             let _g = lock(&self.swap_lock);
             match self.replace_files(&nos, out) {
