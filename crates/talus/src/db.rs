@@ -17,7 +17,7 @@ use crate::batch::{self, WriteBatch};
 use crate::compact::{self, CompactScratch, EnvWriter};
 use crate::datafile::{self, DataFile, FlushScratch, WriteOpts};
 use crate::error::{Error, Result};
-use crate::manifest::{self, Record};
+use crate::manifest::{self, Manifest, Record};
 use crate::sync::{self, SyncConfig, SyncState, SyncStats};
 
 /// Database settings.
@@ -162,6 +162,34 @@ impl Options {
 /// File in the database folder whose lock says the database is open.
 const LOCK_FILE: &str = "LOCK";
 
+/// Space set aside in the database folder. When the disk is full it is given
+/// up to log deletions (which free far more) and to open the database.
+const RESERVE_FILE: &str = "RESERVE";
+const RESERVE_BYTES: usize = 1 << 20;
+
+/// Pauses between attempts to flush while the disk is full.
+const RETRY_MIN: Duration = Duration::from_millis(50);
+const RETRY_MAX: Duration = Duration::from_secs(1);
+
+fn set_reserve<E: Env>(env: &E, dir: &Path) {
+    let path = dir.join(RESERVE_FILE);
+    if env.exists(&path) {
+        return;
+    }
+    // Written, not just sized: only written blocks hold space.
+    let ok = env.open(&path, OpenMode::CreateNew).and_then(|f| {
+        f.write_all_at(&vec![0u8; RESERVE_BYTES], 0)?;
+        f.sync_data()
+    });
+    if ok.is_err() {
+        let _ = env.remove(&path);
+    }
+}
+
+fn free_reserve<E: Env>(env: &E, dir: &Path) {
+    let _ = env.remove(&dir.join(RESERVE_FILE));
+}
+
 /// Counters, for metrics and tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stats {
@@ -197,6 +225,13 @@ pub(crate) struct ShardState {
     pub pending: VecDeque<Arc<Arena>>,
     pool: Vec<Arc<Arena>>,
     error: Option<Error>,
+    /// The last flush found the disk full; the flusher keeps trying.
+    stalled: Option<Error>,
+    /// Flushes started, and which of them was the last to find the disk full.
+    attempts: u64,
+    failed: u64,
+    /// Asks the flusher to try again now.
+    retry: bool,
     stop: bool,
 }
 
@@ -212,6 +247,7 @@ pub(crate) struct Shard<E: Env> {
 
 pub(crate) struct Inner<E: Env> {
     pub(crate) env: E,
+    dir: PathBuf,
     data_dir: PathBuf,
     pub(crate) opts: Options,
     pub shards: Vec<Shard<E>>,
@@ -219,7 +255,7 @@ pub(crate) struct Inner<E: Env> {
     /// `state`; a flush moves rows from a shard buffer to a file holding
     /// both, so a scan holding both sees every row exactly once.
     pub files: Mutex<Vec<Arc<DataFile<E>>>>,
-    manifest: Wal<E>,
+    manifest: Manifest<E>,
     next_file: AtomicU64,
     flushes: AtomicU64,
     removed: AtomicU64,
@@ -339,6 +375,7 @@ impl<E: Env + Clone> Talus<E> {
             std::io::ErrorKind::WouldBlock => Error::Locked,
             _ => Error::from(e),
         })?;
+        free_reserve(&env, dir);
         for d in [&*data_dir, &manifest_dir, &dir.join("wal")] {
             env.create_dir_all(d)?;
         }
@@ -406,6 +443,10 @@ impl<E: Env + Clone> Talus<E> {
                     pending,
                     pool: Vec::new(),
                     error: None,
+                    stalled: None,
+                    attempts: 0,
+                    failed: 0,
+                    retry: false,
                     stop: false,
                 }),
                 room: Condvar::new(),
@@ -414,11 +455,12 @@ impl<E: Env + Clone> Talus<E> {
         }
         let inner = Arc::new(Inner {
             env: env.clone(),
+            dir: dir.to_path_buf(),
             data_dir,
             opts,
             shards: shard_list,
             files: Mutex::new(files),
-            manifest: mwal,
+            manifest: Manifest::new(mwal),
             next_file: AtomicU64::new(next_file),
             flushes: AtomicU64::new(0),
             removed: AtomicU64::new(0),
@@ -489,6 +531,7 @@ impl<E: Env + Clone> Talus<E> {
             threads.push(t);
         }
         db.threads = threads;
+        set_reserve(&db.inner.env, &db.inner.dir);
         Ok(db)
     }
 }
@@ -496,6 +539,13 @@ impl<E: Env + Clone> Talus<E> {
 impl<E: Env> Talus<E> {
     /// Writes a batch with the configured [`Options::durability`]. Rows are
     /// visible to scans as soon as this returns.
+    ///
+    /// While the disk is full, writes that need space fail with an error for
+    /// which [`Error::is_disk_full`] is true, and queries keep working. Once
+    /// space is freed writes work again, within about a second. Rows of a
+    /// write that is refused are not stored, except for writes under way at
+    /// the moment the disk fills up: those return the error, but their rows
+    /// stay in memory and are kept once there is space.
     pub fn write(&self, batch: &WriteBatch) -> Result<()> {
         self.write_with(batch, self.inner.opts.durability)
     }
@@ -514,6 +564,11 @@ impl<E: Env> Talus<E> {
             return Err(Error::BatchTooLarge);
         }
         let shard = inner.shards.get(thread_slot() % inner.shards.len()).ok_or(Error::Corrupt("shard"))?;
+        if shard.wal.is_stalled() {
+            // The disk was full: take nothing in until the log can write
+            // what it already holds.
+            shard.wal.flush(false)?;
+        }
         {
             let mut g = lock(&shard.state);
             Inner::<E>::check(&g)?;
@@ -558,17 +613,40 @@ impl<E: Env> Talus<E> {
         let inner = &*self.inner;
         for shard in &inner.shards {
             let mut g = lock(&shard.state);
+            // If the disk was full, space may have been freed since: only an
+            // attempt that starts from here on says it still is.
+            let from = g.attempts;
+            if !g.pending.is_empty() {
+                g.retry = true;
+                shard.work.notify_all();
+                g = Self::drained(shard, g, from)?;
+            }
             Inner::<E>::check(&g)?;
             if !g.active.is_empty() {
                 g = inner.rotate(shard, g)?;
             }
-            while !g.pending.is_empty() {
-                Inner::<E>::check(&g)?;
-                g = shard.room.wait(g).unwrap_or_else(PoisonError::into_inner);
-            }
-            Inner::<E>::check(&g)?;
+            drop(Self::drained(shard, g, from)?);
         }
         Ok(())
+    }
+
+    /// Waits until the shard has nothing left to flush, or an attempt after
+    /// number `from` found the disk full.
+    fn drained<'a>(
+        shard: &'a Shard<E>,
+        mut g: MutexGuard<'a, ShardState>,
+        from: u64,
+    ) -> Result<MutexGuard<'a, ShardState>> {
+        loop {
+            Inner::<E>::check(&g)?;
+            if g.pending.is_empty() {
+                return Ok(g);
+            }
+            if let Some(e) = g.stalled.filter(|_| g.failed > from) {
+                return Err(e);
+            }
+            g = shard.room.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     /// Counters.
@@ -796,7 +874,14 @@ impl<E: Env> Inner<E> {
         drop(inputs);
         let swapped = {
             let _g = lock(&self.swap_lock);
-            self.replace_files(&nos, out)?
+            match self.replace_files(&nos, out) {
+                Err(e) if e.is_disk_full() => {
+                    // Not logged: the output is not live, and takes space.
+                    let _ = self.env.remove(&path);
+                    return Err(e);
+                }
+                r => r?,
+            }
         };
         if swapped {
             self.compactions.fetch_add(1, Ordering::Relaxed);
@@ -875,13 +960,23 @@ impl<E: Env> Inner<E> {
             return Ok(DropStats::default());
         }
         let records: Vec<Record> = chosen.iter().map(|&no| Record::RemoveFile { no }).collect();
-        let logged = manifest::append_all(&self.manifest, &records);
+        let mut logged = self.manifest.append(&records);
+        if logged.is_err_and(|e| e.is_disk_full()) {
+            // Deleting is how space comes back: spend the reserve on it.
+            free_reserve(&self.env, &self.dir);
+            logged = self.manifest.append(&records);
+            if logged.is_err_and(|e| e.is_disk_full()) {
+                // Not logged, so nothing may be deleted.
+                logged?;
+            }
+        }
         // Hide the files even if logging failed: a failed (unsynced) record
         // may still be durable, so the drop may or may not survive a crash,
         // but readers never see a file that might already be deleted.
         let st = self.retire(&chosen, None);
         logged?;
         self.unlink(&chosen)?;
+        set_reserve(&self.env, &self.dir);
         self.removed.fetch_add(st.files, Ordering::Relaxed);
         Ok(st)
     }
@@ -903,7 +998,7 @@ impl<E: Env> Inner<E> {
         // One log record: after a crash either the output or the inputs are
         // live, never both. If logging fails nothing changes for readers:
         // both sides hold the same rows, and the next open sorts it out.
-        manifest::append_all(&self.manifest, &records)?;
+        self.manifest.append(&records)?;
         self.retire(inputs, Some(output));
         self.unlink(inputs)?;
         Ok(true)
@@ -959,6 +1054,9 @@ impl<E: Env> Inner<E> {
     ) -> Result<MutexGuard<'a, ShardState>> {
         while g.pending.len() >= self.opts.max_pending_flushes {
             Self::check(&g)?;
+            if let Some(e) = g.stalled {
+                return Err(e);
+            }
             g = shard.room.wait(g).unwrap_or_else(PoisonError::into_inner);
         }
         Self::check(&g)?;
@@ -1011,6 +1109,7 @@ impl<E: Env> Inner<E> {
     fn flusher(&self, k: usize) {
         let Some(shard) = self.shards.get(k) else { return };
         let mut scratch = FlushScratch::default();
+        let mut pause = RETRY_MIN;
         loop {
             let next = {
                 let mut g = lock(&shard.state);
@@ -1018,7 +1117,9 @@ impl<E: Env> Inner<E> {
                     if g.error.is_none()
                         && let Some(a) = g.pending.front()
                     {
-                        break Some(Arc::clone(a));
+                        let a = Arc::clone(a);
+                        g.attempts += 1;
+                        break Some(a);
                     }
                     if g.stop {
                         break None;
@@ -1027,16 +1128,33 @@ impl<E: Env> Inner<E> {
                 }
             };
             let Some(arena) = next else { return };
-            if self.flush_front(shard, arena, &mut scratch).is_err() {
+            match self.flush_front(shard, arena, &mut scratch) {
+                Ok(()) => pause = RETRY_MIN,
+                Err(e) if e.is_disk_full() => {
+                    // Old data may be due for deletion; that frees space.
+                    let _ = self.apply_retention();
+                    let g = lock(&shard.state);
+                    let (mut g, _) = shard
+                        .work
+                        .wait_timeout_while(g, pause, |g| !g.stop && !g.retry)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if g.stop {
+                        // The rows are in the log; the next open has them.
+                        return;
+                    }
+                    g.retry = false;
+                    pause = (pause * 2).min(RETRY_MAX);
+                }
                 // Error recorded in the shard; wait for stop.
-                continue;
+                Err(_) => {}
             }
         }
     }
 
     /// Writes `arena` (the front of the shard's queue) to a data file, makes
-    /// the file live and recycles the buffer. On error the shard stops
-    /// accepting writes; the rows are still in the log.
+    /// the file live and recycles the buffer. If the disk is full the buffer
+    /// stays where it is, to be tried again; after any other error the shard
+    /// stops accepting writes. Either way the rows are still in the log.
     fn flush_front(&self, shard: &Shard<E>, arena: Arc<Arena>, scratch: &mut FlushScratch) -> Result<()> {
         let res = self.write_file(shard, &arena, scratch);
         let ptr = Arc::as_ptr(&arena);
@@ -1051,6 +1169,7 @@ impl<E: Env> Inner<E> {
                 if let Some(f) = file {
                     files.push(Arc::new(f));
                 }
+                g.stalled = None;
                 if let Some(mut done) = g.pending.pop_front() {
                     if Arc::as_ptr(&done) != ptr {
                         g.error = Some(Error::Corrupt("flush queue order"));
@@ -1069,7 +1188,12 @@ impl<E: Env> Inner<E> {
                 Ok(())
             }
             Err(e) => {
-                g.error = Some(e);
+                if e.is_disk_full() {
+                    g.stalled = Some(e);
+                    g.failed = g.attempts;
+                } else {
+                    g.error = Some(e);
+                }
                 shard.room.notify_all();
                 Err(e)
             }
@@ -1097,16 +1221,31 @@ impl<E: Env> Inner<E> {
         datafile::encode(arena, o, no, scratch)?;
         let path = self.data_dir.join(datafile::file_name(no));
         let tmp = path.with_extension("tmp");
-        {
+        let replay_from = arena.end();
+        let written = (|| -> Result<DataFile<E>> {
             let f = self.env.open(&tmp, OpenMode::CreateNew)?;
             f.write_all_at(&scratch.file, 0)?;
             f.sync_data()?;
-        }
-        self.env.rename(&tmp, &path)?;
-        self.env.sync_dir(&self.data_dir)?;
-        let replay_from = arena.end();
-        manifest::append(&self.manifest, Record::AddFile { no, shard: shard.id, replay_from })?;
-        let file = DataFile::open(&self.env, &path, no)?;
+            drop(f);
+            self.env.rename(&tmp, &path)?;
+            self.env.sync_dir(&self.data_dir)?;
+            // Opened before it is logged: from then on nothing may fail, or
+            // a second attempt would store the rows twice.
+            let file = DataFile::open(&self.env, &path, no)?;
+            self.manifest.append(&[Record::AddFile { no, shard: shard.id, replay_from }])?;
+            Ok(file)
+        })();
+        let file = match written {
+            Ok(file) => file,
+            Err(e) => {
+                if e.is_disk_full() {
+                    // Not logged: free what the attempt took.
+                    let _ = self.env.remove(&tmp);
+                    let _ = self.env.remove(&path);
+                }
+                return Err(e);
+            }
+        };
         self.flushes.fetch_add(1, Ordering::Relaxed);
         // Log segments wholly before the flushed rows are no longer needed. A
         // failure here only leaves extra segments behind, which the next

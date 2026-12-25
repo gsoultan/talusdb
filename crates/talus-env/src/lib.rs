@@ -21,6 +21,12 @@ pub use sim::{Faults, SimEnv, SimFile, SimLock};
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Whether an error means "no space right now" (disk full, or over a quota):
+/// a failed write that may succeed later, once space is freed.
+pub fn is_full(kind: io::ErrorKind) -> bool {
+    matches!(kind, io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
+}
+
 /// How to open a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenMode {
