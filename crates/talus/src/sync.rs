@@ -45,8 +45,12 @@ const MAX_SEND: usize = 4 << 20;
 /// Where and how to ship a database.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SyncConfig {
-    /// Hub address: `tcp://host:port`.
+    /// Hub address: `tls://host:port`, or `tcp://host:port` to send the
+    /// token and the data unencrypted.
     pub hub: String,
+    /// For a `tls://` hub: absolute path of a PEM file with the only
+    /// certificates to trust. `None` trusts what the operating system does.
+    pub ca: Option<PathBuf>,
     /// Shared secret the hub checks.
     pub token: String,
     /// This node's name at the hub. `None` uses a random id generated once
@@ -63,6 +67,7 @@ impl core::fmt::Debug for SyncConfig {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SyncConfig")
             .field("hub", &self.hub)
+            .field("ca", &self.ca)
             .field("token", &"…")
             .field("node", &self.node)
             .field("max_backlog", &self.max_backlog)
@@ -76,6 +81,7 @@ impl SyncConfig {
     pub fn new(hub: impl Into<String>, token: impl Into<String>) -> Self {
         Self {
             hub: hub.into(),
+            ca: None,
             token: token.into(),
             node: None,
             max_backlog: 1 << 30,
@@ -84,7 +90,21 @@ impl SyncConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        talus_ship::parse_hub_addr(&self.hub).map_err(|_| Error::InvalidOptions("sync hub address"))?;
+        let hub = talus_ship::parse_hub_addr(&self.hub).map_err(|e| {
+            Error::InvalidOptions(match e.kind() {
+                io::ErrorKind::Unsupported => "sync hub is tls:// but this program was built without TLS",
+                _ => "sync hub address",
+            })
+        })?;
+        if let Some(ca) = &self.ca {
+            // Someone who names a certificate expects encryption.
+            if !hub.tls {
+                return Err(Error::InvalidOptions("sync ca needs a tls:// hub"));
+            }
+            if !ca.is_absolute() || ca.to_str().is_none_or(|p| p.chars().any(char::is_control)) {
+                return Err(Error::InvalidOptions("sync ca must be an absolute path"));
+            }
+        }
         if self.token.is_empty() || self.token.len() > talus_ship::proto::MAX_TOKEN {
             return Err(Error::InvalidOptions("sync token must be 1..=4096 bytes"));
         }
@@ -103,6 +123,9 @@ impl SyncConfig {
     pub fn to_file(&self) -> String {
         let mut s = String::from("# TalusDB hub sync. Delete this file to stop syncing.\n");
         s.push_str(&format!("hub = {}\ntoken = {}\n", self.hub, self.token));
+        if let Some(ca) = &self.ca {
+            s.push_str(&format!("ca = {}\n", ca.display()));
+        }
         if let Some(n) = &self.node {
             s.push_str(&format!("node = {n}\n"));
         }
@@ -123,6 +146,7 @@ impl SyncConfig {
             let v = v.trim();
             match k.trim() {
                 "hub" => c.hub = v.to_owned(),
+                "ca" => c.ca = Some(v.into()),
                 "token" => c.token = v.to_owned(),
                 "node" => c.node = Some(v.to_owned()),
                 "max_backlog" => c.max_backlog = v.parse().map_err(|_| bad)?,
@@ -136,7 +160,8 @@ impl SyncConfig {
 
     /// The config that switches sync on for the database in `dir`: its
     /// `SYNC` file, else the `TALUS_HUB` and `TALUS_HUB_TOKEN` environment
-    /// variables (with optional `TALUS_NODE`). `None` if neither is set.
+    /// variables (with optional `TALUS_HUB_CA` and `TALUS_NODE`). `None` if
+    /// neither is set.
     pub fn detect<E: Env>(env: &E, dir: &Path) -> Result<Option<Self>> {
         let path = dir.join(SYNC_FILE);
         if env.exists(&path) {
@@ -158,6 +183,7 @@ impl SyncConfig {
             return Ok(None);
         }
         let mut c = Self::new(hub, token);
+        c.ca = std::env::var_os("TALUS_HUB_CA").filter(|p| !p.is_empty()).map(PathBuf::from);
         c.node = std::env::var("TALUS_NODE").ok().filter(|n| !n.is_empty());
         c.validate()?;
         Ok(Some(c))
@@ -219,6 +245,8 @@ pub struct SyncStats {
     pub acked: Vec<Lsn>,
     /// The last connection or send error.
     pub last_error: Option<io::ErrorKind>,
+    /// The same error in words, such as why a certificate was refused.
+    pub last_error_message: Option<String>,
 }
 
 /// Shared between the shipper thread and the rest of the engine.
@@ -245,6 +273,14 @@ impl SyncState {
 
     pub(crate) fn stats(&self) -> SyncStats {
         lock(&self.stats).clone()
+    }
+
+    /// Notes a failed connection or send.
+    fn failed(&self, e: &io::Error) {
+        let mut st = lock(&self.stats);
+        st.connected = false;
+        st.last_error = Some(e.kind());
+        st.last_error_message = Some(e.to_string());
     }
 
     pub(crate) fn request_stop(&self) {
@@ -464,7 +500,7 @@ pub(crate) fn run<E: Env + Clone>(inner: Arc<Inner<E>>, dir: PathBuf, setup: Set
                     st.connects += 1;
                 }
                 Err(e) => {
-                    lock(&state.stats).last_error = Some(e.kind());
+                    state.failed(&e);
                     persist(&ack_wal, &acks, &mut ack_buf, &mut acks_dirty, &mut last_persist, true);
                     if state.pause(backoff) {
                         break;
@@ -483,7 +519,9 @@ pub(crate) fn run<E: Env + Clone>(inner: Arc<Inner<E>>, dir: PathBuf, setup: Set
             let read = match read {
                 Ok(r) => r,
                 Err(e) => {
-                    lock(&state.stats).last_error = Some(match e {
+                    let mut st = lock(&state.stats);
+                    st.last_error_message = Some(format!("reading the log: {e}"));
+                    st.last_error = Some(match e {
                         talus_wal::Error::Io(k) | talus_wal::Error::Poisoned(k) => k,
                         _ => io::ErrorKind::InvalidData,
                     });
@@ -512,11 +550,7 @@ pub(crate) fn run<E: Env + Clone>(inner: Arc<Inner<E>>, dir: PathBuf, setup: Set
                 Err(e) => {
                     connected = false;
                     shipper.disconnect();
-                    {
-                        let mut st = lock(&state.stats);
-                        st.connected = false;
-                        st.last_error = Some(e.kind());
-                    }
+                    state.failed(&e);
                     // Resend from the last acknowledged position.
                     for (t, a) in tails.iter_mut().zip(&acks) {
                         t.seek(*a);
@@ -592,6 +626,16 @@ mod tests {
         c.poll = Duration::from_millis(50);
         assert_eq!(SyncConfig::parse(&c.to_file()).unwrap(), c);
         assert!(!format!("{c:?}").contains("s3cret"));
+        if cfg!(feature = "tls") {
+            c.hub = "tls://hub:7070".into();
+            c.ca = Some(std::env::temp_dir().join("hub ca.pem"));
+            assert_eq!(SyncConfig::parse(&c.to_file()).unwrap(), c);
+            c.ca = Some("ca.pem".into());
+            assert!(c.validate().is_err(), "relative path");
+        } else {
+            assert!(SyncConfig::parse("hub = tls://h:1\ntoken = t\n").is_err());
+        }
+        assert!(SyncConfig::parse("hub = tcp://h:1\ntoken = t\nca = /ca.pem\n").is_err(), "ca without TLS");
         assert!(SyncConfig::parse("hub = tcp://h:1\n").is_err(), "token required");
         assert!(SyncConfig::parse("hub = https://h:1\ntoken = t\n").is_err());
         assert!(SyncConfig::parse("hub = tcp://h:1\ntoken = t\ncolour = red\n").is_err());

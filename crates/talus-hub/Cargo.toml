@@ -9,11 +9,12 @@ rust-version.workspace = true
 
 [dependencies]
 talus.workspace = true
-talus-ship.workspace = true
+talus-ship = { workspace = true, features = ["tls"] }
 talus-wal.workspace = true
 talus-env.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 talus-testkit.workspace = true
 
 [[bin]]

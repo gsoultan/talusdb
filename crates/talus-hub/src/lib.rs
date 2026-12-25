@@ -23,7 +23,8 @@
 //! let db = Arc::new(talus::Talus::open(dir)?);
 //! let opts = talus_hub::HubOptions::new(vec!["s3cret".into()]);
 //! let hub = Arc::new(talus_hub::Hub::open(talus::RealEnv::new(), db, dir, opts)?);
-//! hub.serve(std::net::TcpListener::bind("0.0.0.0:7070")?)?;
+//! let tls = talus::ship::tls::server_config("cert.pem".as_ref(), "key.pem".as_ref())?;
+//! hub.serve_tls(std::net::TcpListener::bind("0.0.0.0:7070")?, tls)?;
 //! # Ok(()) }
 //! ```
 
@@ -40,6 +41,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use talus::ship::proto::{self, ErrorCode, Message};
+use talus::ship::tls::{self, ServerConfig};
 use talus::{Durability, Env, Talus, WriteBatch};
 use talus_wal::Lsn;
 
@@ -86,6 +88,8 @@ impl HubOptions {
 
 /// Most bytes written per hub batch.
 const HUB_BATCH: usize = 1 << 20;
+/// A new TLS connection may be silent this long before it is set up.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The hub: a database plus the checkpoints of the nodes that ship to it.
 /// Share it between connection threads with `Arc`.
@@ -151,8 +155,18 @@ impl<E: Env + Clone> Hub<E> {
     }
 
     /// Accepts connections from `listener` until it fails, serving each on
-    /// its own thread.
+    /// its own thread. Nothing is encrypted: for networks you trust.
     pub fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
+        self.accept(&listener, None)
+    }
+
+    /// Like [`Hub::serve`], but every connection must use TLS. Make `tls`
+    /// with [`talus::ship::tls::server_config`].
+    pub fn serve_tls(self: Arc<Self>, listener: TcpListener, tls: Arc<ServerConfig>) -> io::Result<()> {
+        self.accept(&listener, Some(tls))
+    }
+
+    fn accept(self: Arc<Self>, listener: &TcpListener, tls: Option<Arc<ServerConfig>>) -> io::Result<()> {
         for stream in listener.incoming() {
             let stream = match stream {
                 Ok(s) => s,
@@ -166,10 +180,20 @@ impl<E: Env + Clone> Hub<E> {
             let _ = stream.set_nodelay(true);
             let _ = stream.set_read_timeout(Some(self.opts.idle_timeout));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-            let hub = Arc::clone(&self);
+            let (hub, tls) = (Arc::clone(&self), tls.clone());
             hub.connections.fetch_add(1, Ordering::Relaxed);
             let spawned = std::thread::Builder::new().name("talus-hub-conn".into()).spawn(move || {
-                let r = stream.try_clone().map(|r| hub.handle(BufReader::new(r), BufWriter::new(stream)));
+                let r = match tls {
+                    None => hub.handle(BufReader::new(&stream), BufWriter::new(&stream)),
+                    Some(t) => {
+                        // Nobody has shown a token yet: no long waits.
+                        let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+                        tls::accept(t, &stream).and_then(|s| {
+                            let _ = stream.set_read_timeout(Some(hub.opts.idle_timeout));
+                            hub.handle(BufReader::new(&s), BufWriter::new(&s))
+                        })
+                    }
+                };
                 hub.connections.fetch_sub(1, Ordering::Relaxed);
                 drop(r);
             });

@@ -397,3 +397,151 @@ fn many_nodes_and_writer_threads() {
     }
     hub.stop();
 }
+
+/// A certificate for `name` and its key, as files in a new folder.
+fn cert(name: &str) -> (PathBuf, PathBuf) {
+    let dir = tmp("cert");
+    let c = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    std::fs::write(&cert, c.cert.pem()).unwrap();
+    std::fs::write(&key, c.signing_key.serialize_pem()).unwrap();
+    (cert, key)
+}
+
+/// A hub on its own thread until the test ends, encrypted if given a
+/// certificate.
+fn serve(tls: Option<&(PathBuf, PathBuf)>) -> (Arc<Hub<RealEnv>>, SocketAddr) {
+    let dir = tmp("hub");
+    let db = Arc::new(Talus::open_with(RealEnv::new(), &dir, small_opts()).unwrap());
+    let hub = Arc::new(Hub::open(RealEnv::new(), db, &dir, HubOptions::new(vec![TOKEN.into()])).unwrap());
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let tls = tls.map(|(c, k)| talus::ship::tls::server_config(c, k).unwrap());
+    let h = Arc::clone(&hub);
+    std::thread::spawn(move || match tls {
+        Some(t) => h.serve_tls(l, t),
+        None => h.serve(l),
+    });
+    (hub, addr)
+}
+
+/// Passes connections on to `to` and keeps every byte that a listener on
+/// the network would see.
+fn wiretap(to: SocketAddr) -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
+    fn copy(mut from: TcpStream, mut to: TcpStream, seen: Option<Arc<Mutex<Vec<u8>>>>) {
+        use std::io::{Read, Write};
+        let mut b = [0; 16 << 10];
+        while let Ok(n @ 1..) = from.read(&mut b) {
+            if let Some(s) = &seen {
+                s.lock().unwrap().extend_from_slice(&b[..n]);
+            }
+            if to.write_all(&b[..n]).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(Shutdown::Both);
+    }
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let seen: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let s = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for a in l.incoming() {
+            let (a, b) = (a.unwrap(), TcpStream::connect(to).unwrap());
+            let (a2, b2, s) = (a.try_clone().unwrap(), b.try_clone().unwrap(), Arc::clone(&s));
+            std::thread::spawn(move || copy(a, b, Some(s)));
+            std::thread::spawn(move || copy(b2, a2, None));
+        }
+    });
+    (addr, seen)
+}
+
+fn has(seen: &Mutex<Vec<u8>>, what: &str) -> bool {
+    seen.lock().unwrap().windows(what.len()).any(|w| w == what.as_bytes())
+}
+
+/// A node switched on by its `SYNC` file, as in production.
+fn file_node(hub: String, ca: Option<&Path>) -> Talus {
+    let dir = tmp("node");
+    let mut c = SyncConfig::new(hub, TOKEN);
+    c.ca = ca.map(Path::to_owned);
+    c.node = Some("edge-1".into());
+    c.poll = Duration::from_millis(10);
+    talus::sync::enable(&dir, &c).unwrap();
+    Talus::open_with(RealEnv::new(), &dir, small_opts()).unwrap()
+}
+
+fn rows(hub: &Hub<RealEnv>) -> u64 {
+    let st = hub.db().stats();
+    st.file_rows + st.memory_rows
+}
+
+#[test]
+fn tls_hides_the_token_and_the_rows() {
+    let c = cert("127.0.0.1");
+    for tls in [false, true] {
+        let (hub, addr) = serve(tls.then_some(&c));
+        let (tap, seen) = wiretap(addr);
+        let node = match tls {
+            true => file_node(format!("tls://{tap}"), Some(&c.0)),
+            false => file_node(format!("tcp://{tap}"), None),
+        };
+        write_rows(&node, 0, 5000);
+        wait_for("rows at the hub", || rows(&hub) == 5000);
+        // Plain TCP shows that the wiretap would find them.
+        for secret in [TOKEN, "edge-1", "GET /item/"] {
+            assert_eq!(has(&seen, secret), !tls, "{secret} with tls={tls}");
+        }
+        node.close().unwrap();
+    }
+}
+
+#[test]
+fn a_node_never_shows_its_token_to_a_hub_it_cannot_verify() {
+    let (good, other) = (cert("127.0.0.1"), cert("127.0.0.1"));
+    let wrong_name = cert("hub.example");
+    let refused = |tls: Option<&(PathBuf, PathBuf)>, ca: Option<&Path>, why: &str| {
+        let (hub, addr) = serve(tls);
+        let (tap, seen) = wiretap(addr);
+        let node = file_node(format!("tls://{tap}"), ca);
+        write_rows(&node, 0, 10);
+        wait_for("a refusal", || stats(&node).last_error_message.is_some_and(|m| m.contains(why)));
+        // Long enough for another try: it must not fall back to plain TCP.
+        std::thread::sleep(Duration::from_millis(400));
+        let st = stats(&node);
+        assert!(!st.connected && st.connects == 0, "{st:?}");
+        assert!(!has(&seen, TOKEN));
+        assert_eq!(rows(&hub), 0);
+        node.close().unwrap();
+    };
+    refused(Some(&good), Some(&other.0), "certificate");
+    refused(Some(&wrong_name), Some(&wrong_name.0), "not valid for name");
+    // Trusted by nobody but itself: the system's certificates do not cover it.
+    refused(Some(&good), None, "certificate");
+    // A hub without TLS.
+    refused(None, Some(&good.0), "");
+    // The file with the certificate is gone.
+    refused(Some(&good), Some(&good.0.with_file_name("gone.pem")), "gone.pem");
+}
+
+#[test]
+fn a_tls_hub_takes_no_plain_connections_and_survives_junk() {
+    use std::io::{Read, Write};
+    let c = cert("127.0.0.1");
+    let (hub, addr) = serve(Some(&c));
+    let mut s = TcpShipper::new(&format!("tcp://{addr}"), TOKEN).unwrap();
+    assert!(s.hello("raw", 1, 1).is_err());
+    for junk in [&b"GET / HTTP/1.1\r\n\r\n"[..], &[0xff; 600], &[0x16, 3, 1, 0xff, 0xff]] {
+        let mut t = TcpStream::connect(addr).unwrap();
+        t.write_all(junk).unwrap();
+        t.shutdown(Shutdown::Write).unwrap();
+        let _ = t.read_to_end(&mut Vec::new());
+    }
+    assert!(hub.nodes().is_empty());
+    let mut s = TcpShipper::new(&format!("tls://{addr}"), TOKEN).unwrap().with_ca(Some(c.0.clone()));
+    assert_eq!(s.hello("raw", 1, 1).unwrap(), vec![Lsn::default()]);
+    // The token still counts inside TLS, and its refusal arrives whole.
+    let mut s = TcpShipper::new(&format!("tls://{addr}"), "wrong").unwrap().with_ca(Some(c.0));
+    let e = s.hello("raw", 1, 1).unwrap_err();
+    assert_eq!((e.kind(), e.to_string().as_str()), (std::io::ErrorKind::PermissionDenied, "hub: bad token"));
+}
