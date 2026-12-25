@@ -513,3 +513,37 @@ fn files_switch_to_templates_once_their_data_is_old() {
     assert_eq!(db.compact().unwrap(), 0, "the cold mark survives reopening");
     assert_eq!(sorted(collect(&db, &Query::all())), sorted(rows));
 }
+
+/// A second open would rewrite the manifest and delete files under the first
+/// one's feet, so it is refused and changes nothing.
+fn second_open_is_refused<E: talus::Env + Clone>(env: E, dir: &Path) {
+    let rows = gen_rows(3, 4000);
+    let db = Talus::open_with(env.clone(), dir, small(2)).unwrap();
+    write_all(&db, &rows[..2000], 50);
+    db.flush().unwrap();
+    for _ in 0..3 {
+        assert_eq!(Talus::open_with(env.clone(), dir, small(2)).err(), Some(Error::Locked));
+    }
+    write_all(&db, &rows[2000..], 50);
+    db.close().unwrap();
+    let db = Talus::open_with(env.clone(), dir, small(2)).unwrap();
+    assert_eq!(sorted(collect(&db, &Query::all())), sorted(rows));
+    // Dropping without `close`, or failing to open, frees the folder too.
+    drop(db);
+    let bad = Options { shards: 0, ..small(2) };
+    assert!(matches!(Talus::open_with(env.clone(), dir, bad), Err(Error::InvalidOptions(_))));
+    drop(Talus::open_with(env, dir, small(2)).unwrap());
+}
+
+#[test]
+fn second_open_is_refused_simulated() {
+    second_open_is_refused(SimEnv::new(31), &dir());
+}
+
+#[test]
+fn second_open_is_refused_on_disk() {
+    let path = std::env::temp_dir().join(format!("talus-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    second_open_is_refused(talus::RealEnv::new(), &path);
+    std::fs::remove_dir_all(&path).unwrap();
+}
