@@ -15,6 +15,11 @@ talus-format.workspace = true
 talus-wal.workspace = true
 talus-ship.workspace = true
 
+[features]
+default = ["tls"]
+# Encrypted sync to a hub (tls:// addresses).
+tls = ["talus-ship/tls"]
+
 [dev-dependencies]
 proptest.workspace = true
 talus-testkit.workspace = true

@@ -1,7 +1,8 @@
 //! The node side: the [`Shipper`] trait and its TCP implementation.
 
-use std::io::{self, BufReader, BufWriter};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use talus_wal::Lsn;
@@ -26,39 +27,86 @@ pub trait Shipper: Send + 'static {
     fn disconnect(&mut self) {}
 }
 
-/// Parses a hub address: `tcp://host:port`, `talus://host:port` or
-/// `host:port`.
-pub fn parse_hub_addr(url: &str) -> io::Result<String> {
+/// Where a hub is and how to talk to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubAddr {
+    /// `host:port`.
+    pub addr: String,
+    /// Encrypt the connection and check the hub's certificate.
+    pub tls: bool,
+}
+
+/// Parses a hub address: `tls://host:port` (encrypted), or
+/// `tcp://host:port`, `talus://host:port` or `host:port` (not encrypted).
+pub fn parse_hub_addr(url: &str) -> io::Result<HubAddr> {
     let url = url.trim();
-    let rest = if let Some((scheme, rest)) = url.split_once("://") {
-        match scheme {
-            "tcp" | "talus" => rest,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "hub address must start with tcp:// or talus:// (TLS is not supported yet)",
-                ));
-            }
+    let (tls, rest) = match url.split_once("://") {
+        Some(("tls", rest)) if cfg!(feature = "tls") => (true, rest),
+        Some(("tls", _)) => {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "this program was built without TLS"));
         }
-    } else {
-        url
+        Some(("tcp" | "talus", rest)) => (false, rest),
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "hub address must start with tls://, tcp:// or talus://",
+            ));
+        }
+        None => (false, url),
     };
     let rest = rest.trim_end_matches('/');
     if rest.is_empty() || !rest.contains(':') || rest.contains('/') {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "hub address must be host:port"));
     }
-    Ok(rest.to_owned())
+    Ok(HubAddr { addr: rest.to_owned(), tls })
 }
 
-/// A [`Shipper`] over plain TCP.
+/// The connection to the hub. The protocol is one question, one answer, so
+/// a single stream serves both directions.
+enum Stream {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// A [`Shipper`] over TLS (`tls://` hubs) or plain TCP.
 ///
-/// The token travels unencrypted: run it on a trusted network or through a
-/// tunnel (WireGuard, SSH, stunnel) until TLS support lands.
+/// Over plain TCP the token and the data travel unencrypted: use it only on
+/// a trusted network or through a tunnel (WireGuard, SSH).
 pub struct TcpShipper {
-    addr: String,
+    hub: HubAddr,
+    ca: Option<PathBuf>,
     token: Vec<u8>,
     timeout: Duration,
-    conn: Option<(BufReader<TcpStream>, BufWriter<TcpStream>)>,
+    conn: Option<BufReader<Stream>>,
     rbuf: Vec<u8>,
     wbuf: Vec<u8>,
     zbuf: Vec<u8>,
@@ -66,15 +114,21 @@ pub struct TcpShipper {
 
 impl core::fmt::Debug for TcpShipper {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("TcpShipper").field("addr", &self.addr).finish_non_exhaustive()
+        f.debug_struct("TcpShipper").field("hub", &self.hub).field("ca", &self.ca).finish_non_exhaustive()
     }
 }
 
 impl TcpShipper {
     /// A shipper to the hub at `url` (see [`parse_hub_addr`]).
     pub fn new(url: &str, token: &str) -> io::Result<Self> {
+        let hub = parse_hub_addr(url)?;
+        #[cfg(feature = "tls")]
+        if hub.tls {
+            crate::tls::server_name(&hub.addr)?;
+        }
         Ok(Self {
-            addr: parse_hub_addr(url)?,
+            hub,
+            ca: None,
             token: token.as_bytes().to_vec(),
             timeout: Duration::from_secs(30),
             conn: None,
@@ -90,16 +144,26 @@ impl TcpShipper {
         self
     }
 
+    /// For `tls://` hubs: trust only the certificates in this PEM file, not
+    /// the operating system's. It is read at each connect, so a replaced
+    /// file is picked up and a missing one is a connection error.
+    pub fn with_ca(mut self, ca: Option<PathBuf>) -> Self {
+        self.ca = ca;
+        self
+    }
+
     fn connect(&mut self) -> io::Result<()> {
         let mut last = io::Error::new(io::ErrorKind::NotFound, "hub address did not resolve");
-        for a in self.addr.to_socket_addrs()? {
-            match TcpStream::connect_timeout(&a, self.timeout) {
+        for a in self.hub.addr.to_socket_addrs()? {
+            let conn = TcpStream::connect_timeout(&a, self.timeout).and_then(|s| {
+                s.set_nodelay(true)?;
+                s.set_read_timeout(Some(self.timeout))?;
+                s.set_write_timeout(Some(self.timeout))?;
+                self.secure(s)
+            });
+            match conn {
                 Ok(s) => {
-                    s.set_nodelay(true)?;
-                    s.set_read_timeout(Some(self.timeout))?;
-                    s.set_write_timeout(Some(self.timeout))?;
-                    let r = s.try_clone()?;
-                    self.conn = Some((BufReader::new(r), BufWriter::with_capacity(256 << 10, s)));
+                    self.conn = Some(BufReader::new(s));
                     return Ok(());
                 }
                 Err(e) => last = e,
@@ -108,16 +172,31 @@ impl TcpShipper {
         Err(last)
     }
 
+    /// Wraps a new connection in TLS if the address asks for it.
+    fn secure(&self, s: TcpStream) -> io::Result<Stream> {
+        if !self.hub.tls {
+            return Ok(Stream::Plain(s));
+        }
+        #[cfg(feature = "tls")]
+        {
+            let config = crate::tls::client_config(self.ca.as_deref())?;
+            let name = crate::tls::server_name(&self.hub.addr)?;
+            Ok(Stream::Tls(Box::new(crate::tls::connect(config, name, s)?)))
+        }
+        #[cfg(not(feature = "tls"))]
+        Err(io::Error::new(io::ErrorKind::Unsupported, "this program was built without TLS"))
+    }
+
     fn call(&mut self, m: &Message<'_>) -> io::Result<Message<'_>> {
-        let Some((r, w)) = self.conn.as_mut() else {
+        let Some(conn) = self.conn.as_mut() else {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "not connected"));
         };
-        let res = proto::write_message(w, m, &mut self.wbuf);
+        let res = proto::write_message(conn.get_mut(), m, &mut self.wbuf);
         if let Err(e) = res {
             self.conn = None;
             return Err(e);
         }
-        match proto::read_message(r, &mut self.rbuf) {
+        match proto::read_message(conn, &mut self.rbuf) {
             Ok(Message::Error { code, message }) => {
                 let msg = String::from_utf8_lossy(message).into_owned();
                 self.conn = None;
@@ -187,10 +266,17 @@ mod tests {
 
     #[test]
     fn hub_addresses() {
-        assert_eq!(parse_hub_addr("tcp://hub.local:7070").unwrap(), "hub.local:7070");
-        assert_eq!(parse_hub_addr("talus://10.0.0.1:7070/").unwrap(), "10.0.0.1:7070");
-        assert_eq!(parse_hub_addr("[::1]:7070").unwrap(), "[::1]:7070");
+        let plain = |a: &str| HubAddr { addr: a.into(), tls: false };
+        assert_eq!(parse_hub_addr("tcp://hub.local:7070").unwrap(), plain("hub.local:7070"));
+        assert_eq!(parse_hub_addr("talus://10.0.0.1:7070/").unwrap(), plain("10.0.0.1:7070"));
+        assert_eq!(parse_hub_addr("[::1]:7070").unwrap(), plain("[::1]:7070"));
+        // Never plain TCP by accident: encrypted, or refused.
+        match parse_hub_addr("tls://hub.local:7070") {
+            Ok(h) => assert_eq!(h, HubAddr { addr: "hub.local:7070".into(), tls: true }),
+            Err(e) => assert!(!cfg!(feature = "tls") && e.kind() == io::ErrorKind::Unsupported),
+        }
         assert!(parse_hub_addr("https://hub:443").is_err());
+        assert!(parse_hub_addr("TLS://hub:443").is_err());
         assert!(parse_hub_addr("hub").is_err());
         assert!(parse_hub_addr("tcp://hub:1/path").is_err());
     }
