@@ -1340,6 +1340,14 @@ policy are not built yet.
   shard's WAL segments after the last flushed position into fresh arenas. A torn
   tail record (bad crc) ends replay for that segment.
 
+- **One opener.** Open first takes an exclusive lock on the `LOCK` file in the
+  database folder and holds it until the last background thread has stopped. A
+  second open, from the same process or another, fails with `Error::Locked`
+  before it reads or writes anything: recovery rewrites the manifest and deletes
+  files it does not list, which would destroy a database in use. The operating
+  system releases the lock when the process ends, so a crash leaves nothing to
+  clean up.
+
 Scale note: with hourly partitions, 1 year is ~8,760 partitions and a few tens of
 thousands of files. The in-memory manifest is a few MB, and open time is
 dominated by reading it, well under a second.
