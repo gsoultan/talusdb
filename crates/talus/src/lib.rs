@@ -51,7 +51,7 @@ pub mod sync;
 
 pub use agg::{AggStats, Aggregate, Aggregator, Bucket, GroupBy, Key, MAX_BUCKETS};
 pub use batch::{MAX_BODY, MAX_FIELDS_BYTES, MAX_SOURCE, WriteBatch};
-pub use db::{DropStats, Options, Stats, Talus};
+pub use db::{DamagedFile, DropStats, Health, Options, Stats, Talus};
 pub use error::{Error, Result};
 pub use filter::{
     FieldRef, Filter, MAX_DEPTH, field, severity_at_least, severity_at_most, severity_is, source_in,

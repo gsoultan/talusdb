@@ -61,6 +61,20 @@ impl Error {
             _ => false,
         }
     }
+
+    /// True if stored bytes are not what was written: a failed checksum, a
+    /// value no writer produces, or a file cut short. Not true for a file
+    /// of a newer format version, nor for a read the system refused.
+    pub fn is_damage(&self) -> bool {
+        use talus_format::Error as F;
+        match *self {
+            Error::Corrupt(_) => true,
+            Error::Io(k) | Error::Format(F::Io(k)) => k == io::ErrorKind::UnexpectedEof,
+            Error::Format(F::UnsupportedVersion(_)) => false,
+            Error::Format(_) => true,
+            _ => false,
+        }
+    }
 }
 
 impl From<io::Error> for Error {

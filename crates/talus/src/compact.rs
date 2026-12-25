@@ -351,8 +351,10 @@ impl Input {
             if self.next_block >= file.blocks() {
                 return Ok(None);
             }
-            file.read_block(self.next_block, &mut self.buf)?;
-            self.block.decode(&self.buf, Columns::ALL, codecs)?;
+            let b = self.next_block;
+            file.read_block(b, &mut self.buf)
+                .and_then(|()| Ok(self.block.decode(&self.buf, Columns::ALL, codecs)?))
+                .inspect_err(|&e| file.unreadable(b, e))?;
             self.order.clear();
             if self.block.is_series() {
                 let ts = self.block.timestamps();

@@ -200,6 +200,9 @@ pub struct AggStats {
     /// Lines decompressed and split to match the message pattern (rows in
     /// files not stored as templates, and rows still in memory).
     pub lines_parsed: u64,
+    /// Damaged blocks left out ([`crate::Options::skip_damaged`]): if this
+    /// is not 0, the numbers may be too low.
+    pub damaged_blocks: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -976,6 +979,8 @@ struct Ctx<'a, E: Env> {
     bounds: &'a [u32],
     stride: usize,
     fkeys: &'a [[u32; 2]],
+    /// [`crate::Options::skip_damaged`].
+    skip: bool,
 }
 
 impl<E: Env> Ctx<'_, E> {
@@ -1181,10 +1186,15 @@ impl Worker {
                     self.window.reset();
                     self.range = f.blocks_in_range(ctx.plan.start, ctx.plan.end);
                 }
-                if ctx.plan.rows_needed() {
-                    self.rows_unit(f, fi, source, b as usize, ctx)?;
+                // Both read and check a block before counting any of it.
+                let res = if ctx.plan.rows_needed() {
+                    self.rows_unit(f, fi, source, b as usize, ctx)
                 } else {
-                    self.block_unit(f, source, b as usize, &ctx.plan)?;
+                    self.block_unit(f, source, b as usize, &ctx.plan)
+                };
+                if let Err(e) = res {
+                    f.damaged(b as usize, e, true, ctx.skip)?;
+                    self.st.damaged_blocks += 1;
                 }
             }
         }
@@ -1331,7 +1341,15 @@ impl Worker {
             }
             if let Some(flt) = ctx.filter {
                 let has_index = (flt.has_fields() || flt.has_text())
-                    && f.read_index_in(b, range.clone(), false, window, index)?;
+                    && match f.read_index_in(b, range.clone(), false, window, index) {
+                        Ok(has) => has,
+                        // The rows may still be fine: read them.
+                        Err(e) => {
+                            f.damaged(b, e, false, ctx.skip)?;
+                            window.reset();
+                            false
+                        }
+                    };
                 let facts = BlockFacts {
                     rows: u64::from(m.rows),
                     index: has_index.then_some(&*index),
@@ -1797,6 +1815,7 @@ impl Worker {
         let (s, o) = (&mut self.st, &other.st);
         s.rows += o.rows;
         s.blocks_skipped += o.blocks_skipped;
+        s.damaged_blocks += o.damaged_blocks;
         s.blocks_read += o.blocks_read;
         s.lines_parsed += o.lines_parsed;
         Ok(())
@@ -1967,6 +1986,7 @@ impl<E: Env> Talus<E> {
             bounds: &a.bounds,
             stride,
             fkeys: &a.fkeys,
+            skip: self.inner.opts.skip_damaged,
         };
         match workers {
             [w] => w.err = w.run(0, &ctx).err(),
