@@ -1069,7 +1069,7 @@ promises how it behaves when that happens:
 
 | Failure | Behaviour |
 |---|---|
-| Disk full | A reserve file (default 256 MiB) is kept preallocated. On `ENOSPC`, TalusDB deletes the reserve so the current flush and manifest edit can finish, applies size retention if set, then rejects new writes with `Error::DiskFull` until space returns. Reads keep working. |
+| Disk full | Nothing is lost and no reopen is needed. Writes fail with an error for which `Error::is_disk_full()` is true, and work again once there is space. A log write that ran out of space is taken back and repeated at the same place; a failed *sync* still stops the log for good. The flusher keeps its buffer in memory, applies size retention if set, and tries again every 50 ms to 1 s. A 1 MiB `RESERVE` file is given up when it is needed to log file deletions, which free far more, or to open the database. Reads keep working. |
 | I/O error on write or fsync | The shard stops accepting writes and returns `Error::Io`. After an fsync error, data is never assumed durable (the "fsyncgate" lesson): the shard reopens and replays from its WAL. |
 | Corrupt SST block | The query returns `Error::Corruption` for that block, or skips it when `Options::skip_corrupt_blocks` is on, and the file is listed in `db.health()`. A background scrubber re-verifies checksums at a low I/O rate. |
 | Torn WAL tail after power loss | Replay stops at the last valid record of that segment, which is exactly what was durable. |
@@ -1482,9 +1482,9 @@ inside TalusDB.
 4. Manifest, partitions, retention (time, size, classes), recovery; crash tests that kill the process
    at random points and check no acknowledged record is lost.
    Done: manifest with removals and replay points, retention by age and by
-   size, `drop_before`, `SIGKILL` crash tests. Moved to later steps:
+   size, `drop_before`, `SIGKILL` crash tests, full-disk handling (11.3). Moved to later steps:
    retention classes and rollups (with field rules, step 6), partial-file
-   drops at range edges (with compaction, step 5), the disk-full reserve.
+   drops at range edges (with compaction, step 5).
 5. Time-window compaction, the cold-tier codec with trained dictionaries, and
    log templates (7.5).
    Done in 5a: background compaction merges small flush files, oldest first,

@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use talus_env::Env;
 use talus_format::cursor::Cursor;
@@ -179,9 +180,25 @@ pub(crate) fn load<E: Env>(env: &E, dir: &Path) -> Result<State> {
     Ok(state)
 }
 
-/// Appends a record and waits until it is on stable storage.
-pub(crate) fn append<E: Env>(wal: &Wal<E>, r: Record) -> Result<()> {
-    append_all(wal, &[r])
+/// The open manifest log. Appends are serialized, so one that finds the disk
+/// full can be taken back.
+pub(crate) struct Manifest<E: Env> {
+    wal: Wal<E>,
+    order: Mutex<()>,
+}
+
+impl<E: Env> Manifest<E> {
+    pub fn new(wal: Wal<E>) -> Self {
+        Self { wal, order: Mutex::new(()) }
+    }
+
+    /// See [`append_all`]. If this fails because the disk is full
+    /// ([`Error::is_disk_full`]), the records were not and will not be
+    /// logged; after any other error they may or may not have been.
+    pub fn append(&self, rs: &[Record]) -> Result<()> {
+        let _g = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        append_all(&self.wal, rs)
+    }
 }
 
 /// Appends records as one log record (all or nothing after a crash) and
@@ -191,7 +208,14 @@ pub(crate) fn append_all<E: Env>(wal: &Wal<E>, rs: &[Record]) -> Result<()> {
     for r in rs {
         r.encode(&mut buf);
     }
-    wal.append(&buf, Durability::Synced)?;
+    let at = wal.append(&buf, Durability::Buffered)?;
+    if let Err(e) = wal.flush(true) {
+        let e = Error::from(e);
+        if e.is_disk_full() && !wal.undo(at, buf.len()) {
+            return Err(Error::Corrupt("manifest record could not be taken back"));
+        }
+        return Err(e);
+    }
     Ok(())
 }
 

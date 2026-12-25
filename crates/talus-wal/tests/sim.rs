@@ -104,7 +104,11 @@ fn run(env: &SimEnv, ops: &[Op], start: u32) -> (Vec<Vec<u8>>, usize, Result<(),
             Op::Release => Ok(()),
         };
         if let Err(e) = r {
-            // After any error the log must refuse more writes.
+            if e == Error::Io(std::io::ErrorKind::StorageFull) {
+                // Not fatal, but the record may or may not have been kept.
+                return (appended, synced, Err(e));
+            }
+            // After any other error the log must refuse more writes.
             assert!(matches!(wal.append(b"x", Durability::Written), Err(Error::Poisoned(_))));
             return (appended, synced, Err(e));
         }
@@ -144,7 +148,7 @@ proptest! {
     #[test]
     fn faults_never_lose_acknowledged_records(seed: u64, ops in proptest::collection::vec(op(), 1..80)) {
         let env = SimEnv::new(seed);
-        env.set_faults(Faults { write_error: 0.03, sync_error: 0.03, read_error: 0.0, capacity: None });
+        env.set_faults(Faults { write_error: 0.03, sync_error: 0.03, ..Faults::default() });
         let (appended, synced, _) = run(&env, &ops, 0);
         env.set_faults(Faults::default());
         env.crash();
@@ -216,4 +220,44 @@ fn half_created_newest_segment_is_dropped_on_open() {
     wal.append(&payload(2, 20), Durability::Synced).unwrap();
     assert!(!env.exists(&bad));
     assert_eq!(read_all(&env, &dir()), vec![payload(1, 20), payload(2, 20)]);
+}
+
+#[test]
+fn carries_on_after_a_full_disk() {
+    let full = Faults { full: true, ..Faults::default() };
+    let is_full = |e: Error| e == Error::Io(std::io::ErrorKind::StorageFull);
+    for seed in 0..200u64 {
+        let env = SimEnv::new(seed);
+        let wal = Wal::open(env.clone(), &dir(), opts(400)).unwrap();
+        let mut want = Vec::new();
+        let mut undone = 0;
+        for i in 0..60u32 {
+            let p = payload(i, 10 + (seed as usize + i as usize * 7) % 60);
+            if (i as u64 + seed) % 5 < 2 {
+                env.set_faults(full);
+                let before = wal.stats().records;
+                assert!(is_full(wal.append(&p, Durability::Synced).unwrap_err()));
+                assert!(wal.stats().records == before || wal.is_stalled());
+                if wal.stats().records > before {
+                    want.push(p);
+                }
+                // Buffered and taken back: must never show up.
+                if let Ok(at) = wal.append(b"undo me", Durability::Buffered) {
+                    assert!(is_full(wal.flush(true).unwrap_err()));
+                    assert!(wal.undo(at, 7));
+                    assert!(!wal.undo(at, 7));
+                    undone += 1;
+                }
+                env.set_faults(Faults::default());
+            } else {
+                wal.append(&p, Durability::Synced).unwrap();
+                assert!(!wal.is_stalled());
+                want.push(p);
+            }
+        }
+        wal.flush(true).unwrap();
+        assert!(undone > 0);
+        env.crash();
+        assert_eq!(read_all(&env, &dir()), want, "seed {seed}");
+    }
 }

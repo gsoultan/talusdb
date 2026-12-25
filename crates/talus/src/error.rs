@@ -50,6 +50,19 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// True if the disk is full (or over a quota). The database keeps
+    /// answering queries and accepts writes again once there is space.
+    pub fn is_disk_full(&self) -> bool {
+        match *self {
+            Error::Io(k)
+            | Error::Wal(talus_wal::Error::Io(k))
+            | Error::Format(talus_format::Error::Io(k)) => talus_env::is_full(k),
+            _ => false,
+        }
+    }
+}
+
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         Error::Io(e.kind())
@@ -58,7 +71,11 @@ impl From<io::Error> for Error {
 
 impl From<talus_wal::Error> for Error {
     fn from(e: talus_wal::Error) -> Self {
-        Error::Wal(e)
+        match e {
+            // Not the log's fault and not fatal: one error for a full disk.
+            talus_wal::Error::Io(k) if talus_env::is_full(k) => Error::Io(k),
+            e => Error::Wal(e),
+        }
     }
 }
 
