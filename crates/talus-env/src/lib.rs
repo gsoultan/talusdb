@@ -15,8 +15,8 @@
 mod real;
 mod sim;
 
-pub use real::RealEnv;
-pub use sim::{Faults, SimEnv, SimFile};
+pub use real::{RealEnv, RealLock};
+pub use sim::{Faults, SimEnv, SimFile, SimLock};
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -73,6 +73,15 @@ pub trait File: Send + Sync {
 pub trait Env: Send + Sync + 'static {
     /// File handle type.
     type File: File + 'static;
+    /// An exclusive lock, held until it is dropped.
+    type Lock: Send + Sync + 'static;
+
+    /// Takes the exclusive lock on `path`, creating the file if needed.
+    /// Fails at once with [`io::ErrorKind::WouldBlock`] if anyone holds it,
+    /// in this process or another. The lock goes away when the returned value
+    /// is dropped or the process ends, however it ends, so a crash never
+    /// leaves a stale lock behind.
+    fn lock(&self, path: &Path) -> io::Result<Self::Lock>;
 
     /// Opens a file.
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File>;

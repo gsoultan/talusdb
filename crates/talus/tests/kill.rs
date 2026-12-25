@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use talus::{Durability, Options, Query, RealEnv, Talus, WalOptions, WriteBatch};
@@ -89,6 +91,8 @@ fn run_child(dir: &Path, start: u64, after: Duration) -> Seen {
         .spawn()
         .unwrap();
     let stdout = child.stdout.take().unwrap();
+    let running = Arc::new(AtomicBool::new(false));
+    let started = Arc::clone(&running);
     let reader = std::thread::spawn(move || {
         let mut s = Seen { written: start, ..Seen::default() };
         for line in BufReader::new(stdout).lines() {
@@ -98,7 +102,10 @@ fn run_child(dir: &Path, start: u64, after: Duration) -> Seen {
                 continue;
             };
             match k {
-                "W" => s.written = s.written.max(v),
+                "W" => {
+                    started.store(true, Ordering::SeqCst);
+                    s.written = s.written.max(v);
+                }
                 "A" => s.acked = Some(v),
                 "D" => s.cutoff = s.cutoff.max(v),
                 _ => {}
@@ -107,6 +114,11 @@ fn run_child(dir: &Path, start: u64, after: Duration) -> Seen {
         s
     });
     std::thread::sleep(after);
+    // While the child has the database open nobody else gets in; once it is
+    // killed the lock is gone (the caller opens it).
+    if running.load(Ordering::SeqCst) {
+        assert_eq!(Talus::open_with(RealEnv::new(), dir, opts()).err(), Some(talus::Error::Locked));
+    }
     child.kill().unwrap(); // SIGKILL on Unix
     child.wait().unwrap();
     reader.join().unwrap()

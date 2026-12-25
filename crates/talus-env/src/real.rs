@@ -22,6 +22,11 @@ impl RealEnv {
 #[derive(Debug)]
 pub struct RealFile(fs::File);
 
+/// A lock taken by [`RealEnv`]: the operating system releases it when the
+/// file is closed.
+#[derive(Debug)]
+pub struct RealLock(#[allow(dead_code)] fs::File);
+
 impl File for RealFile {
     #[cfg(unix)]
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -66,6 +71,16 @@ impl File for RealFile {
 
 impl Env for RealEnv {
     type File = RealFile;
+    type Lock = RealLock;
+
+    fn lock(&self, path: &Path) -> io::Result<RealLock> {
+        let f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+        match f.try_lock() {
+            Ok(()) => Ok(RealLock(f)),
+            Err(fs::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
 
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<RealFile> {
         let mut o = fs::OpenOptions::new();

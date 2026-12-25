@@ -25,6 +25,8 @@ pub enum Error {
     InvalidOptions(&'static str),
     /// A query or aggregation is malformed or asks for too much.
     InvalidQuery(&'static str),
+    /// The database folder is already open, in this process or another.
+    Locked,
     /// The database is closed.
     Closed,
 }
@@ -40,6 +42,7 @@ impl fmt::Display for Error {
             Error::BatchTooLarge => f.write_str("batch is larger than an in-memory buffer or log segment"),
             Error::InvalidOptions(what) => write!(f, "invalid option: {what}"),
             Error::InvalidQuery(what) => write!(f, "invalid query: {what}"),
+            Error::Locked => f.write_str("database is already open (in this process or another)"),
             Error::Closed => f.write_str("database is closed"),
         }
     }

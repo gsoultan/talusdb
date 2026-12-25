@@ -159,6 +159,9 @@ impl Options {
     }
 }
 
+/// File in the database folder whose lock says the database is open.
+const LOCK_FILE: &str = "LOCK";
+
 /// Counters, for metrics and tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stats {
@@ -232,6 +235,9 @@ pub(crate) struct Inner<E: Env> {
     compact_lock: Mutex<CompactScratch>,
     /// Hub sync, if switched on (DESIGN.md 13.5).
     sync: Option<Arc<SyncState>>,
+    /// Keeps anyone else from opening the folder. Every background thread
+    /// holds `Inner`, so it is released only once the last one has stopped.
+    _lock: E::Lock,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -282,6 +288,10 @@ impl<E: Env + Clone> Talus<E> {
     /// Opens (or creates) the database in `dir`, recovering anything a crash
     /// left in the write-ahead logs.
     ///
+    /// A folder can be open only once at a time: while it is, every other
+    /// open, from this process or another, fails with [`Error::Locked`].
+    /// Closing or dropping the database, or the end of its process, frees it.
+    ///
     /// If a `SYNC` file in `dir` or the `TALUS_HUB` and `TALUS_HUB_TOKEN`
     /// environment variables are set, the database also streams its data to
     /// that hub in the background (see [`crate::sync`]).
@@ -321,7 +331,15 @@ impl<E: Env + Clone> Talus<E> {
         opts.validate()?;
         let data_dir = dir.join("data");
         let manifest_dir = dir.join("manifest");
-        for d in [dir, &data_dir, &manifest_dir, &dir.join("wal")] {
+        // Before anything is read or written: opening rewrites the manifest
+        // and deletes files it does not know, which would destroy a database
+        // someone else is writing to.
+        env.create_dir_all(dir)?;
+        let lock = env.lock(&dir.join(LOCK_FILE)).map_err(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock => Error::Locked,
+            _ => Error::from(e),
+        })?;
+        for d in [&*data_dir, &manifest_dir, &dir.join("wal")] {
             env.create_dir_all(d)?;
         }
 
@@ -410,6 +428,7 @@ impl<E: Env + Clone> Talus<E> {
             compactions: AtomicU64::new(0),
             compact_lock: Mutex::new(CompactScratch::default()),
             sync: sync.as_ref().map(|s| Arc::clone(&s.state)),
+            _lock: lock,
         });
 
         // 4. Replay each shard's log into memory, flushing inline when full.

@@ -55,6 +55,9 @@ struct State {
     durable_names: BTreeMap<PathBuf, NodeId>,
     dirs: BTreeSet<PathBuf>,
     crashes: u64,
+    /// Held locks: path and the id of the holder.
+    locks: BTreeMap<PathBuf, u64>,
+    next_lock: u64,
 }
 
 impl State {
@@ -118,35 +121,39 @@ impl SimEnv {
                 durable_names: BTreeMap::new(),
                 dirs: BTreeSet::new(),
                 crashes: 0,
+                locks: BTreeMap::new(),
+                next_lock: 0,
             })),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Sets the fault configuration.
     pub fn set_faults(&self, faults: Faults) {
-        self.lock().faults = faults;
+        self.state().faults = faults;
     }
 
     /// Advances the simulated clock.
     pub fn advance(&self, nanos: u64) {
-        let mut s = self.lock();
+        let mut s = self.state();
         s.now = s.now.saturating_add(nanos);
     }
 
     /// Number of crashes simulated so far.
     pub fn crashes(&self) -> u64 {
-        self.lock().crashes
+        self.state().crashes
     }
 
     /// Simulates power loss. Open file handles keep working but see the
     /// post-crash contents; callers should drop them and reopen.
     pub fn crash(&self) {
-        let mut s = self.lock();
+        let mut s = self.state();
         s.crashes += 1;
+        // The processes holding them are gone.
+        s.locks.clear();
         let ids: Vec<NodeId> = s.nodes.keys().copied().collect();
         for id in ids {
             let mut node = s.nodes.remove(&id).unwrap_or_default();
@@ -170,7 +177,7 @@ impl SimEnv {
 
     /// Full contents of a file, for assertions in tests.
     pub fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
-        let s = self.lock();
+        let s = self.state();
         let id = s.names.get(path)?;
         s.nodes.get(id).map(|n| n.data.clone())
     }
@@ -184,9 +191,27 @@ pub struct SimFile {
     writable: bool,
 }
 
+/// A lock taken by [`SimEnv`], released when dropped.
+#[derive(Debug)]
+pub struct SimLock {
+    env: SimEnv,
+    path: PathBuf,
+    id: u64,
+}
+
+impl Drop for SimLock {
+    fn drop(&mut self) {
+        let mut s = self.env.state();
+        // After a crash someone else may hold the lock.
+        if s.locks.get(&self.path) == Some(&self.id) {
+            s.locks.remove(&self.path);
+        }
+    }
+}
+
 impl File for SimFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        let mut s = self.env.lock();
+        let mut s = self.env.state();
         let p = s.faults.read_error;
         if s.chance(p) {
             return Err(State::injected("read"));
@@ -205,7 +230,7 @@ impl File for SimFile {
         if !self.writable {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "file opened read-only"));
         }
-        let mut s = self.env.lock();
+        let mut s = self.env.state();
         let p = s.faults.write_error;
         if s.chance(p) {
             return Err(State::injected("write"));
@@ -224,7 +249,7 @@ impl File for SimFile {
     }
 
     fn sync_data(&self) -> io::Result<()> {
-        let mut s = self.env.lock();
+        let mut s = self.env.state();
         let p = s.faults.sync_error;
         if s.chance(p) {
             // Like Linux after a failed fsync: some of the data may have
@@ -244,7 +269,7 @@ impl File for SimFile {
     }
 
     fn len(&self) -> io::Result<u64> {
-        let mut s = self.env.lock();
+        let mut s = self.env.state();
         Ok(s.node(self.id)?.data.len() as u64)
     }
 
@@ -252,7 +277,7 @@ impl File for SimFile {
         if !self.writable {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "file opened read-only"));
         }
-        let mut s = self.env.lock();
+        let mut s = self.env.state();
         let node = s.node(self.id)?;
         apply(&mut node.data, 0, &[], len);
         node.pending.push((0, Vec::new(), len));
@@ -262,9 +287,21 @@ impl File for SimFile {
 
 impl Env for SimEnv {
     type File = SimFile;
+    type Lock = SimLock;
+
+    fn lock(&self, path: &Path) -> io::Result<SimLock> {
+        let mut s = self.state();
+        if s.locks.contains_key(path) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let id = s.next_lock;
+        s.next_lock += 1;
+        s.locks.insert(path.to_path_buf(), id);
+        Ok(SimLock { env: self.clone(), path: path.to_path_buf(), id })
+    }
 
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<SimFile> {
-        let mut s = self.lock();
+        let mut s = self.state();
         let existing = s.names.get(path).copied();
         let id = match (mode, existing) {
             (OpenMode::CreateNew, Some(_)) => {
@@ -288,7 +325,7 @@ impl Env for SimEnv {
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
-        let mut s = self.lock();
+        let mut s = self.state();
         let id =
             s.names.remove(path).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file"))?;
         if !s.durable_names.values().any(|&d| d == id) {
@@ -298,7 +335,7 @@ impl Env for SimEnv {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let mut s = self.lock();
+        let mut s = self.state();
         let id =
             s.names.remove(from).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file"))?;
         s.names.insert(to.to_path_buf(), id);
@@ -306,7 +343,7 @@ impl Env for SimEnv {
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
-        let mut s = self.lock();
+        let mut s = self.state();
         for a in path.ancestors() {
             if !a.as_os_str().is_empty() {
                 s.dirs.insert(a.to_path_buf());
@@ -316,7 +353,7 @@ impl Env for SimEnv {
     }
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
-        let mut s = self.lock();
+        let mut s = self.state();
         let p = s.faults.sync_error;
         if s.chance(p) {
             return Err(State::injected("directory sync"));
@@ -330,7 +367,7 @@ impl Env for SimEnv {
     }
 
     fn list(&self, dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
-        let s = self.lock();
+        let s = self.state();
         if !s.dirs.contains(dir) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no such directory"));
         }
@@ -339,11 +376,11 @@ impl Env for SimEnv {
     }
 
     fn exists(&self, path: &Path) -> bool {
-        self.lock().names.contains_key(path)
+        self.state().names.contains_key(path)
     }
 
     fn now_nanos(&self) -> u64 {
-        self.lock().now
+        self.state().now
     }
 }
 
@@ -382,6 +419,21 @@ mod tests {
         f.sync_data().unwrap();
         env.crash();
         assert!(!env.exists(&dir.join("x")));
+    }
+
+    #[test]
+    fn locks_exclude_and_release() {
+        let (env, dir) = setup(4);
+        let p = dir.join("LOCK");
+        let a = env.lock(&p).unwrap();
+        assert_eq!(env.lock(&p).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        env.crash();
+        let b = env.lock(&p).unwrap();
+        // Dropping the lock of before the crash does not release the new one.
+        drop(a);
+        assert_eq!(env.lock(&p).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(b);
+        env.lock(&p).unwrap();
     }
 
     #[test]
