@@ -183,7 +183,7 @@ pub struct Bucket<'a> {
 impl Bucket<'_> {
     /// Mean of the measured numbers, if any.
     pub fn avg(&self) -> Option<f64> {
-        (self.measured > 0).then(|| self.sum as f64 / self.measured as f64)
+        (self.measured > 0).then_some(self.sum as f64 / self.measured as f64)
     }
 }
 
