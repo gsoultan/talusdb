@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use talus_env::{Env, File, OpenMode};
+use talus_env::{Env, File, OpenMode, is_full};
 
 use crate::error::{Error, Result};
 use crate::format::{self, HEADER_LEN, RECORD_HEADER_LEN};
@@ -80,6 +80,8 @@ struct Inner<F> {
     sync_wanted: u64,
     leader: bool,
     error: Option<io::ErrorKind>,
+    /// The last write found the disk full; its bytes are still in `buf`.
+    stalled: bool,
     closed: bool,
     free: Vec<u64>,
     next_free_id: u64,
@@ -166,6 +168,7 @@ impl<E: Env> Wal<E> {
             sync_wanted: 0,
             leader: false,
             error: None,
+            stalled: false,
             closed: false,
             free,
             next_free_id,
@@ -176,6 +179,11 @@ impl<E: Env> Wal<E> {
 
     fn create_segment(env: &E, dir: &Path, opts: &Options, n: u64, reuse: Option<u64>) -> Result<E::File> {
         let path = dir.join(format::segment_name(n));
+        if env.exists(&path) {
+            // Left by an attempt that failed half-way. Segment `n` was never
+            // written to, so it holds nothing.
+            env.remove(&path)?;
+        }
         let file = match reuse {
             Some(id) => {
                 env.rename(&dir.join(format::free_name(id)), &path)?;
@@ -220,6 +228,11 @@ impl<E: Env> Wal<E> {
 
     /// Appends one record and waits as `durability` says. Returns where the
     /// record was placed. Safe to call from many threads at once.
+    ///
+    /// A full disk ([`talus_env::is_full`]) does not stop the log: the call
+    /// fails with [`Error::Io`], the record stays buffered if it was already
+    /// taken in, and a later append or flush writes it once there is space.
+    /// Any other failed write or sync does ([`Error::Poisoned`]).
     pub fn append(&self, payload: &[u8], durability: Durability) -> Result<Lsn> {
         let rec_len = (RECORD_HEADER_LEN + payload.len()) as u64;
         if payload.is_empty()
@@ -282,12 +295,55 @@ impl<E: Env> Wal<E> {
             if done {
                 return Ok(g);
             }
-            g = if g.leader { self.cv.wait(g).unwrap_or_else(PoisonError::into_inner) } else { self.lead(g) };
+            if g.leader {
+                g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+            } else {
+                let full;
+                (g, full) = self.lead(g);
+                if let Some(k) = full {
+                    return Err(Error::Io(k));
+                }
+            }
         }
     }
 
+    /// True if the last write found the disk full. Appended records wait in
+    /// memory until a [`Wal::flush`] or append manages to write them.
+    pub fn is_stalled(&self) -> bool {
+        lock(&self.inner).stalled
+    }
+
+    /// Takes back the record placed at `at`, if it is the last one appended
+    /// and still waits in memory because the disk was full. Returns whether
+    /// it did; if so the record will never be replayed.
+    pub fn undo(&self, at: Lsn, payload_len: usize) -> bool {
+        let mut g = lock(&self.inner);
+        let len = RECORD_HEADER_LEN + payload_len;
+        if g.leader || g.error.is_some() || at.segment != g.segment {
+            return false;
+        }
+        let Some(start) = at.offset.checked_sub(g.buf_start).and_then(|n| usize::try_from(n).ok()) else {
+            return false;
+        };
+        if start.checked_add(len) != Some(g.buf.len()) {
+            return false;
+        }
+        g.buf.truncate(start);
+        g.appended -= 1;
+        g.sync_wanted = g.sync_wanted.min(g.appended);
+        g.stats.records -= 1;
+        g.stats.bytes -= payload_len as u64;
+        true
+    }
+
     /// Writes the shared buffer as leader, with the lock released during I/O.
-    fn lead<'a>(&'a self, mut g: MutexGuard<'a, Inner<E::File>>) -> MutexGuard<'a, Inner<E::File>> {
+    /// Returns the error if the disk was full: nothing is lost, and the same
+    /// bytes are written to the same place next time.
+    #[allow(clippy::type_complexity)]
+    fn lead<'a>(
+        &'a self,
+        mut g: MutexGuard<'a, Inner<E::File>>,
+    ) -> (MutexGuard<'a, Inner<E::File>>, Option<io::ErrorKind>) {
         g.leader = true;
         let spare = core::mem::take(&mut g.spare);
         let mut data = core::mem::replace(&mut g.buf, spare);
@@ -300,15 +356,29 @@ impl<E: Env> Wal<E> {
 
         let wrote = !data.is_empty();
         let mut res = if wrote { file.write_all_at(&data, offset) } else { Ok(()) };
+        // Only a failed write can be repeated. After a failed sync nobody
+        // knows what reached the disk, whatever the reason.
+        let full = res.as_ref().err().map(io::Error::kind).filter(|&k| is_full(k));
         if res.is_ok() && need_sync {
             res = file.sync_data();
         }
 
         let mut g = lock(&self.inner);
+        if full.is_some() {
+            // Records appended meanwhile follow these.
+            data.append(&mut g.buf);
+            g.spare = core::mem::replace(&mut g.buf, data);
+            g.buf_start = offset;
+            g.stalled = true;
+            g.leader = false;
+            self.cv.notify_all();
+            return (g, full);
+        }
         data.clear();
         g.spare = data;
         match res {
             Ok(()) => {
+                g.stalled = false;
                 g.written = g.written.max(upto);
                 if need_sync {
                     g.synced = g.synced.max(upto);
@@ -322,7 +392,7 @@ impl<E: Env> Wal<E> {
         }
         g.leader = false;
         self.cv.notify_all();
-        g
+        (g, None)
     }
 
     /// Ensures a record of `rec_len` bytes fits in the current segment,
@@ -344,7 +414,11 @@ impl<E: Env> Wal<E> {
             if !g.buf.is_empty() || g.synced < g.appended {
                 // Finish the current segment durably before starting the next.
                 g.sync_wanted = g.appended;
-                g = self.lead(g);
+                let full;
+                (g, full) = self.lead(g);
+                if let Some(k) = full {
+                    return Err(Error::Io(k));
+                }
                 continue;
             }
             // Buffer empty, everything synced, no leader: rotate while holding
@@ -360,6 +434,11 @@ impl<E: Env> Wal<E> {
                     if reuse.is_some() {
                         g.stats.reused += 1;
                     }
+                }
+                // Nothing was appended yet: the next append tries again.
+                Err(Error::Io(k)) if is_full(k) => {
+                    let _ = self.env.remove(&self.dir.join(format::segment_name(n)));
+                    return Err(Error::Io(k));
                 }
                 Err(e) => {
                     g.error = Some(match e {

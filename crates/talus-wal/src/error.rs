@@ -9,7 +9,8 @@ pub type Result<T> = core::result::Result<T, Error>;
 /// Write-ahead log errors. `Copy`, so reporting one never allocates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// An I/O operation failed.
+    /// An I/O operation failed. From an append or flush: the disk is full,
+    /// and the log carries on once there is space.
     Io(io::ErrorKind),
     /// A previous write or sync failed; the log accepts no more writes.
     Poisoned(io::ErrorKind),
