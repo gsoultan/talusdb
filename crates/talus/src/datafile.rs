@@ -2,7 +2,10 @@
 //! positioned reads (only the index, name tables and footer stay in memory).
 
 use core::ops::Range;
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 use talus_env::{Env, File, OpenMode};
 use talus_format::DecodedBlock;
@@ -14,6 +17,7 @@ use talus_format::fuse::HashSet;
 use talus_format::{BlockBuilder, Codec, Codecs, FileMeta, FileReader, FileTables, FileWriter, IndexEntry};
 
 use crate::arena::{Arena, SourceDict};
+use crate::db::lock;
 use crate::error::{Error, Result};
 
 /// Highest source or field key id a data file may use (bounds the
@@ -116,6 +120,18 @@ pub(crate) struct DataFile<E: Env> {
     lanes: usize,
     max_upto: Vec<u64>,
     min_from: Vec<u64>,
+    /// Blocks found damaged since open.
+    damage: Mutex<BTreeMap<usize, Damage>>,
+    /// Set once compaction could not read the file, so it is left alone.
+    unreadable: AtomicBool,
+}
+
+/// What was found wrong with one block.
+#[derive(Debug, Clone, Copy)]
+struct Damage {
+    error: Error,
+    /// The rows cannot be read (not just the index entry).
+    rows_lost: bool,
 }
 
 /// Wanted column ranges closer than this are fetched in one read.
@@ -199,7 +215,44 @@ impl<E: Env> DataFile<E> {
             summaries,
             summary_at,
             colmap,
+            damage: Mutex::new(BTreeMap::new()),
+            unreadable: AtomicBool::new(false),
         })
+    }
+
+    /// Records that reading block `b` (or, unless `rows_lost`, only its
+    /// index entry) failed with `e`. Returns `Ok` if the caller should go on
+    /// without it: `e` means damage, and `skip` is on.
+    pub fn damaged(&self, b: usize, e: Error, rows_lost: bool, skip: bool) -> Result<()> {
+        if !e.is_damage() {
+            return Err(e);
+        }
+        let mut g = lock(&self.damage);
+        let d = g.entry(b).or_insert(Damage { error: e, rows_lost });
+        d.rows_lost |= rows_lost;
+        if skip { Ok(()) } else { Err(e) }
+    }
+
+    /// Records that compaction could not read block `b`.
+    pub fn unreadable(&self, b: usize, e: Error) {
+        let _ = self.damaged(b, e, true, true);
+        self.unreadable.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether compaction may use the file: rewriting a damaged one would
+    /// drop the rows that cannot be read, for good.
+    pub fn intact(&self) -> bool {
+        !self.unreadable.load(Ordering::Relaxed) && lock(&self.damage).is_empty()
+    }
+
+    /// The first error found, the number of damaged blocks, and the rows
+    /// that cannot be read; `None` if no damage was found.
+    pub fn damage(&self) -> Option<(Error, u64, u64)> {
+        let g = lock(&self.damage);
+        let first = g.values().next()?.error;
+        let lost = g.iter().filter(|(_, d)| d.rows_lost);
+        let rows = lost.map(|(&b, _)| self.block_meta(b).map_or(0, |m| u64::from(m.rows))).sum();
+        Some((first, g.len() as u64, rows))
     }
 
     /// Blocks that may hold rows with `start <= ts < end`.

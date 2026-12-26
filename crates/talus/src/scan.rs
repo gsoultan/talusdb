@@ -224,6 +224,9 @@ pub struct ScanStats {
     pub blocks_skipped: u64,
     /// In-memory rows that matched.
     pub memory_rows: u64,
+    /// Damaged blocks left out ([`crate::Options::skip_damaged`]): if this
+    /// is not 0, matching rows may be missing.
+    pub damaged_blocks: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -475,6 +478,8 @@ struct Shared<'a> {
     tmp: &'a mut Vec<u64>,
     pool: &'a mut Pool,
     st: &'a mut ScanStats,
+    /// [`crate::Options::skip_damaged`].
+    skip: bool,
 }
 
 /// Whether bit `i` of `sel` is set.
@@ -638,7 +643,21 @@ impl FileCursor {
                 }
                 if let Some(f) = q.filter {
                     let has_index = (f.has_fields() || f.has_text())
-                        && file.read_index_in(b, self.range.clone(), self.rev, &mut self.window, sh.index)?;
+                        && match file.read_index_in(
+                            b,
+                            self.range.clone(),
+                            self.rev,
+                            &mut self.window,
+                            sh.index,
+                        ) {
+                            Ok(has) => has,
+                            // The rows may still be fine: read them.
+                            Err(e) => {
+                                file.damaged(b, e, false, sh.skip)?;
+                                self.window.reset();
+                                false
+                            }
+                        };
                     let facts = BlockFacts {
                         rows,
                         index: has_index.then_some(&*sh.index),
@@ -700,7 +719,9 @@ impl FileCursor {
                 let Some(slot) = sh.pool.slots.get_mut(i) else { continue };
                 if let Some(e) = slot.err.take() {
                     slot.owner = None;
-                    return Err(e);
+                    file.damaged(slot.b, e, true, sh.skip)?;
+                    sh.st.damaged_blocks += 1;
+                    continue;
                 }
                 if slot.found {
                     self.at = Some(i);
@@ -717,8 +738,13 @@ impl FileCursor {
                 let Some(b) = self.next_block(file, sh)? else { return Ok(None) };
                 sh.st.blocks += 1;
                 let l = Load { q: sh.q, source: self.source, bound: &self.bound, need: &self.need };
-                if self.cur.load(file, b, l, sh.prog, sh.codecs, sh.tmp)? {
-                    return Ok(self.start(sh.pool));
+                match self.cur.load(file, b, l, sh.prog, sh.codecs, sh.tmp) {
+                    Ok(true) => return Ok(self.start(sh.pool)),
+                    Ok(false) => {}
+                    Err(e) => {
+                        file.damaged(b, e, true, sh.skip)?;
+                        sh.st.damaged_blocks += 1;
+                    }
                 }
                 continue;
             }
@@ -884,7 +910,8 @@ impl<E: Env> Talus<E> {
         let key = |ts: u64| if rev { !ts } else { ts };
 
         heap.clear();
-        let mut sh = Shared { q, codecs, prog, index, summary, tmp, pool, st: &mut st };
+        let skip = self.inner.opts.skip_damaged;
+        let mut sh = Shared { q, codecs, prog, index, summary, tmp, pool, st: &mut st, skip };
         // One cursor per lane of each file (series files have several).
         let named = q.source.or_else(|| q.filter.and_then(Filter::required_source));
         for (i, lane, file) in
