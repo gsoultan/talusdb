@@ -1,7 +1,7 @@
 #![allow(missing_docs, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 //! More data files than may be open at once.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use talus::{Aggregate, Aggregator, Env, Options, Query, RealEnv, Talus, WriteBatch};
 
@@ -55,7 +55,7 @@ fn all() -> Vec<u64> {
 
 /// Data files this process has open under `dir`.
 #[cfg(target_os = "linux")]
-fn open_under(dir: &Path) -> usize {
+fn open_under(dir: &std::path::Path) -> usize {
     let data = dir.join("data");
     std::fs::read_dir("/proc/self/fd")
         .unwrap()
