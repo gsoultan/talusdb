@@ -121,6 +121,21 @@ pub(crate) fn scan_dir<E: Env>(env: &E, dir: &Path) -> Result<(Vec<u64>, Vec<u64
     Ok((segs, free))
 }
 
+/// Whether `file` holds exactly `data` at `offset`.
+fn holds(file: &impl File, data: &[u8], mut offset: u64) -> io::Result<bool> {
+    let mut chunk = [0u8; 4096];
+    for want in data.chunks(chunk.len()) {
+        let got = chunk.get_mut(..want.len()).unwrap_or_default();
+        match file.read_exact_at(got, offset) {
+            Ok(()) if got == want => offset += want.len() as u64,
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -315,7 +330,8 @@ impl<E: Env> Wal<E> {
 
     /// Takes back the record placed at `at`, if it is the last one appended
     /// and still waits in memory because the disk was full. Returns whether
-    /// it did; if so the record will never be replayed.
+    /// it did; if so the record will never be replayed: what reached the disk
+    /// of it is not a complete record ([`Wal::flush`] succeeds if it is).
     pub fn undo(&self, at: Lsn, payload_len: usize) -> bool {
         let mut g = lock(&self.inner);
         let len = RECORD_HEADER_LEN + payload_len;
@@ -358,7 +374,18 @@ impl<E: Env> Wal<E> {
         let mut res = if wrote { file.write_all_at(&data, offset) } else { Ok(()) };
         // Only a failed write can be repeated. After a failed sync nobody
         // knows what reached the disk, whatever the reason.
-        let full = res.as_ref().err().map(io::Error::kind).filter(|&k| is_full(k));
+        let mut full = res.as_ref().err().map(io::Error::kind).filter(|&k| is_full(k));
+        if full.is_some() {
+            // Part of the bytes may be there. If what is missing only repeats
+            // what the file held before (it is preallocated with zeros), the
+            // records are complete: replay would find them, so they count as
+            // written and cannot be taken back.
+            match holds(&*file, &data, offset) {
+                Ok(false) => {}
+                Ok(true) => (res, full) = (Ok(()), None),
+                Err(e) => (res, full) = (Err(e), None),
+            }
+        }
         if res.is_ok() && need_sync {
             res = file.sync_data();
         }
