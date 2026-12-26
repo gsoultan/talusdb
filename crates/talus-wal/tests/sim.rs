@@ -236,7 +236,16 @@ fn carries_on_after_a_full_disk() {
             if (i as u64 + seed) % 5 < 2 {
                 env.set_faults(full);
                 let before = wal.stats().records;
-                assert!(is_full(wal.append(&p, Durability::Synced).unwrap_err()));
+                match wal.append(&p, Durability::Synced) {
+                    // Only zeros were missing, which the file holds already.
+                    Ok(_) => {
+                        assert!(p.ends_with(&[0]));
+                        want.push(p);
+                        env.set_faults(Faults::default());
+                        continue;
+                    }
+                    Err(e) => assert!(is_full(e)),
+                }
                 assert!(wal.stats().records == before || wal.is_stalled());
                 if wal.stats().records > before {
                     want.push(p);
@@ -260,4 +269,48 @@ fn carries_on_after_a_full_disk() {
         env.crash();
         assert_eq!(read_all(&env, &dir()), want, "seed {seed}");
     }
+}
+
+/// Segments are preallocated with zeros, so a write cut short by a full disk
+/// can leave a complete record behind if only zeros are missing. A record
+/// taken back must not come back from the dead.
+#[test]
+fn a_record_taken_back_is_never_replayed() {
+    let dir = PathBuf::from("/wal");
+    let mut taken_back = 0;
+    for seed in 0..200 {
+        let env = SimEnv::new(seed);
+        let wal = Wal::open(env.clone(), &dir, opts(4096)).unwrap();
+        wal.append(b"first", Durability::Synced).unwrap();
+        env.set_faults(Faults { full: true, ..Faults::default() });
+        let mut payload = [0u8; 64];
+        payload[0] = 7;
+        let at = wal.append(&payload, Durability::Buffered).unwrap();
+        let undone = match wal.flush(true) {
+            // All of it is there after all.
+            Ok(()) => false,
+            Err(e) => {
+                assert_eq!(e, talus_wal::Error::Io(std::io::ErrorKind::StorageFull));
+                assert!(wal.undo(at, payload.len()));
+                true
+            }
+        };
+        taken_back += u32::from(undone);
+        // Whether or not the pages reached the disk before the power went.
+        env.set_faults(Faults::default());
+        if seed % 2 == 0 {
+            wal.append(b"last", Durability::Synced).unwrap();
+        }
+        drop(wal);
+        env.crash();
+        let mut got = Vec::new();
+        talus_wal::replay(&env, &dir, talus_wal::Lsn::default(), &mut Vec::new(), |_, p| {
+            got.push(p.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got.contains(&payload.to_vec()), !undone, "seed {seed}");
+        assert_eq!(got.contains(&b"last".to_vec()), seed % 2 == 0, "seed {seed}");
+    }
+    assert!((1..200).contains(&taken_back), "the test must see both outcomes: {taken_back}");
 }
