@@ -2,7 +2,7 @@
 
 An embedded storage engine for log data, written in Rust. It uses LSM-tree ideas
 from Pebble and RocksDB, specialized for append-only, time-ordered log records
-at the scale of billions of records.
+at the scale of billions of records. Measured so far up to 1 billion.
 
 ## What TalusDB is for
 
@@ -51,8 +51,9 @@ queries instead of building them in code work end to end (build steps 3 to
 Rows can carry typed fields (`status`, `host`, `trace_id`, ...), stored as
 columns. Filters combine fields, severity, source and text
 (`field("status").ge(500) & field("host").eq("api-7") & text("timeout")`),
-skip files and blocks with per-block value filters, token filters of log
-lines and per-file sets of trace ids, and run on every core. Newest-first
+skip files and blocks with filters of the values, ids and words in them, and
+run on every core. `phrase("request_id=8f3a")` finds one id in the text of
+any amount of data. Newest-first
 scans with a limit read only the newest blocks.
 
 Race on 10 million log rows with four fields each, against ClickHouse,
@@ -73,7 +74,13 @@ still leads on two of three group-bys. On metrics (1,000 series, 8.6 M
 samples), with compacted files sorted by series, TalusDB answers
 PromQL-style sums and maxima across all series 5 to 7x faster than
 Prometheus, reads back one series in 1.5 ms (Prometheus 1.8 ms) and
-stores 1.26 bytes per sample (Prometheus 1.89). Against RocksDB and Pebble
+stores 1.26 bytes per sample (Prometheus 1.89). At 1 billion rows on the
+same small machine (4 vCPU, 15 GB), one trace takes 4.2 ms, one request id
+in the text 4.4 ms and a sum per host over all rows 1.2 s. At 100 million
+rows TalusDB is faster than or level with ClickHouse and VictoriaLogs on 14
+of 15 queries;
+ClickHouse finds the 10 hosts with most errors 1.5x faster, and takes in
+rows 1.3x faster until merging is counted. Against RocksDB and Pebble
 without fields: 2 to 8x faster ingest with 1.6 to 3.5x less CPU, 2.4x less
 disk and 1.9 to 4.5x faster time-range scans. Details and caveats in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
