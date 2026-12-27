@@ -151,9 +151,25 @@ impl SimEnv {
     }
 
     /// Simulates power loss. Open file handles keep working but see the
-    /// post-crash contents; callers should drop them and reopen.
+    /// post-crash contents; callers should drop them and reopen. Files
+    /// created, renamed or removed since the last [`Env::sync_dir`] are as
+    /// they were then.
     pub fn crash(&self) {
+        self.power_loss(false);
+    }
+
+    /// [`SimEnv::crash`], but every file created, renamed or removed stays
+    /// so, although nobody asked for it: file systems write names out on
+    /// their own too, and often before the data.
+    pub fn crash_keeping_names(&self) {
+        self.power_loss(true);
+    }
+
+    fn power_loss(&self, keep_names: bool) {
         let mut s = self.state();
+        if keep_names {
+            s.durable_names = s.names.clone();
+        }
         s.crashes += 1;
         // The processes holding them are gone.
         s.locks.clear();
@@ -430,6 +446,17 @@ mod tests {
         f.sync_data().unwrap();
         env.crash();
         assert!(!env.exists(&dir.join("x")));
+    }
+
+    #[test]
+    fn names_can_outrun_data() {
+        let (env, dir) = setup(2);
+        let f = env.open(&dir.join("x"), OpenMode::CreateNew).unwrap();
+        f.write_all_at(b"data", 0).unwrap();
+        env.rename(&dir.join("x"), &dir.join("y")).unwrap();
+        env.crash_keeping_names();
+        assert!(!env.exists(&dir.join("x")));
+        assert!(b"data".starts_with(&env.read_file(&dir.join("y")).unwrap()));
     }
 
     #[test]

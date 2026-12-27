@@ -211,6 +211,14 @@ do no allocation. `push` is a bounds check and two `memcpy`s.
   (fdatasync, amortized), `Sync` (fdatasync before return).
 - Option `wal: false` for users who can replay from upstream (Kafka, files):
   this removes the WAL write entirely and halves disk write bandwidth.
+- **Changing segments does not wait for the disk.** A full segment is synced by
+  a background thread (`Wal::settle`) while writers go on in the next one. Until
+  that is done the next one has a provisional name, `<n>-after-<end>.wal`, which
+  says where the segment before it ends. After a power loss, replay uses it only
+  if the segment before it is there up to that point, so what comes back is
+  always all that was appended up to some moment. A synced append, a third
+  segment and releasing segments all wait for this step. Segment numbers are
+  never used twice, also not that of a provisional segment that vanished.
 
 ### 5.3 Memtable: append-only arena
 
@@ -227,7 +235,13 @@ work. Each shard writes into an **arena**:
   the flush thread takes the old one. After flush the arena's memory goes back
   to the pool. The pool is sized at startup (`shards × 3` arenas by default), so
   arenas are never allocated or freed in steady state.
-- Reads of unflushed data scan the arena directly (it's small and recent).
+- An arena is a list of chunks of up to 1,024 rows or 128 KiB. A full chunk
+  never changes again, so a query shares it (one `Arc` clone) and copies only
+  the chunk still being filled. That is all it does under the shard's lock;
+  filters run afterwards, on several threads. Chunks are cursors of the merge
+  like data files, loaded in time order, so a query with a limit filters only
+  a few. A chunk that a query still reads when its arena is recycled is
+  replaced by a new one.
 
 ### 5.4 Flush
 

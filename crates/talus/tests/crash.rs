@@ -198,7 +198,10 @@ fn run(seed: u64) {
         // Power loss: stop all I/O first so nothing the dying process does
         // afterwards reaches the disk, then lose everything unsynced.
         env.set_faults(Faults { read_error: 1.0, write_error: 1.0, sync_error: 1.0, ..Faults::default() });
-        env.crash();
+        match rng.below(2) {
+            0 => env.crash(),
+            _ => env.crash_keeping_names(),
+        }
         drop(db);
         env.set_faults(Faults::default());
         since_durable.clear();
