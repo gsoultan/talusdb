@@ -12,7 +12,7 @@ use std::sync::Arc;
 use talus_env::{Env, File};
 use talus_format::block::Columns;
 use talus_format::fields::Value;
-use talus_format::{BlockBuilder, Codecs, DecodedBlock, FileMeta, FileTables, FileWriter};
+use talus_format::{BlockBuilder, Codec, Codecs, DecodedBlock, FileMeta, FileTables, FileWriter};
 
 use crate::arena::SourceDict;
 use crate::datafile::{self, DataFile, WriteOpts};
@@ -71,6 +71,9 @@ const SERIES_ROWS: usize = 1 << 20;
 
 /// Log line bytes held for series sorting at most.
 const SERIES_BODY_BYTES: usize = 32 << 20;
+
+/// Most output blocks compressed at once, however many cores there are.
+const MAX_WIDTH: usize = 8;
 
 /// Most files merged at once on the size-tier path.
 const MAX_MERGE: usize = 32;
@@ -131,36 +134,195 @@ pub(crate) fn pick(files: &[FileInfo], target: u64, max_small: usize) -> Vec<u64
     Vec::new()
 }
 
+/// Blocks of one input file that follow each other in time: one lane.
 #[derive(Default)]
 struct Input {
-    /// The file read, and its lane of blocks in time order.
     file: usize,
     lane: usize,
     next_block: usize,
-    buf: Vec<u8>,
-    block: DecodedBlock,
+    /// The current block, and the next row in it (in time order).
+    slot: Slot,
     pos: usize,
-    /// For a series-ordered block, its rows in time order; `pos` indexes
-    /// this. Empty for a block in time order.
-    order: Vec<u32>,
     /// File-local source id -> output id.
     remap: Vec<u32>,
     /// File-local field key id -> output id.
     keys: Vec<u32>,
 }
 
+/// A decoded input block.
+#[derive(Default)]
+struct Slot {
+    file: usize,
+    no: usize,
+    buf: Vec<u8>,
+    block: DecodedBlock,
+    codecs: Codecs,
+    /// For a series-ordered block, its rows in time order. Empty for a block
+    /// in time order.
+    order: Vec<u32>,
+    failed: Option<Error>,
+}
+
+impl Slot {
+    /// Reads and decodes the block.
+    fn load<E: Env>(&mut self, files: &[Arc<DataFile<E>>]) {
+        let Some(file) = files.get(self.file) else {
+            self.failed = Some(Error::Corrupt("compaction input"));
+            return;
+        };
+        let read = file
+            .read_block(self.no, &mut self.buf)
+            .and_then(|()| Ok(self.block.decode(&self.buf, Columns::ALL, &mut self.codecs)?))
+            .inspect_err(|&e| file.unreadable(self.no, e));
+        self.failed = read.err();
+        self.order.clear();
+        if self.failed.is_none() && self.block.is_series() {
+            let ts = self.block.timestamps();
+            self.order.extend(0..ts.len() as u32);
+            self.order.sort_unstable_by_key(|&i| (ts.get(i as usize).copied().unwrap_or(0), i));
+        }
+    }
+
+    /// The block row that comes `pos`th in time order.
+    fn row(&self, pos: usize) -> usize {
+        if self.order.is_empty() { pos } else { self.order.get(pos).map_or(usize::MAX, |&r| r as usize) }
+    }
+
+    fn ts(&self, pos: usize) -> Option<u64> {
+        self.block.timestamps().get(self.row(pos)).copied()
+    }
+}
+
+/// Input blocks read ahead of the merge.
+#[derive(Default)]
+struct Reader {
+    /// Every block, as (first timestamp, file, number): about the order the
+    /// merge gets to them.
+    plan: Vec<(u64, u32, u32)>,
+    /// Which blocks of the plan were read already, and where to look for
+    /// the next one that was not.
+    done: Vec<bool>,
+    next: usize,
+    /// Blocks being read in this round.
+    loading: Vec<Slot>,
+    /// Blocks read, waiting for the merge.
+    ready: Vec<Slot>,
+    /// Slots to reuse.
+    free: Vec<Slot>,
+}
+
+impl Reader {
+    fn start<E: Env>(&mut self, files: &[Arc<DataFile<E>>]) {
+        self.release();
+        self.next = 0;
+        self.plan.clear();
+        for (f, file) in files.iter().enumerate() {
+            let at = |b| file.block_meta(b).map_or(0, |m| m.min_ts);
+            self.plan.extend((0..file.blocks()).map(|b| (at(b), f as u32, b as u32)));
+        }
+        self.plan.sort_unstable();
+        self.done.clear();
+        self.done.resize(self.plan.len(), false);
+    }
+
+    /// Frees the decoded blocks, which are big.
+    fn release(&mut self) {
+        self.loading.clear();
+        self.ready.clear();
+        self.free.clear();
+    }
+
+    /// Chooses the blocks to read in the next round: `stalled`, which the
+    /// merge is waiting for, and those it needs next, up to `ahead` blocks
+    /// not merged yet.
+    fn plan_round(&mut self, stalled: Option<(u64, usize, usize)>, ahead: usize) {
+        // It may have been read while the merge ran.
+        if let Some((ts, f, b)) = stalled
+            && !self.ready.iter().any(|s| s.file == f && s.no == b)
+        {
+            if let Ok(i) = self.plan.binary_search(&(ts, f as u32, b as u32))
+                && let Some(d) = self.done.get_mut(i)
+            {
+                *d = true;
+            }
+            self.load(f, b);
+        }
+        while self.ready.len() + self.loading.len() < ahead
+            && let Some(&(_, f, b)) = self.plan.get(self.next)
+        {
+            if let Some(d) = self.done.get_mut(self.next)
+                && !*d
+            {
+                *d = true;
+                self.load(f as usize, b as usize);
+            }
+            self.next += 1;
+        }
+    }
+
+    fn load(&mut self, file: usize, no: usize) {
+        let mut slot = self.free.pop().unwrap_or_default();
+        (slot.file, slot.no) = (file, no);
+        self.loading.push(slot);
+    }
+}
+
+/// One output block: filled by the merge, compressed in the next round.
+#[derive(Default)]
+struct Out {
+    builder: BlockBuilder,
+    block: Vec<u8>,
+    codecs: Codecs,
+    failed: Option<Error>,
+}
+
+impl Out {
+    fn start(&mut self, o: WriteOpts<'_>, templates: bool) {
+        let b = &mut self.builder;
+        b.reset();
+        b.set_series(o.series.is_some());
+        b.set_templates(templates);
+        b.set_tokens(o.tokens);
+        b.set_word_index(o.words);
+    }
+
+    fn compress(&mut self, codec: Codec) {
+        self.block.clear();
+        self.failed = self.builder.finish(codec, &mut self.codecs, &mut self.block).err().map(Error::from);
+    }
+}
+
+/// The output blocks being filled; those before `at` are full.
+#[derive(Default)]
+struct Outs {
+    all: Vec<Out>,
+    at: usize,
+}
+
+impl Outs {
+    fn is_full(&self) -> bool {
+        self.at >= self.all.len()
+    }
+
+    fn builder(&mut self) -> Result<&mut BlockBuilder> {
+        Ok(&mut self.all.get_mut(self.at).ok_or(Error::Corrupt("output block"))?.builder)
+    }
+}
+
 /// Reusable buffers for compaction.
 #[derive(Default)]
 pub(crate) struct CompactScratch {
     inputs: Vec<Input>,
+    reader: Reader,
     heap: BinaryHeap<Reverse<(u64, usize)>>,
     dict: SourceDict,
     keys: SourceDict,
     id_keys: Vec<u32>,
-    builder: BlockBuilder,
-    block: Vec<u8>,
+    /// Blocks being filled and blocks being compressed; they trade places
+    /// each round.
+    fill: Outs,
+    full: Outs,
     pub write_buf: Vec<u8>,
-    codecs: Codecs,
     series: SeriesBuf,
 }
 
@@ -189,6 +351,10 @@ struct SeriesBuf {
     body_bytes: usize,
     /// Output key id of each series field, once seen.
     series_ids: Vec<Option<u32>>,
+    /// Whether the rows are sorted and being written; how many were.
+    draining: bool,
+    drained: usize,
+    last_src: Option<u32>,
 }
 
 impl SeriesBuf {
@@ -199,15 +365,15 @@ impl SeriesBuf {
         self.bytes.clear();
         self.fields.clear();
         self.keys.clear();
+        self.order.clear();
         self.body_bytes = 0;
+        self.draining = false;
+        self.drained = 0;
+        self.last_src = None;
     }
 
     fn len(&self) -> usize {
         self.ts.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.ts.is_empty()
     }
 
     /// Log line bytes held (the block limit that matters).
@@ -284,15 +450,10 @@ impl SeriesBuf {
         Ok(())
     }
 
-    /// Writes the held rows into `builder`, grouped by series, each group
-    /// in time order (ties in arrival order).
-    fn drain(
-        &mut self,
-        builder: &mut BlockBuilder,
-        block_rows: usize,
-        mut cut: impl FnMut(&mut BlockBuilder) -> Result<()>,
-    ) -> Result<()> {
-        let Self { ts, meta, rows, bytes, fields, keys, order, .. } = self;
+    /// Puts the held rows into series order: each group in time order (ties
+    /// in arrival order).
+    fn sort(&mut self) {
+        let Self { ts, rows, keys, order, .. } = self;
         order.clear();
         order.extend(0..ts.len() as u32);
         let key = |i: u32| {
@@ -300,19 +461,35 @@ impl SeriesBuf {
             keys.get(r[4] as usize..r[5] as usize).unwrap_or_default()
         };
         let at = |i: u32| ts.get(i as usize).copied().unwrap_or(0);
-        order.sort_by(|&a, &b| key(a).cmp(key(b)).then(at(a).cmp(&at(b))).then(a.cmp(&b)));
-        let mut last_src = None;
-        for &i in order.iter() {
+        order.sort_unstable_by(|&a, &b| key(a).cmp(key(b)).then(at(a).cmp(&at(b))).then(a.cmp(&b)));
+    }
+
+    /// Moves the held rows into `outs` in series order. Returns `false` if
+    /// the output blocks are full before that is done; call it again once
+    /// there are new ones.
+    fn drain(&mut self, outs: &mut Outs, block_rows: usize) -> Result<bool> {
+        if !self.draining {
+            self.sort();
+            self.draining = true;
+        }
+        let Self { ts, meta, rows, bytes, fields, order, drained, last_src, .. } = self;
+        while let Some(&i) = order.get(*drained) {
+            if outs.is_full() {
+                return Ok(false);
+            }
             let i = i as usize;
             let (Some(&t), Some(&(src, sev)), Some(r)) = (ts.get(i), meta.get(i), rows.get(i)) else {
                 return Err(Error::Corrupt("series row"));
             };
             // A new source starts a new block once the block is a quarter
             // full: a query for one source then reads few other rows.
-            if last_src.is_some_and(|s| s != src) && builder.rows() >= block_rows / 4 {
-                cut(builder)?;
+            if last_src.is_some_and(|s| s != src) && outs.builder()?.rows() >= (block_rows / 4).max(1) {
+                outs.at += 1;
+                *last_src = None;
+                continue;
             }
-            last_src = Some(src);
+            *last_src = Some(src);
+            let builder = outs.builder()?;
             builder.push(t, src, sev, bytes.get(r[0] as usize..r[1] as usize).unwrap_or_default())?;
             for &(k, h) in fields.get(r[2] as usize..r[3] as usize).unwrap_or_default() {
                 let v = match h {
@@ -325,58 +502,189 @@ impl SeriesBuf {
                 };
                 builder.field(k, v)?;
             }
+            *drained += 1;
             if builder.rows() >= block_rows || builder.body_bytes() >= BLOCK_BODY_BYTES {
-                cut(builder)?;
+                outs.at += 1;
             }
         }
         // A block holds rows of one drain only, so its sources are sorted.
-        if builder.rows() > 0 {
-            cut(builder)?;
+        if !outs.is_full() && outs.builder()?.rows() > 0 {
+            outs.at += 1;
         }
         self.clear();
-        Ok(())
+        Ok(true)
     }
 }
 
 impl Input {
-    /// Current row's timestamp, loading the next block if needed.
-    fn settle<E: Env>(&mut self, file: &DataFile<E>, codecs: &mut Codecs) -> Result<Option<u64>> {
-        loop {
-            if let Some(&ts) = self.block.timestamps().get(self.row()) {
-                return Ok(Some(ts));
-            }
-            while self.next_block < file.blocks() && file.lane_of(self.next_block) != self.lane {
-                self.next_block += 1;
-            }
-            if self.next_block >= file.blocks() {
-                return Ok(None);
-            }
-            let b = self.next_block;
-            file.read_block(b, &mut self.buf)
-                .and_then(|()| Ok(self.block.decode(&self.buf, Columns::ALL, codecs)?))
-                .inspect_err(|&e| file.unreadable(b, e))?;
-            self.order.clear();
-            if self.block.is_series() {
-                let ts = self.block.timestamps();
-                self.order.extend(0..ts.len() as u32);
-                self.order.sort_by_key(|&i| (ts.get(i as usize).copied().unwrap_or(0), i));
-            }
+    /// First timestamp of the block after the current one, if any.
+    fn next<E: Env>(&mut self, file: &DataFile<E>) -> Option<u64> {
+        while self.next_block < file.blocks() && file.lane_of(self.next_block) != self.lane {
             self.next_block += 1;
-            self.pos = 0;
         }
-    }
-
-    /// The block row at `pos`.
-    fn row(&self) -> usize {
-        if self.order.is_empty() {
-            self.pos
-        } else {
-            self.order.get(self.pos).map_or(usize::MAX, |&r| r as usize)
-        }
+        file.block_meta(self.next_block).map(|m| m.min_ts)
     }
 }
 
+/// The merge itself, run in rounds next to the reading and compressing of
+/// blocks (see [`merge`]).
+struct Merge<'a, E: Env> {
+    files: &'a [Arc<DataFile<E>>],
+    o: WriteOpts<'a>,
+    /// Rows sorted by series at once.
+    group_rows: usize,
+    inputs: &'a mut [Input],
+    ready: &'a mut Vec<Slot>,
+    free: &'a mut Vec<Slot>,
+    /// Next timestamp of each input with rows left, except `current`.
+    heap: &'a mut BinaryHeap<Reverse<(u64, usize)>>,
+    /// The input rows are copied from: it stays until another one is older.
+    current: &'a mut Option<(u64, usize)>,
+    dict: &'a mut SourceDict,
+    keys: &'a mut SourceDict,
+    id_keys: &'a mut Vec<u32>,
+    outs: &'a mut Outs,
+    series: &'a mut SeriesBuf,
+}
+
+/// How a round of the merge ended.
+#[derive(Clone, Copy)]
+enum Round {
+    /// Every output block is full.
+    Full,
+    /// This block (first timestamp, file, number) is not read yet.
+    Stalled((u64, usize, usize)),
+    /// Every row is in an output block.
+    Done,
+}
+
+impl<E: Env> Merge<'_, E> {
+    /// Merges rows until the output blocks are full or an input block is
+    /// missing.
+    fn run(&mut self) -> Result<Round> {
+        let block_rows = self.o.block_rows;
+        loop {
+            if self.current.is_none() {
+                *self.current = self.heap.pop().map(|r| r.0);
+            }
+            // A drain that began goes on before more rows are taken.
+            if self.series.draining
+                || self.series.len() >= self.group_rows
+                || self.series.body_bytes() >= SERIES_BODY_BYTES
+                || (self.current.is_none() && self.series.len() > 0)
+            {
+                if !self.series.drain(self.outs, block_rows)? {
+                    return Ok(Round::Full);
+                }
+                continue;
+            }
+            if self.outs.is_full() {
+                return Ok(Round::Full);
+            }
+            let Some((ts, i)) = *self.current else {
+                if self.outs.builder()?.rows() > 0 {
+                    self.outs.at += 1;
+                }
+                return Ok(Round::Done);
+            };
+            let inp = self.inputs.get_mut(i).ok_or(Error::Corrupt("compaction input"))?;
+            if inp.slot.ts(inp.pos).is_none() {
+                // On to the input's next block.
+                let (file, no) = (inp.file, inp.next_block);
+                let Some(at) = self.ready.iter().position(|s| s.file == file && s.no == no) else {
+                    return Ok(Round::Stalled((ts, file, no)));
+                };
+                self.free.push(std::mem::replace(&mut inp.slot, self.ready.swap_remove(at)));
+                if let Some(e) = inp.slot.failed {
+                    return Err(e);
+                }
+                inp.pos = 0;
+                inp.next_block += 1;
+            }
+            let next = self.copy(i)?;
+            *self.current = None;
+            if let Some(ts) = next {
+                if self.heap.peek().is_none_or(|p| ts <= p.0.0) {
+                    *self.current = Some((ts, i));
+                } else {
+                    self.heap.push(Reverse((ts, i)));
+                }
+            }
+        }
+    }
+
+    /// Copies rows of input `i` while it is the oldest, its block has rows
+    /// and there is room for them. Returns its next timestamp.
+    fn copy(&mut self, i: usize) -> Result<Option<u64>> {
+        let Self { files, o, group_rows, inputs, heap, dict, keys, id_keys, outs, series, .. } = self;
+        let Input { file, slot, pos, remap, keys: ikeys, .. } =
+            inputs.get_mut(i).ok_or(Error::Corrupt("compaction input"))?;
+        let file = files.get(*file).ok_or(Error::Corrupt("compaction input"))?;
+        let until = heap.peek().map_or(u64::MAX, |p| p.0.0);
+        let names = o.series.unwrap_or_default();
+        let block = &slot.block;
+        while let Some(ts) = slot.ts(*pos) {
+            if ts > until
+                || outs.is_full()
+                || series.len() >= *group_rows
+                || series.body_bytes() >= SERIES_BODY_BYTES
+            {
+                return Ok(Some(ts));
+            }
+            let row = slot.row(*pos);
+            let Some(r) = block.row(row) else { return Err(Error::Corrupt("block row")) };
+            let source = remap.get_mut(r.source as usize).ok_or(Error::Corrupt("source id"))?;
+            if *source == UNSET {
+                *source = dict.intern(file.source_name(r.source))?;
+            }
+            // Output key ids of this row's fields, interned on first sight.
+            for col in block.fields().columns() {
+                let k = ikeys.get_mut(col.key as usize).ok_or(Error::Corrupt("field key id"))?;
+                if *k == UNSET && col.has(row) {
+                    let name = file.fields.get(col.key);
+                    *k = datafile::intern_key(keys, id_keys, o.id_fields, name)?;
+                    if let Some(p) = names.iter().position(|n| n.as_bytes() == name)
+                        && let Some(s) = series.series_ids.get_mut(p)
+                    {
+                        *s = Some(*k);
+                    }
+                }
+            }
+            let row_fields = block.fields().columns().iter().filter_map(|col| {
+                Some((ikeys.get(col.key as usize).copied().filter(|&k| k != UNSET)?, col.get(row)?))
+            });
+            if o.series.is_some() {
+                series.push(r.ts, *source, r.severity, r.body, row_fields)?;
+            } else {
+                let builder = outs.builder()?;
+                builder.push(r.ts, *source, r.severity, r.body)?;
+                for (k, v) in row_fields {
+                    builder.field(k, v)?;
+                }
+                if builder.rows() >= o.block_rows || builder.body_bytes() >= BLOCK_BODY_BYTES {
+                    outs.at += 1;
+                }
+            }
+            *pos += 1;
+        }
+        let inp = inputs.get_mut(i).ok_or(Error::Corrupt("compaction input"))?;
+        Ok(inp.next(file))
+    }
+}
+
+/// One piece of a round's work.
+enum Job<'a, 'b, E: Env> {
+    Merge(&'a mut Merge<'b, E>, &'a mut Result<Round>),
+    Compress(&'a mut Out),
+    Load(&'a mut Slot),
+}
+
 /// Merges `files` in time order into one data file written to `w`.
+///
+/// Works in rounds. In each, one thread merges rows into new output blocks
+/// while others compress the blocks of the round before and decode the input
+/// blocks of the round after; then the compressed blocks are written, in
+/// order. The file is the same whatever the number of threads.
 pub(crate) fn merge<E: Env, W: Write>(
     files: &[Arc<DataFile<E>>],
     w: W,
@@ -385,135 +693,109 @@ pub(crate) fn merge<E: Env, W: Write>(
     file_seq: u64,
     scratch: &mut CompactScratch,
 ) -> Result<FileMeta> {
-    let (codec, block_rows) = (o.codec, o.block_rows);
     // Stretches sorted by series: big, but at most about 256 blocks (lanes):
     // 64 full blocks, or 256 cut early at a new source.
-    let group_rows = block_rows.saturating_mul(64).min(SERIES_ROWS).max(block_rows);
-    let CompactScratch { inputs, heap, dict, keys, id_keys, builder, block, codecs, series, .. } = scratch;
-    let names = o.series.unwrap_or_default();
+    let group_rows = o.block_rows.saturating_mul(64).min(SERIES_ROWS).max(o.block_rows);
+    let CompactScratch { inputs, reader, heap, dict, keys, id_keys, fill, full, series, .. } = scratch;
+    // Output blocks per round, and input blocks held ahead of the merge.
+    // Each takes a few MiB, so not more than the threads need.
+    let width = looma::current_num_threads().clamp(1, MAX_WIDTH);
+    let ahead = width + width.div_ceil(2);
+    for outs in [&mut *fill, &mut *full] {
+        outs.at = 0;
+        outs.all.resize_with(width, Out::default);
+        outs.all.iter_mut().for_each(|out| out.start(o, templates));
+    }
     series.clear();
     series.series_ids.clear();
-    series.series_ids.resize(names.len(), None);
-    builder.reset();
-    builder.set_series(o.series.is_some());
-    builder.set_templates(templates);
-    builder.set_tokens(o.tokens);
-    builder.set_word_index(o.words);
-    builder.set_id_keys(&[]);
+    series.series_ids.resize(o.series.unwrap_or_default().len(), None);
+    reader.start(files);
     id_keys.clear();
     keys.clear();
     dict.clear();
     heap.clear();
     // One input per lane of each file: each reads its blocks in time order.
     let total: usize = files.iter().map(|f| f.lanes()).sum();
-    while inputs.len() < total {
-        inputs.push(Input::default());
-    }
-    let mut i = 0;
-    for (fi, file) in files.iter().enumerate() {
-        for lane in 0..file.lanes() {
-            if let Some(inp) = inputs.get_mut(i) {
-                inp.file = fi;
-                inp.lane = lane;
-            }
-            i += 1;
-        }
-    }
-    for (i, inp) in inputs.iter_mut().take(total).enumerate() {
-        let file = files.get(inp.file).ok_or(Error::Corrupt("compaction input"))?;
-        inp.next_block = 0;
-        inp.pos = 0;
-        inp.order.clear();
-        inp.block = DecodedBlock::new();
+    inputs.resize_with(total.max(inputs.len()), Input::default);
+    let lanes = files.iter().enumerate().flat_map(|(fi, f)| (0..f.lanes()).map(move |l| (fi, f, l)));
+    for (i, (inp, (fi, file, lane))) in inputs.iter_mut().zip(lanes).enumerate() {
+        (inp.file, inp.lane) = (fi, lane);
+        (inp.next_block, inp.pos) = (0, 0);
+        inp.slot = Slot::default();
         inp.remap.clear();
         inp.remap.resize(file.source_ids(), UNSET);
         inp.keys.clear();
         inp.keys.resize(file.fields.ids(), UNSET);
-        if let Some(ts) = inp.settle(file, codecs)? {
+        if let Some(ts) = inp.next(file) {
             heap.push(Reverse((ts, i)));
         }
     }
     let mut fw = FileWriter::new(w);
     fw.set_cold(templates);
     fw.set_series(o.series.is_some());
-    while let Some(Reverse((_, i))) = heap.pop() {
-        let Some(inp) = inputs.get_mut(i) else {
-            return Err(Error::Corrupt("compaction input"));
-        };
-        let Some(file) = files.get(inp.file) else {
-            return Err(Error::Corrupt("compaction input"));
-        };
-        // Copy rows from this input while it stays the oldest.
-        loop {
-            let row = inp.row();
-            let Some(r) = inp.block.row(row) else { return Err(Error::Corrupt("block row")) };
-            let slot = inp.remap.get_mut(r.source as usize).ok_or(Error::Corrupt("source id"))?;
-            if *slot == UNSET {
-                *slot = dict.intern(file.source_name(r.source))?;
+    let mut current = None;
+    let mut stalled = None;
+    let mut done = false;
+    while !done || full.at > 0 {
+        reader.plan_round(stalled.take(), ahead);
+        let mut round = Ok(Round::Done);
+        {
+            let mut merge = Merge {
+                files,
+                o,
+                group_rows,
+                inputs: &mut *inputs,
+                ready: &mut reader.ready,
+                free: &mut reader.free,
+                heap: &mut *heap,
+                current: &mut current,
+                dict: &mut *dict,
+                keys: &mut *keys,
+                id_keys: &mut *id_keys,
+                outs: &mut *fill,
+                series: &mut *series,
+            };
+            let mut jobs = Vec::with_capacity(1 + full.at + reader.loading.len());
+            if !done {
+                jobs.push(Job::Merge(&mut merge, &mut round));
             }
-            // Output key ids of this row's fields, interned on first sight.
-            for col in inp.block.fields().columns() {
-                let k = inp.keys.get_mut(col.key as usize).ok_or(Error::Corrupt("field key id"))?;
-                if *k == UNSET && col.has(row) {
-                    let name = file.fields.get(col.key);
-                    *k = datafile::intern_key(keys, id_keys, builder, o.id_fields, name)?;
-                    if let Some(p) = names.iter().position(|n| n.as_bytes() == name)
-                        && let Some(s) = series.series_ids.get_mut(p)
-                    {
-                        *s = Some(*k);
-                    }
-                }
-            }
-            let ikeys = &inp.keys;
-            let row_fields = inp.block.fields().columns().iter().filter_map(|col| {
-                Some((ikeys.get(col.key as usize).copied().filter(|&k| k != UNSET)?, col.get(row)?))
+            jobs.extend(full.all.iter_mut().take(full.at).map(Job::Compress));
+            jobs.extend(reader.loading.iter_mut().map(Job::Load));
+            looma::for_each_mut(&mut jobs, |job| match job {
+                Job::Merge(m, round) => **round = m.run(),
+                Job::Compress(out) => out.compress(o.codec),
+                Job::Load(slot) => slot.load(files),
             });
-            if o.series.is_some() {
-                series.push(r.ts, *slot, r.severity, r.body, row_fields)?;
-                if series.len() >= group_rows || series.body_bytes() >= SERIES_BODY_BYTES {
-                    series.drain(builder, block_rows, |b| {
-                        block.clear();
-                        b.finish(codec, codecs, block)?;
-                        Ok(fw.add_built(block, b)?)
-                    })?;
-                }
-            } else {
-                builder.push(r.ts, *slot, r.severity, r.body)?;
-                for (k, v) in row_fields {
-                    builder.field(k, v)?;
-                }
-                if builder.rows() >= block_rows || builder.body_bytes() >= BLOCK_BODY_BYTES {
-                    block.clear();
-                    builder.finish(codec, codecs, block)?;
-                    fw.add_built(block, builder)?;
-                }
+        }
+        for out in full.all.iter().take(full.at) {
+            if let Some(e) = out.failed {
+                return Err(e);
             }
-            inp.pos += 1;
-            match inp.settle(file, codecs)? {
-                Some(ts) if heap.peek().is_none_or(|p| ts <= p.0.0) => continue,
-                Some(ts) => {
-                    heap.push(Reverse((ts, i)));
-                    break;
-                }
-                None => break,
-            }
+            fw.add_built(&out.block, &out.builder)?;
+        }
+        full.at = 0;
+        reader.ready.append(&mut reader.loading);
+        match round? {
+            Round::Full => {}
+            Round::Stalled(block) => stalled = Some(block),
+            Round::Done => done = true,
+        }
+        // Compress what is full in the next round. The block being filled
+        // moves to the front of the new ones.
+        std::mem::swap(fill, full);
+        fill.at = 0;
+        if let (Some(a), Some(b)) = (full.all.get_mut(full.at), fill.all.first_mut()) {
+            std::mem::swap(a, b);
+        }
+        for out in full.all.iter_mut().take(full.at) {
+            out.builder.set_id_keys(id_keys);
         }
     }
-    if !series.is_empty() {
-        series.drain(builder, block_rows, |b| {
-            block.clear();
-            b.finish(codec, codecs, block)?;
-            Ok(fw.add_built(block, b)?)
-        })?;
-    }
-    if builder.rows() > 0 {
-        block.clear();
-        builder.finish(codec, codecs, block)?;
-        fw.add_built(block, builder)?;
-    }
-    // Free decoded blocks of big inputs; keep the small buffers.
+    // Free the blocks, which are big; keep the small buffers.
+    reader.release();
+    (*fill, *full) = (Outs::default(), Outs::default());
     for inp in inputs.iter_mut() {
-        inp.block = DecodedBlock::new();
+        inp.slot = Slot::default();
     }
     let sources: Vec<(u32, &[u8])> =
         (0..dict.len() as u32).map(|id| (id, dict.get(id).unwrap_or_default())).collect();

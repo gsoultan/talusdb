@@ -590,11 +590,11 @@ pub(crate) struct WriteOpts<'a> {
     pub series: Option<&'a [&'a str]>,
 }
 
-/// Interns field `key` into `keys`, telling `builder` if it is an id field.
+/// Interns field `key` into `keys`, and adds it to `id_keys` if it is an id
+/// field.
 pub(crate) fn intern_key(
     keys: &mut SourceDict,
     id_keys: &mut Vec<u32>,
-    builder: &mut BlockBuilder,
     id_fields: &[&str],
     key: &[u8],
 ) -> Result<u32> {
@@ -602,7 +602,6 @@ pub(crate) fn intern_key(
     let id = keys.intern(key)?;
     if keys.len() > before && id_fields.iter().any(|f| f.as_bytes() == key) {
         id_keys.push(id);
-        builder.set_id_keys(id_keys);
     }
     Ok(id)
 }
@@ -633,17 +632,19 @@ pub(crate) fn encode(
         let r = arena.row(i).ok_or(Error::Corrupt("buffer row"))?;
         builder.push(r.ts, r.source, r.severity, r.body)?;
         for (k, v) in RawIter::new(r.fields) {
-            let id = intern_key(keys, id_keys, builder, o.id_fields, k)?;
+            let id = intern_key(keys, id_keys, o.id_fields, k)?;
             builder.field(id, v)?;
         }
         if builder.rows() >= block_rows || builder.body_bytes() >= (1 << 20) {
             block.clear();
+            builder.set_id_keys(id_keys);
             builder.finish(codec, codecs, block)?;
             w.add_built(block, builder)?;
         }
     }
     if builder.rows() > 0 {
         block.clear();
+        builder.set_id_keys(id_keys);
         builder.finish(codec, codecs, block)?;
         w.add_built(block, builder)?;
     }

@@ -23,6 +23,7 @@ use crate::bytescol::{self, Codec, Codecs};
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
 use crate::intcol;
+use crate::runs::for_each_run;
 use crate::varint;
 
 /// Words shorter than this are not indexed, and needles shorter than this
@@ -48,24 +49,11 @@ pub fn answers(needle: &[u8]) -> bool {
 /// Calls `f` for each word of `line`.
 #[inline]
 fn for_each_word(line: &[u8], mut f: impl FnMut(&[u8])) {
-    let mut start = None;
-    for (i, &b) in line.iter().enumerate() {
-        match (is_word_byte(b), start) {
-            (true, None) => start = Some(i),
-            (false, Some(s)) => {
-                if i - s >= MIN_WORD {
-                    f(line.get(s..i).unwrap_or_default());
-                }
-                start = None;
-            }
-            _ => {}
+    for_each_run(line, is_word_byte, |s, e| {
+        if e - s >= MIN_WORD {
+            f(line.get(s..e).unwrap_or_default());
         }
-    }
-    if let Some(s) = start
-        && line.len() - s >= MIN_WORD
-    {
-        f(line.get(s..).unwrap_or_default());
-    }
+    });
 }
 
 #[inline]
