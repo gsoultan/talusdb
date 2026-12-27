@@ -12,7 +12,7 @@ use talus_env::{Env, File, OpenMode, RealEnv};
 use talus_format::Codec;
 use talus_wal::{Durability, Lsn, RECORD_HEADER_LEN, Wal};
 
-use crate::arena::Arena;
+use crate::arena::{Arena, Chunk, Copies};
 use crate::batch::{self, WriteBatch};
 use crate::compact::{self, CompactScratch, EnvWriter};
 use crate::datafile::{self, DataFile, FlushScratch, WriteOpts};
@@ -324,6 +324,49 @@ pub(crate) struct Inner<E: Env> {
     _lock: E::Lock,
 }
 
+/// What a query reads from: the open database, or a read-only view of one.
+pub(crate) trait Source<E: Env> {
+    /// Adds the data files and in-memory rows that may lie in `start..end`,
+    /// all as of one moment: every row is in exactly one of them.
+    fn capture(
+        &self,
+        start: u64,
+        end: u64,
+        files: &mut Vec<Arc<DataFile<E>>>,
+        chunks: &mut Vec<Arc<Chunk>>,
+        copies: &mut Copies,
+    );
+
+    /// [`Options::skip_damaged`].
+    fn skip_damaged(&self) -> bool;
+}
+
+impl<E: Env> Source<E> for Inner<E> {
+    fn capture(
+        &self,
+        start: u64,
+        end: u64,
+        files: &mut Vec<Arc<DataFile<E>>>,
+        chunks: &mut Vec<Arc<Chunk>>,
+        copies: &mut Copies,
+    ) {
+        // Files and buffers change only while both the file list and the
+        // shard are locked, so every row is seen exactly once.
+        let live = lock(&self.files);
+        files.extend(live.iter().filter(|f| f.overlaps(start, end)).cloned());
+        for shard in &self.shards {
+            let g = lock(&shard.state);
+            for a in [&g.active].into_iter().chain(&g.pending) {
+                a.snapshot(start, end, chunks, copies);
+            }
+        }
+    }
+
+    fn skip_damaged(&self) -> bool {
+        self.opts.skip_damaged
+    }
+}
+
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -375,6 +418,7 @@ impl<E: Env + Clone> Talus<E> {
     /// A folder can be open only once at a time: while it is, every other
     /// open, from this process or another, fails with [`Error::Locked`].
     /// Closing or dropping the database, or the end of its process, frees it.
+    /// To query a database that is open elsewhere, use [`crate::Reader`].
     ///
     /// If a `SYNC` file in `dir` or the `TALUS_HUB` and `TALUS_HUB_TOKEN`
     /// environment variables are set, the database also streams its data to
@@ -456,7 +500,7 @@ impl<E: Env + Clone> Talus<E> {
         }
         let mut files = Vec::with_capacity(state.files.len());
         let mut lost = Vec::new();
-        let handles = Handles::new(env.clone(), opts.max_open_files);
+        let handles = Handles::new(env.clone(), opts.max_open_files, Error::Corrupt("data file is missing"));
         for &no in state.files.keys() {
             let path = data_dir.join(datafile::file_name(no));
             let f = match env.exists(&path) {

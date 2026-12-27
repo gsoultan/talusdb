@@ -25,10 +25,15 @@ pub enum Error {
     InvalidOptions(&'static str),
     /// A query or aggregation is malformed or asks for too much.
     InvalidQuery(&'static str),
-    /// The database folder is already open, in this process or another.
+    /// The database folder is already open, in this process or another. A
+    /// [`crate::Reader`] can still query it.
     Locked,
     /// The database is closed.
     Closed,
+    /// A [`crate::Reader`]'s view is out of date: the program writing the
+    /// database has since deleted a data file it needs. Call
+    /// [`crate::Reader::refresh`] and repeat the query.
+    Stale,
 }
 
 impl fmt::Display for Error {
@@ -44,6 +49,7 @@ impl fmt::Display for Error {
             Error::InvalidQuery(what) => write!(f, "invalid query: {what}"),
             Error::Locked => f.write_str("database is already open (in this process or another)"),
             Error::Closed => f.write_str("database is closed"),
+            Error::Stale => f.write_str("the view is out of date: refresh it and repeat the query"),
         }
     }
 }

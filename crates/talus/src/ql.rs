@@ -47,7 +47,7 @@ use core::str::FromStr;
 use talus_env::Env;
 
 use crate::agg::{AggStats, Aggregate, Aggregator, GroupBy};
-use crate::db::Talus;
+use crate::db::{Source, Talus};
 use crate::error::{Error, Result};
 use crate::filter::{
     Filter, MAX_DEPTH, field, severity_at_least, severity_at_most, severity_is, source_is, text,
@@ -192,6 +192,23 @@ impl<E: Env> Talus<E> {
         s: &mut Scanner<E>,
         f: impl FnMut(Row<'_>) -> bool,
     ) -> Result<ScanStats> {
+        s.run_text(&*self.inner, q, f)
+    }
+
+    /// Runs a parsed aggregation query (`| count`, `| histogram`,
+    /// `| match`), like [`Talus::aggregate`].
+    pub fn aggregate_text(&self, q: &TextQuery, a: &mut Aggregator<E>) -> Result<AggStats> {
+        a.run_text(&*self.inner, q)
+    }
+}
+
+impl<E: Env> Scanner<E> {
+    pub(crate) fn run_text(
+        &mut self,
+        src: &impl Source<E>,
+        q: &TextQuery,
+        f: impl FnMut(Row<'_>) -> bool,
+    ) -> Result<ScanStats> {
         if q.aggregate.is_some() {
             return Err(Error::InvalidQuery("an aggregation query: use aggregate_text"));
         }
@@ -200,16 +217,16 @@ impl<E: Env> Talus<E> {
         if !names.is_empty() {
             query = query.select(&names);
         }
-        self.scan(&query, s, f)
+        self.run(src, &query, f)
     }
+}
 
-    /// Runs a parsed aggregation query (`| count`, `| histogram`,
-    /// `| match`), like [`Talus::aggregate`].
-    pub fn aggregate_text(&self, q: &TextQuery, a: &mut Aggregator<E>) -> Result<AggStats> {
+impl<E: Env> Aggregator<E> {
+    pub(crate) fn run_text(&mut self, src: &impl Source<E>, q: &TextQuery) -> Result<AggStats> {
         let Some(agg) = q.aggregate() else {
             return Err(Error::InvalidQuery("not an aggregation query: use scan_text"));
         };
-        self.aggregate(&agg, a)
+        self.run(src, &agg)
     }
 }
 

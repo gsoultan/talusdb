@@ -24,6 +24,8 @@ pub(crate) struct Handle<F> {
 pub(crate) struct Handles<E: Env> {
     env: E,
     limit: usize,
+    /// What it means if a file is not there.
+    missing: Error,
     open: Mutex<Vec<Arc<Handle<E::File>>>>,
     /// Counts opens: precise enough to tell old uses from new ones, and
     /// using an open handle only reads it.
@@ -31,8 +33,8 @@ pub(crate) struct Handles<E: Env> {
 }
 
 impl<E: Env> Handles<E> {
-    pub fn new(env: E, limit: usize) -> Arc<Self> {
-        Arc::new(Self { env, limit: limit.max(1), open: Mutex::default(), clock: AtomicU64::new(0) })
+    pub fn new(env: E, limit: usize, missing: Error) -> Arc<Self> {
+        Arc::new(Self { env, limit: limit.max(1), missing, open: Mutex::default(), clock: AtomicU64::new(0) })
     }
 
     /// A handle for `path`, not opened yet.
@@ -59,7 +61,7 @@ impl<E: Env> Handles<E> {
                         return Ok(Arc::clone(f));
                     }
                     if e.kind() == std::io::ErrorKind::NotFound {
-                        return Err(Error::Corrupt("data file is missing"));
+                        return Err(self.missing);
                     }
                     return Err(e.into());
                 }
@@ -90,6 +92,18 @@ impl<E: Env> Handles<E> {
         open.retain(|o| !Arc::ptr_eq(o, h));
         *lock(&h.file) = Some(f);
         Ok(())
+    }
+
+    /// Undoes [`Handles::pin`]: `h` is closed like any other once more than
+    /// the limit are open.
+    pub fn unpin(&self, h: &Arc<Handle<E::File>>) {
+        let mut open = lock(&self.open);
+        if lock(&h.file).is_some() && !open.iter().any(|o| Arc::ptr_eq(o, h)) {
+            while open.len() >= self.limit {
+                close_oldest(&mut open);
+            }
+            open.push(Arc::clone(h));
+        }
     }
 
     /// Drops `h` from the list; its file closes with it.
@@ -188,7 +202,7 @@ mod tests {
         env.open(&path, OpenMode::CreateNew).unwrap().write_all_at(b"rows", 0).unwrap();
         env.sync_dir(Path::new("/d")).unwrap();
 
-        let handles = Handles::new(env.clone(), 1);
+        let handles = Handles::new(env.clone(), 1, Error::Stale);
         let h = handles.handle(path.clone());
         // A reader finds the handle closed; before it opens the file,
         // compaction replaces and deletes that file.
