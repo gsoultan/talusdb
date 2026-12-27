@@ -47,6 +47,7 @@ use crate::dict::{DictBuilder, DictColumn};
 use crate::error::{Error, Result};
 use crate::fuse::{FuseBuilder, HashSet, hash_bytes};
 use crate::intcol;
+use crate::runs::for_each_run;
 use crate::varint;
 
 /// Value kind: signed 64-bit integer.
@@ -269,27 +270,13 @@ fn indexed(t: &[u8]) -> bool {
 /// at least [`LONG_TOKEN`] if they start with a digit.
 #[inline]
 pub fn for_each_token(text: &[u8], mut f: impl FnMut(&[u8])) {
-    let mut start = None;
-    for (i, &b) in text.iter().enumerate() {
-        match (is_token_byte(b), start) {
-            (true, None) => start = Some(i),
-            (false, Some(s)) => {
-                if let Some(t) = text.get(s..i)
-                    && indexed(t)
-                {
-                    f(t);
-                }
-                start = None;
-            }
-            _ => {}
+    for_each_run(text, is_token_byte, |s, e| {
+        if let Some(t) = text.get(s..e)
+            && indexed(t)
+        {
+            f(t);
         }
-    }
-    if let Some(s) = start
-        && let Some(t) = text.get(s..)
-        && indexed(t)
-    {
-        f(t);
-    }
+    });
 }
 
 /// Calls `f` for each token of a substring query `needle` that must appear
@@ -299,7 +286,7 @@ pub fn for_each_inner_token(needle: &[u8], mut f: impl FnMut(&[u8])) {
     let first_open = needle.first().is_some_and(|&b| is_token_byte(b));
     let last_open = needle.last().is_some_and(|&b| is_token_byte(b));
     let n = needle.len();
-    for_each_token_span(needle, |s, e| {
+    for_each_run(needle, is_token_byte, |s, e| {
         if (s == 0 && first_open) || (e == n && last_open) {
             return;
         }
@@ -309,23 +296,6 @@ pub fn for_each_inner_token(needle: &[u8], mut f: impl FnMut(&[u8])) {
             f(t);
         }
     });
-}
-
-fn for_each_token_span(text: &[u8], mut f: impl FnMut(usize, usize)) {
-    let mut start = None;
-    for (i, &b) in text.iter().enumerate() {
-        match (is_token_byte(b), start) {
-            (true, None) => start = Some(i),
-            (false, Some(s)) => {
-                f(s, i);
-                start = None;
-            }
-            _ => {}
-        }
-    }
-    if let Some(s) = start {
-        f(s, text.len());
-    }
 }
 
 /// Hash of a token, as stored in token sets.

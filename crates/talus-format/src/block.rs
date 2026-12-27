@@ -238,10 +238,6 @@ impl BlockBuilder {
         self.severity.push(u64::from(severity));
         self.lens.push(body.len() as u64);
         self.body.extend_from_slice(body);
-        self.fields.add_body(body);
-        if let Some(w) = &mut self.words {
-            w.add(body);
-        }
         Ok(())
     }
 
@@ -259,6 +255,17 @@ impl BlockBuilder {
         out.extend_from_slice(&meta.rows.to_le_bytes());
         out.extend_from_slice(&meta.min_ts.to_le_bytes());
         out.extend_from_slice(&meta.max_ts.to_le_bytes());
+        // Tokens and words are found here rather than in `push`: compaction
+        // runs `finish` on several threads, `push` on one.
+        let mut at = 0usize;
+        for &len in &self.lens {
+            let body = self.body.get(at..at + len as usize).unwrap_or_default();
+            at += len as usize;
+            self.fields.add_body(body);
+            if let Some(w) = &mut self.words {
+                w.add(body);
+            }
+        }
         self.fields_col.clear();
         self.last_index.clear();
         self.fields.finish(self.ts.len(), codec, codecs, &mut self.fields_col, &mut self.last_index)?;

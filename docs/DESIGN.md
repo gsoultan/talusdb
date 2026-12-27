@@ -300,6 +300,13 @@ N shards in time order, files overlap only slightly. Compaction is:
   until that file reaches its target size, re-compressing with the cold-tier
   codec and log templates (sections 7.3 and 7.5).
 
+A merge runs in rounds. In each, one thread copies rows in time order into
+new output blocks while others compress the blocks of the round before and
+decode the input blocks of the next, so all but the copying and the file's
+index is spread over the cores (at most 8). Blocks are written in order, and
+the file is the same byte for byte whatever the number of threads. Blocks held
+at once are bounded, and their memory is freed when the merge ends.
+
 Each record is written about **twice** (flush, final merge). Compare 10–30x for
 leveled compaction. This is where most of the CPU and disk savings come from.
 
