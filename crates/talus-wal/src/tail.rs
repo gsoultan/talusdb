@@ -92,8 +92,8 @@ impl<E: Env> Tail<E> {
                 continue;
             }
             // Nothing valid at the position. If a newer segment exists, this
-            // one is finished: the writer writes and syncs every record of a
-            // segment before it creates the next. Read once more first, since
+            // one is finished: the writer writes every record of a segment
+            // before it creates the next. Read once more first, since
             // a record may have been completed after the read above.
             let Some(next) = self.next_segment()? else { return Ok(out) };
             if !rechecked {
@@ -113,12 +113,12 @@ impl<E: Env> Tail<E> {
             return Ok(true);
         }
         self.open = None;
-        let segs = match scan_dir(&self.env, &self.dir) {
-            Ok((segs, _)) => segs,
+        let found = match scan_dir(&self.env, &self.dir) {
+            Ok(found) => found,
             Err(Error::Io(std::io::ErrorKind::NotFound)) => return Ok(false),
             Err(e) => return Err(e),
         };
-        let Some(&seg) = segs.iter().find(|&&s| s >= self.pos.segment) else { return Ok(false) };
+        let Some(seg) = found.all().find(|&s| s >= self.pos.segment) else { return Ok(false) };
         if seg != self.pos.segment {
             // The position's segment is gone, so records may have been lost
             // (except when starting from the beginning of the log).
@@ -128,9 +128,9 @@ impl<E: Env> Tail<E> {
             self.pos = Lsn { segment: seg, offset: HEADER_LEN as u64 };
         }
         self.pos.offset = self.pos.offset.max(HEADER_LEN as u64);
-        let file = match self.env.open(&self.dir.join(format::segment_name(seg)), OpenMode::Read) {
+        let file = match self.env.open(&found.path(&self.dir, seg), OpenMode::Read) {
             Ok(f) => f,
-            // Released between the listing and the open.
+            // Released or renamed between the listing and the open.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         };
@@ -200,8 +200,7 @@ impl<E: Env> Tail<E> {
     }
 
     fn next_segment(&self) -> Result<Option<u64>> {
-        let (segs, _) = scan_dir(&self.env, &self.dir)?;
-        Ok(segs.into_iter().find(|&s| s > self.pos.segment))
+        Ok(scan_dir(&self.env, &self.dir)?.all().find(|&s| s > self.pos.segment))
     }
 }
 

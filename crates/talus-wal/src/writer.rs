@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use talus_env::{Env, File, OpenMode, is_full};
@@ -85,7 +86,16 @@ struct Inner<F> {
     closed: bool,
     free: Vec<u64>,
     next_free_id: u64,
+    /// The segment before this one, until it is known to be on disk.
+    previous: Option<Previous<F>>,
     stats: Stats,
+}
+
+/// A finished segment that may not have reached the disk yet. Until then the
+/// next one carries a provisional name.
+struct Previous<F> {
+    file: Arc<F>,
+    end: u64,
 }
 
 /// A segmented write-ahead log. Share it between threads with `Arc`.
@@ -95,6 +105,11 @@ pub struct Wal<E: Env> {
     opts: Options,
     inner: Mutex<Inner<E::File>>,
     cv: Condvar,
+    /// Serializes changes to the log's files outside of rotation. Taken
+    /// before `inner`.
+    upkeep: Mutex<()>,
+    /// A segment was finished since [`Wal::wants_settle`] last said so.
+    finished: AtomicBool,
 }
 
 impl<E: Env> core::fmt::Debug for Wal<E> {
@@ -103,22 +118,73 @@ impl<E: Env> core::fmt::Debug for Wal<E> {
     }
 }
 
-/// Lists segment numbers and free-file numbers in `dir`, sorted.
-pub(crate) fn scan_dir<E: Env>(env: &E, dir: &Path) -> Result<(Vec<u64>, Vec<u64>)> {
+/// The files of a log.
+#[derive(Debug, Default)]
+pub(crate) struct Found {
+    /// Segment numbers, sorted.
+    pub segments: Vec<u64>,
+    /// The newest segment, if it was started before the one ahead of it was
+    /// synced, and the offset at which that one ended.
+    pub provisional: Option<(u64, u64)>,
+    /// Free-file numbers, sorted.
+    pub free: Vec<u64>,
+}
+
+impl Found {
+    /// Every segment's number, sorted.
+    pub fn all(&self) -> impl Iterator<Item = u64> {
+        self.segments.iter().copied().chain(self.provisional.map(|p| p.0))
+    }
+
+    pub fn newest(&self) -> Option<u64> {
+        self.all().last()
+    }
+
+    pub fn path(&self, dir: &Path, n: u64) -> PathBuf {
+        match self.provisional {
+            Some((p, end)) if p == n => dir.join(format::provisional_name(n, end)),
+            _ => dir.join(format::segment_name(n)),
+        }
+    }
+}
+
+/// Lists the log's files in `dir`.
+pub(crate) fn scan_dir<E: Env>(env: &E, dir: &Path) -> Result<Found> {
     let mut paths = Vec::new();
     env.list(dir, &mut paths)?;
-    let (mut segs, mut free) = (Vec::new(), Vec::new());
+    let mut found = Found::default();
     for p in &paths {
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
         if let Some(n) = format::parse_segment_name(name) {
-            segs.push(n);
+            found.segments.push(n);
         } else if let Some(n) = format::parse_free_name(name) {
-            free.push(n);
+            found.free.push(n);
+        } else if let Some(p) = format::parse_provisional_name(name) {
+            found.provisional = found.provisional.max(Some(p));
         }
     }
-    segs.sort_unstable();
-    free.sort_unstable();
-    Ok((segs, free))
+    found.segments.sort_unstable();
+    found.free.sort_unstable();
+    // Renamed while the folder was listed: it can show up under both names.
+    if found.provisional.is_some_and(|(n, _)| found.segments.last().is_some_and(|&s| s >= n)) {
+        found.provisional = None;
+    }
+    Ok(found)
+}
+
+/// The offset just after the last valid record of segment `n`.
+pub(crate) fn segment_end<E: Env>(env: &E, dir: &Path, n: u64) -> Result<u64> {
+    let file = env.open(&dir.join(format::segment_name(n)), OpenMode::Read)?;
+    let mut buf = vec![0; usize::try_from(file.len()?).map_err(|_| Error::Corrupt("segment too large"))?];
+    file.read_exact_at(&mut buf, 0)?;
+    if format::check_header(&buf, n).is_err() {
+        return Ok(0);
+    }
+    let mut at = HEADER_LEN;
+    while let Some(p) = buf.get(at..).and_then(|rest| format::get_record(rest, n)) {
+        at += RECORD_HEADER_LEN + p.len();
+    }
+    Ok(at as u64)
 }
 
 /// Whether `file` holds exactly `data` at `offset`.
@@ -150,9 +216,17 @@ impl<E: Env> Wal<E> {
             return Err(Error::BadRecordSize);
         }
         env.create_dir_all(dir)?;
-        let (segs, free) = scan_dir(&env, dir)?;
-        let last = segs.last().copied().unwrap_or(0);
-        if let Some(&newest) = segs.last() {
+        let mut found = scan_dir(&env, dir)?;
+        if let Some((n, end)) = found.provisional.take() {
+            Self::adopt(&env, dir, &found.segments, n, end)?;
+            found.segments.push(n);
+        }
+        let Found { segments: segs, free, .. } = found;
+        // A segment that still had its provisional name may be gone without a
+        // trace after a power loss, but positions in it may be on record
+        // elsewhere (what was flushed, what a hub has): skip its number.
+        let first = segs.last().map_or(1, |n| n + 2);
+        if let Some(&newest) = segs.last().filter(|&&n| env.exists(&dir.join(format::segment_name(n)))) {
             // A crash or I/O error while a segment was being created can
             // leave it with a bad header. Records are only written after a
             // segment's header is synced, so such a segment holds nothing:
@@ -170,10 +244,13 @@ impl<E: Env> Wal<E> {
         }
         let next_free_id = free.last().map_or(0, |n| n + 1);
         let dir = dir.to_path_buf();
-        let file = Self::create_segment(&env, &dir, &opts, last + 1, None)?;
+        let path = dir.join(format::segment_name(first));
+        let file = Self::create_segment(&env, &dir, &opts, first, &path, None)?;
+        file.sync_data()?;
+        env.sync_dir(&dir)?;
         let inner = Inner {
             file: Arc::new(file),
-            segment: last + 1,
+            segment: first,
             buf: Vec::with_capacity(opts.buffer_capacity),
             spare: Vec::with_capacity(opts.buffer_capacity),
             buf_start: HEADER_LEN as u64,
@@ -187,33 +264,118 @@ impl<E: Env> Wal<E> {
             closed: false,
             free,
             next_free_id,
+            previous: None,
             stats: Stats { rotations: 1, ..Stats::default() },
         };
-        Ok(Self { env, dir, opts, inner: Mutex::new(inner), cv: Condvar::new() })
+        Ok(Self {
+            env,
+            dir,
+            opts,
+            inner: Mutex::new(inner),
+            cv: Condvar::new(),
+            upkeep: Mutex::new(()),
+            finished: AtomicBool::new(false),
+        })
     }
 
-    fn create_segment(env: &E, dir: &Path, opts: &Options, n: u64, reuse: Option<u64>) -> Result<E::File> {
-        let path = dir.join(format::segment_name(n));
-        if env.exists(&path) {
+    /// Decides on a segment left under its provisional name by a crash: it
+    /// becomes a normal one if everything before it is there, and is deleted
+    /// if a power loss cut the one before it short.
+    fn adopt(env: &E, dir: &Path, segments: &[u64], n: u64, prev_end: u64) -> Result<()> {
+        let from = dir.join(format::provisional_name(n, prev_end));
+        let before = n.checked_sub(1).filter(|p| segments.contains(p));
+        let whole = match before {
+            Some(p) => segment_end(env, dir, p)? >= prev_end,
+            // Released: its records are in data files.
+            None => true,
+        };
+        if whole {
+            if let Some(p) = before {
+                env.open(&dir.join(format::segment_name(p)), OpenMode::ReadWrite)?.sync_data()?;
+            }
+            env.open(&from, OpenMode::ReadWrite)?.sync_data()?;
+            env.rename(&from, &dir.join(format::segment_name(n)))?;
+        } else {
+            env.remove(&from)?;
+        }
+        Ok(env.sync_dir(dir)?)
+    }
+
+    /// Creates segment `n` at `path`. Nothing is synced.
+    fn create_segment(
+        env: &E,
+        dir: &Path,
+        opts: &Options,
+        n: u64,
+        path: &Path,
+        reuse: Option<u64>,
+    ) -> Result<E::File> {
+        if env.exists(path) {
             // Left by an attempt that failed half-way. Segment `n` was never
             // written to, so it holds nothing.
-            env.remove(&path)?;
+            env.remove(path)?;
         }
         let file = match reuse {
             Some(id) => {
-                env.rename(&dir.join(format::free_name(id)), &path)?;
-                env.open(&path, OpenMode::ReadWrite)?
+                env.rename(&dir.join(format::free_name(id)), path)?;
+                env.open(path, OpenMode::ReadWrite)?
             }
             None => {
-                let f = env.open(&path, OpenMode::CreateNew)?;
+                let f = env.open(path, OpenMode::CreateNew)?;
                 f.set_len(opts.segment_size)?;
                 f
             }
         };
         file.write_all_at(&format::header(n), 0)?;
-        file.sync_data()?;
-        env.sync_dir(dir)?;
         Ok(file)
+    }
+
+    /// True if a segment was finished since the last call: a background
+    /// thread should now call [`Wal::settle`], so that nobody has to wait
+    /// for it later.
+    pub fn wants_settle(&self) -> bool {
+        self.finished.load(Ordering::Relaxed) && self.finished.swap(false, Ordering::Relaxed)
+    }
+
+    /// Syncs the last finished segment, if that has not been done yet.
+    /// Appends go on meanwhile, up to the end of the current segment.
+    pub fn settle(&self) -> Result<()> {
+        let _upkeep = lock(&self.upkeep);
+        let (prev, prev_end, cur, n) = {
+            let g = lock(&self.inner);
+            if let Some(k) = g.error {
+                return Err(Error::Poisoned(k));
+            }
+            let Some(p) = &g.previous else { return Ok(()) };
+            (Arc::clone(&p.file), p.end, Arc::clone(&g.file), g.segment)
+        };
+        // Its successor's header must be there before a third segment is, and
+        // its successor may only take its final name once it is whole.
+        let from = self.dir.join(format::provisional_name(n, prev_end));
+        let to = self.dir.join(format::segment_name(n));
+        let mut res = prev.sync_data().and_then(|()| cur.sync_data());
+        let mut full = None;
+        if res.is_ok() {
+            res = self.env.rename(&from, &to);
+            full = res.as_ref().err().map(io::Error::kind).filter(|&k| is_full(k));
+            if res.is_ok() {
+                res = self.env.sync_dir(&self.dir);
+            }
+        }
+        let mut g = lock(&self.inner);
+        match (res, full) {
+            (Ok(()), _) => {
+                g.previous = None;
+                Ok(())
+            }
+            // Nothing changed: the next attempt starts over.
+            (_, Some(k)) => Err(Error::Io(k)),
+            (Err(e), None) => {
+                g.error = Some(e.kind());
+                self.cv.notify_all();
+                Err(Error::Poisoned(e.kind()))
+            }
+        }
     }
 
     /// The directory holding the segments.
@@ -315,7 +477,8 @@ impl<E: Env> Wal<E> {
             } else {
                 let full;
                 (g, full) = self.lead(g);
-                if let Some(k) = full {
+                let done = if sync { g.synced >= ticket } else { g.written >= ticket };
+                if let Some(k) = full.filter(|_| !done) {
                     return Err(Error::Io(k));
                 }
             }
@@ -386,9 +549,17 @@ impl<E: Env> Wal<E> {
                 Err(e) => (res, full) = (Err(e), None),
             }
         }
+        let mut late = None;
         if res.is_ok() && need_sync {
-            res = file.sync_data();
+            // Records of the segment before this one come first.
+            match self.settle() {
+                Ok(()) => res = file.sync_data(),
+                // The bytes are written, only not synced yet.
+                Err(Error::Io(k)) => late = Some(k),
+                Err(_) => {}
+            }
         }
+        let synced = need_sync && res.is_ok() && late.is_none();
 
         let mut g = lock(&self.inner);
         if full.is_some() {
@@ -407,7 +578,7 @@ impl<E: Env> Wal<E> {
             Ok(()) => {
                 g.stalled = false;
                 g.written = g.written.max(upto);
-                if need_sync {
+                if synced && g.error.is_none() {
                     g.synced = g.synced.max(upto);
                     g.stats.syncs += 1;
                 }
@@ -419,7 +590,7 @@ impl<E: Env> Wal<E> {
         }
         g.leader = false;
         self.cv.notify_all();
-        (g, None)
+        (g, late)
     }
 
     /// Ensures a record of `rec_len` bytes fits in the current segment,
@@ -438,9 +609,8 @@ impl<E: Env> Wal<E> {
                 g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
                 continue;
             }
-            if !g.buf.is_empty() || g.synced < g.appended {
-                // Finish the current segment durably before starting the next.
-                g.sync_wanted = g.appended;
+            if !g.buf.is_empty() {
+                // Finish the current segment before starting the next.
                 let full;
                 (g, full) = self.lead(g);
                 if let Some(k) = full {
@@ -448,23 +618,39 @@ impl<E: Env> Wal<E> {
                 }
                 continue;
             }
-            // Buffer empty, everything synced, no leader: rotate while holding
-            // the lock. Rare (once per segment), and appenders must wait anyway.
+            if g.previous.is_some() {
+                // A whole segment filled up before the one ahead of it was
+                // synced: writers are faster than the disk and wait for it.
+                g.leader = true;
+                drop(g);
+                let res = self.settle();
+                g = lock(&self.inner);
+                g.leader = false;
+                self.cv.notify_all();
+                res?;
+                continue;
+            }
+            // Buffer empty, no leader: rotate while holding the lock. Nothing
+            // here waits for the disk; `settle` does that later.
             let n = g.segment + 1;
+            let end = g.buf_start;
+            let path = self.dir.join(format::provisional_name(n, end));
             let reuse = g.free.pop();
-            match Self::create_segment(&self.env, &self.dir, &self.opts, n, reuse) {
+            match Self::create_segment(&self.env, &self.dir, &self.opts, n, &path, reuse) {
                 Ok(f) => {
-                    g.file = Arc::new(f);
+                    let file = core::mem::replace(&mut g.file, Arc::new(f));
+                    g.previous = Some(Previous { file, end });
                     g.segment = n;
                     g.buf_start = HEADER_LEN as u64;
                     g.stats.rotations += 1;
                     if reuse.is_some() {
                         g.stats.reused += 1;
                     }
+                    self.finished.store(true, Ordering::Relaxed);
                 }
                 // Nothing was appended yet: the next append tries again.
                 Err(Error::Io(k)) if is_full(k) => {
-                    let _ = self.env.remove(&self.dir.join(format::segment_name(n)));
+                    let _ = self.env.remove(&path);
                     return Err(Error::Io(k));
                 }
                 Err(e) => {
@@ -482,17 +668,25 @@ impl<E: Env> Wal<E> {
     /// been flushed to data files). Up to `Options::recycle` files are kept
     /// for reuse; the rest are deleted.
     pub fn release_before(&self, segment: u64) -> Result<()> {
-        let mut g = lock(&self.inner);
-        let (segs, _) = scan_dir(&self.env, &self.dir)?;
-        let limit = segment.min(g.segment);
+        // The segments kept must be there after a power loss.
+        self.settle()?;
+        // Appends only wait for the bookkeeping, not for the file changes.
+        let _upkeep = lock(&self.upkeep);
+        let limit = segment.min(lock(&self.inner).segment);
         let mut changed = false;
-        for s in segs.into_iter().filter(|&s| s < limit) {
+        for s in scan_dir(&self.env, &self.dir)?.segments.into_iter().filter(|&s| s < limit) {
             let path = self.dir.join(format::segment_name(s));
-            if g.free.len() < self.opts.recycle {
+            let free = {
+                let mut g = lock(&self.inner);
                 let id = g.next_free_id;
+                (g.free.len() < self.opts.recycle).then(|| {
+                    g.next_free_id += 1;
+                    id
+                })
+            };
+            if let Some(id) = free {
                 self.env.rename(&path, &self.dir.join(format::free_name(id)))?;
-                g.next_free_id += 1;
-                g.free.push(id);
+                lock(&self.inner).free.push(id);
             } else {
                 self.env.remove(&path)?;
             }
