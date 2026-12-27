@@ -6,7 +6,7 @@ use talus_env::{Env, File, OpenMode};
 
 use crate::error::{Error, Result};
 use crate::format::{self, HEADER_LEN, RECORD_HEADER_LEN};
-use crate::writer::{Lsn, scan_dir};
+use crate::writer::{Lsn, scan_dir, segment_end};
 
 /// What a replay found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -27,7 +27,9 @@ pub struct ReplayStats {
 /// A segment is read up to its first invalid record (end of data, torn write
 /// or checksum mismatch). If the newest segment's header is invalid (a crash
 /// while it was being created) it is treated as empty; an invalid header on
-/// any other segment is reported as corruption.
+/// any other segment is reported as corruption. A newest segment started
+/// before the one ahead of it was synced is left out if a power loss cut that
+/// one short: what is read is always all that was appended up to some point.
 pub fn replay<E: Env>(
     env: &E,
     dir: &Path,
@@ -36,14 +38,28 @@ pub fn replay<E: Env>(
     mut f: impl FnMut(Lsn, &[u8]) -> Result<()>,
 ) -> Result<ReplayStats> {
     let mut stats = ReplayStats { end: from, ..ReplayStats::default() };
-    let (segs, _) = match scan_dir(env, dir) {
+    let found = match scan_dir(env, dir) {
         Ok(found) => found,
         Err(Error::Io(std::io::ErrorKind::NotFound)) => return Ok(stats),
         Err(e) => return Err(e),
     };
-    let newest = segs.last().copied();
-    for seg in segs.into_iter().filter(|&s| s >= from.segment) {
-        let file = env.open(&dir.join(format::segment_name(seg)), OpenMode::Read)?;
+    let newest = found.newest();
+    // Where the last segment read ended.
+    let mut before = None;
+    for seg in found.all().filter(|&s| s >= from.segment) {
+        if let Some((n, end)) = found.provisional
+            && n == seg
+            && found.segments.contains(&(n - 1))
+        {
+            let got = match before {
+                Some((s, e)) if s == n - 1 => e,
+                _ => segment_end(env, dir, n - 1)?,
+            };
+            if got < end {
+                break;
+            }
+        }
+        let file = env.open(&found.path(dir, seg), OpenMode::Read)?;
         let len = usize::try_from(file.len()?).map_err(|_| Error::Corrupt("segment too large"))?;
         buf.clear();
         buf.resize(len, 0);
@@ -67,6 +83,7 @@ pub fn replay<E: Env>(
             stats.end = Lsn { segment: seg, offset: next as u64 };
             off = next;
         }
+        before = Some((seg, off as u64));
     }
     Ok(stats)
 }

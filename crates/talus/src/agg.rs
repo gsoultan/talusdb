@@ -18,13 +18,13 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use talus_env::Env;
-use talus_format::block::{COL_SEVERITY, COL_SOURCE, COL_WORDS, Columns};
+use talus_format::block::{COL_SEVERITY, COL_SOURCE, COL_WORDS, Columns, is_word_index};
 use talus_format::colmap::ColRange;
 use talus_format::fields::{BlockIndex, FieldCol, KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_STR, Value};
 use talus_format::template::Pattern;
 use talus_format::{Codecs, DecodedBlock};
 
-use crate::arena::{Arena, SourceDict};
+use crate::arena::{Chunk, Copies, SourceDict};
 use crate::datafile::{DataFile, IndexWindow};
 use crate::db::{Talus, lock};
 use crate::error::{Error, Result};
@@ -492,6 +492,9 @@ impl Hasher for Fx {
     }
 }
 
+/// In-memory chunks per thread at least.
+const MEM_CHUNKS: usize = 8;
+
 const UNSET: u32 = u32::MAX;
 /// A field key or source the file does not have.
 const UNBOUND: u32 = u32::MAX;
@@ -899,7 +902,10 @@ pub struct Aggregator<E: Env> {
     fkeys: Vec<[u32; 2]>,
     /// Blocks to read: (index in `files`, block).
     units: Vec<(u32, u32)>,
-    /// Rows still in memory, then the merged result.
+    /// In-memory chunks in the range.
+    chunks: Vec<Arc<Chunk>>,
+    copies: Copies,
+    /// The merged result.
     main: Worker,
     workers: Vec<Worker>,
     order: Vec<usize>,
@@ -921,6 +927,8 @@ impl<E: Env> Default for Aggregator<E> {
             bound_tmp: Vec::new(),
             fkeys: Vec::new(),
             units: Vec::new(),
+            chunks: Vec::new(),
+            copies: Copies::default(),
             main: Worker::default(),
             workers: Vec::new(),
             order: Vec::new(),
@@ -1088,12 +1096,13 @@ impl Worker {
         self.err = None;
     }
 
-    /// Adds the rows of an in-memory buffer.
-    fn arena(&mut self, a: &Arena, p: &Plan, agg: &Aggregate<'_>) -> Result<()> {
-        let (lo, hi) = a.time_range();
-        if a.is_empty() || hi < p.start || lo >= p.end {
-            return Ok(());
-        }
+    /// Adds this thread's share of the in-memory rows.
+    fn memory(&mut self, chunks: &[Arc<Chunk>], threads: usize, p: &Plan, agg: &Aggregate<'_>) -> Result<()> {
+        chunks.iter().skip(self.id).step_by(threads).try_for_each(|c| self.chunk(c, p, agg))
+    }
+
+    /// Adds the rows of an in-memory chunk.
+    fn chunk(&mut self, a: &Chunk, p: &Plan, agg: &Aggregate<'_>) -> Result<()> {
         let want = match agg.query.source {
             Some(name) => match a.dict().find(name) {
                 Some(id) => Some(id),
@@ -1106,6 +1115,7 @@ impl Worker {
             _ => None,
         };
         let measure_key = agg.measure.map(str::as_bytes);
+        let mut last = None;
         for (i, &ts) in a.timestamps().iter().enumerate() {
             if ts < p.start || ts >= p.end {
                 continue;
@@ -1140,7 +1150,14 @@ impl Worker {
             let key = match p.group {
                 GKind::Nothing => UNSET,
                 GKind::Severity => u32::from(r.severity),
-                GKind::Source => self.table.source_key(source)?,
+                GKind::Source => match last {
+                    Some((src, key)) if src == r.source => key,
+                    _ => {
+                        let key = self.table.source_key(source)?;
+                        last = Some((r.source, key));
+                        key
+                    }
+                },
                 GKind::Field => {
                     let first = group_key.and_then(|k| last_per_kind(r.fields, k).next());
                     match first {
@@ -1389,7 +1406,7 @@ impl Worker {
         // Text conditions of letters only are answered from the block's
         // word index, if it has one, without reading lines.
         let text_needed = tri != Tri::All && ctx.filter.is_some_and(|flt| flt.has_text());
-        let by_words = text_needed && !p.message && self.prog.texts_from_words() && f.block_has(b, COL_WORDS);
+        let by_words = text_needed && !p.message && self.prog.texts_from_words() && f.has_word_index(b);
         let bodies_needed = p.message || (text_needed && !by_words);
         if by_words {
             cols = cols.with(COL_WORDS);
@@ -1484,12 +1501,12 @@ impl Worker {
                 }
                 if by_words {
                     let Self { prog, buf, got, codecs, .. } = self;
-                    let col = got
+                    let (id, col) = got
                         .iter()
-                        .find(|(r, _)| r.col == COL_WORDS)
-                        .and_then(|&(r, at)| buf.get(at..at + r.len as usize))
+                        .find(|(r, _)| is_word_index(r.col))
+                        .and_then(|&(r, at)| Some((r.col, buf.get(at..at + r.len as usize)?)))
                         .ok_or(Error::Corrupt("word index column"))?;
-                    prog.texts_indexed(col, n, codecs)?;
+                    prog.texts_indexed(id, col, n, codecs)?;
                     texts = true;
                 } else if self.prog.texts_templated(
                     &mut self.block,
@@ -1868,6 +1885,16 @@ impl<E: Env> Talus<E> {
     /// # Ok::<(), talus::Error>(())
     /// ```
     pub fn aggregate(&self, agg: &Aggregate<'_>, a: &mut Aggregator<E>) -> Result<AggStats> {
+        let res = self.aggregate_rows(agg, a);
+        // An idle aggregator keeps neither deleted files on disk nor memory
+        // that writers could reuse.
+        a.files.clear();
+        a.chunks.clear();
+        a.copies.reset();
+        res
+    }
+
+    fn aggregate_rows(&self, agg: &Aggregate<'_>, a: &mut Aggregator<E>) -> Result<AggStats> {
         a.main.reset();
         a.order.clear();
         a.files.clear();
@@ -1881,13 +1908,11 @@ impl<E: Env> Talus<E> {
             return Ok(AggStats::default());
         }
         if let Some(pattern) = agg.message {
+            // Checked here, before anything is read.
             a.main.pat.compile(pattern).map_err(Error::InvalidQuery)?;
             if agg.measure.is_some() && a.main.pat.measures() {
                 return Err(Error::InvalidQuery("measure a field or a number of the message, not both"));
             }
-        }
-        if let Some(flt) = q.filter {
-            a.main.prog.prepare(flt)?;
         }
         let plan = Plan {
             start: q.start,
@@ -1912,9 +1937,8 @@ impl<E: Env> Talus<E> {
         }
         for shard in &self.inner.shards {
             let g = lock(&shard.state);
-            a.main.arena(&g.active, &plan, agg)?;
-            for arena in &g.pending {
-                a.main.arena(arena, &plan, agg)?;
+            for buf in [&g.active].into_iter().chain(&g.pending) {
+                buf.snapshot(q.start, q.end, &mut a.chunks, &mut a.copies);
             }
         }
         drop(files);
@@ -1961,7 +1985,9 @@ impl<E: Env> Talus<E> {
             }
         }
 
-        let threads = looma::current_num_threads().clamp(1, a.units.len().div_ceil(CHUNK).max(1));
+        // A few thousand rows in memory are not worth another thread.
+        let tasks = a.units.len().div_ceil(CHUNK).max(a.chunks.len().div_ceil(MEM_CHUNKS));
+        let threads = looma::current_num_threads().clamp(1, tasks.max(1));
         if a.workers.len() < threads {
             a.workers.resize_with(threads, Worker::default);
         }
@@ -1988,9 +2014,13 @@ impl<E: Env> Talus<E> {
             fkeys: &a.fkeys,
             skip: self.inner.opts.skip_damaged,
         };
+        let chunks = a.chunks.as_slice();
+        let run = |w: &mut Worker| {
+            w.err = w.memory(chunks, threads, &plan, agg).and_then(|()| w.run(w.id, &ctx)).err();
+        };
         match workers {
-            [w] => w.err = w.run(0, &ctx).err(),
-            _ => looma::for_each_mut(workers, |w| w.err = w.run(w.id, &ctx).err()),
+            [w] => run(w),
+            _ => looma::for_each_mut(workers, run),
         }
         for w in workers.iter() {
             if let Some(e) = w.err {
@@ -1998,7 +2028,6 @@ impl<E: Env> Talus<E> {
             }
             a.main.merge(w)?;
         }
-        a.files.clear();
 
         let t = &a.main.table;
         let group = a.group;

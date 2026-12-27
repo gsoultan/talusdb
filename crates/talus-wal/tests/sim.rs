@@ -314,3 +314,77 @@ fn a_record_taken_back_is_never_replayed() {
     }
     assert!((1..200).contains(&taken_back), "the test must see both outcomes: {taken_back}");
 }
+
+/// Segments change over without waiting for the disk, so a power loss can
+/// catch the end of one and the start of the next both unsynced. Over many
+/// crashes: records come back as a prefix of each run, synced ones always, a
+/// position never stands for two records, and released ones may only go.
+#[test]
+fn power_loss_between_segments() {
+    use std::collections::BTreeMap;
+    let (mut kept, mut dropped) = (0, 0);
+    for seed in 0..400u64 {
+        let env = SimEnv::new(seed);
+        let mut rng = seed;
+        let mut below = |n: u64| {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (rng >> 33) % n
+        };
+        let mut at: BTreeMap<Lsn, u32> = BTreeMap::new();
+        let mut released = Lsn::default();
+        let mut next = 0u32;
+        let read = |from: Lsn| {
+            let mut got = BTreeMap::new();
+            replay(&env, &dir(), from, &mut Vec::new(), |lsn, p| {
+                got.insert(lsn, u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
+                Ok(())
+            })
+            .unwrap();
+            got
+        };
+        let mut last = BTreeMap::new();
+        for _ in 0..6 {
+            let wal = Wal::open(env.clone(), &dir(), opts(400)).unwrap();
+            // Opening settles what the crash left, and changes no record.
+            assert_eq!(read(released), last, "seed {seed}");
+            let start = next;
+            let mut synced = next;
+            let mut run = Vec::new();
+            for _ in 0..below(60) {
+                let d = [Durability::Buffered, Durability::Written, Durability::Written, Durability::Synced]
+                    [below(4) as usize];
+                let lsn = wal.append(&payload(next, 5 + below(90) as usize), d).unwrap();
+                assert!(at.insert(lsn, next).is_none(), "seed {seed}: {lsn:?} was used before");
+                run.push((lsn, next));
+                next += 1;
+                if d == Durability::Synced {
+                    synced = next;
+                }
+                match below(12) {
+                    0 => wal.settle().unwrap(),
+                    1 => {
+                        let to = wal.current_segment();
+                        wal.release_before(to).unwrap();
+                        released = released.max(Lsn { segment: to, offset: 0 });
+                    }
+                    _ => {}
+                }
+            }
+            drop(wal);
+            match below(2) {
+                0 => env.crash(),
+                _ => env.crash_keeping_names(),
+            }
+            let got = read(released);
+            assert!(got.iter().all(|(lsn, n)| at[lsn] == *n), "seed {seed}");
+            let run: Vec<_> = run.into_iter().filter(|r| r.0 >= released).collect();
+            let have = run.iter().take_while(|r| got.contains_key(&r.0)).count();
+            assert_eq!(have, got.values().filter(|&&n| n >= start).count(), "seed {seed}: a gap");
+            assert!(run.iter().skip(have).all(|r| r.1 >= synced), "seed {seed}: a synced record is gone");
+            kept += have;
+            dropped += run.len() - have;
+            last = got;
+        }
+    }
+    assert!(kept > 1000 && dropped > 1000, "{kept} kept, {dropped} dropped");
+}

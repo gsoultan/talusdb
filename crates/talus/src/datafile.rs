@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use talus_env::{Env, File};
 use talus_format::DecodedBlock;
-use talus_format::block::{COL_FIELDS, COL_SEVERITY, COL_SOURCE, COL_TS, COL_WORDS, Columns};
+use talus_format::block::{COL_FIELDS, COL_SEVERITY, COL_SOURCE, COL_TS, COL_WORDS, Columns, is_word_index};
 use talus_format::colmap::{self, ColRange, ColumnMap};
 use talus_format::fields::{BlockIndex, RawIter};
 use talus_format::file::{self, FOOTER_LEN};
@@ -454,12 +454,12 @@ impl<E: Env> DataFile<E> {
         Ok(true)
     }
 
-    /// Whether the column map says block `i` has column `col` (false
+    /// Whether the column map says block `i` has a word index (false
     /// without a map).
-    pub fn block_has(&self, i: usize, col: u8) -> bool {
+    pub fn has_word_index(&self, i: usize) -> bool {
         let Some(map) = &self.colmap else { return false };
         let mut found = false;
-        let _ = map.entry(i).map(|e| colmap::for_each_range(e, |r| found |= r.col == col));
+        let _ = map.entry(i).map(|e| colmap::for_each_range(e, |r| found |= is_word_index(r.col)));
         found
     }
 
@@ -486,7 +486,7 @@ impl<E: Env> DataFile<E> {
                 i,
                 |r| match r.col {
                     COL_FIELDS => fields && keep(r.key),
-                    COL_WORDS => cols.has(COL_WORDS),
+                    c if is_word_index(c) => cols.has(COL_WORDS),
                     c => cols.has(c),
                 },
                 buf,
@@ -590,11 +590,11 @@ pub(crate) struct WriteOpts<'a> {
     pub series: Option<&'a [&'a str]>,
 }
 
-/// Interns field `key` into `keys`, telling `builder` if it is an id field.
+/// Interns field `key` into `keys`, and adds it to `id_keys` if it is an id
+/// field.
 pub(crate) fn intern_key(
     keys: &mut SourceDict,
     id_keys: &mut Vec<u32>,
-    builder: &mut BlockBuilder,
     id_fields: &[&str],
     key: &[u8],
 ) -> Result<u32> {
@@ -602,7 +602,6 @@ pub(crate) fn intern_key(
     let id = keys.intern(key)?;
     if keys.len() > before && id_fields.iter().any(|f| f.as_bytes() == key) {
         id_keys.push(id);
-        builder.set_id_keys(id_keys);
     }
     Ok(id)
 }
@@ -623,27 +622,29 @@ pub(crate) fn encode(
     builder.set_tokens(o.tokens);
     builder.set_word_index(o.words);
     order.clear();
-    order.extend(arena.timestamps().iter().enumerate().map(|(i, &ts)| (ts, i as u32)));
+    order.extend(arena.timestamps());
     // (ts, arrival) keys are unique, so the unstable sort is deterministic and
     // keeps arrival order for equal timestamps.
     order.sort_unstable();
     file.clear();
     let mut w = FileWriter::new(&mut *file);
     for &(_, i) in order.iter() {
-        let r = arena.row(i as usize).ok_or(Error::Corrupt("buffer row"))?;
+        let r = arena.row(i).ok_or(Error::Corrupt("buffer row"))?;
         builder.push(r.ts, r.source, r.severity, r.body)?;
         for (k, v) in RawIter::new(r.fields) {
-            let id = intern_key(keys, id_keys, builder, o.id_fields, k)?;
+            let id = intern_key(keys, id_keys, o.id_fields, k)?;
             builder.field(id, v)?;
         }
         if builder.rows() >= block_rows || builder.body_bytes() >= (1 << 20) {
             block.clear();
+            builder.set_id_keys(id_keys);
             builder.finish(codec, codecs, block)?;
             w.add_built(block, builder)?;
         }
     }
     if builder.rows() > 0 {
         block.clear();
+        builder.set_id_keys(id_keys);
         builder.finish(codec, codecs, block)?;
         w.add_built(block, builder)?;
     }

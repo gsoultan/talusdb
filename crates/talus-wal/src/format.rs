@@ -24,6 +24,20 @@ pub(crate) fn parse_segment_name(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// File name of segment `n` while the end of the one before it, at offset
+/// `prev_end`, may not have reached the disk yet.
+pub(crate) fn provisional_name(n: u64, prev_end: u64) -> String {
+    format!("{n:020}-after-{prev_end:020}.wal")
+}
+
+/// Parses a provisional segment file name.
+pub(crate) fn parse_provisional_name(name: &str) -> Option<(u64, u64)> {
+    let (n, end) = name.strip_suffix(".wal")?.split_once("-after-")?;
+    let num =
+        |d: &str| (d.len() == 20 && d.bytes().all(|b| b.is_ascii_digit())).then(|| d.parse().ok()).flatten();
+    Some((num(n)?, num(end)?))
+}
+
 /// Name for a released segment waiting to be reused.
 pub(crate) fn free_name(n: u64) -> String {
     format!("free-{n:020}.wal")
@@ -98,6 +112,10 @@ mod tests {
         assert_eq!(parse_free_name(&free_name(7)), Some(7));
         assert_eq!(parse_segment_name("free-00000000000000000007.wal"), None);
         assert_eq!(parse_segment_name("12.wal"), None);
+        let p = provisional_name(7, 99);
+        assert_eq!(parse_provisional_name(&p), Some((7, 99)));
+        assert_eq!((parse_segment_name(&p), parse_free_name(&p)), (None, None));
+        assert_eq!(parse_provisional_name(&segment_name(7)), None);
     }
 
     #[test]

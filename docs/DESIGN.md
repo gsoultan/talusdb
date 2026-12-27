@@ -211,6 +211,14 @@ do no allocation. `push` is a bounds check and two `memcpy`s.
   (fdatasync, amortized), `Sync` (fdatasync before return).
 - Option `wal: false` for users who can replay from upstream (Kafka, files):
   this removes the WAL write entirely and halves disk write bandwidth.
+- **Changing segments does not wait for the disk.** A full segment is synced by
+  a background thread (`Wal::settle`) while writers go on in the next one. Until
+  that is done the next one has a provisional name, `<n>-after-<end>.wal`, which
+  says where the segment before it ends. After a power loss, replay uses it only
+  if the segment before it is there up to that point, so what comes back is
+  always all that was appended up to some moment. A synced append, a third
+  segment and releasing segments all wait for this step. Segment numbers are
+  never used twice, also not that of a provisional segment that vanished.
 
 ### 5.3 Memtable: append-only arena
 
@@ -227,7 +235,13 @@ work. Each shard writes into an **arena**:
   the flush thread takes the old one. After flush the arena's memory goes back
   to the pool. The pool is sized at startup (`shards × 3` arenas by default), so
   arenas are never allocated or freed in steady state.
-- Reads of unflushed data scan the arena directly (it's small and recent).
+- An arena is a list of chunks of up to 1,024 rows or 128 KiB. A full chunk
+  never changes again, so a query shares it (one `Arc` clone) and copies only
+  the chunk still being filled. That is all it does under the shard's lock;
+  filters run afterwards, on several threads. Chunks are cursors of the merge
+  like data files, loaded in time order, so a query with a limit filters only
+  a few. A chunk that a query still reads when its arena is recycled is
+  replaced by a new one.
 
 ### 5.4 Flush
 
@@ -285,6 +299,13 @@ N shards in time order, files overlap only slightly. Compaction is:
   minutes): merge its files and append them to the current **large file**
   until that file reaches its target size, re-compressing with the cold-tier
   codec and log templates (sections 7.3 and 7.5).
+
+A merge runs in rounds. In each, one thread copies rows in time order into
+new output blocks while others compress the blocks of the round before and
+decode the input blocks of the next, so all but the copying and the file's
+index is spread over the cores (at most 8). Blocks are written in order, and
+the file is the same byte for byte whatever the number of threads. Blocks held
+at once are bounded, and their memory is freed when the merge ends.
 
 Each record is written about **twice** (flush, final merge). Compare 10–30x for
 leveled compaction. This is where most of the CPU and disk savings come from.
@@ -596,8 +617,8 @@ distinct value per level.
 Token filters (7.4) only say a block *may* hold a word; every row of a
 block that passes still has its line decompressed and searched. For
 recent data, where lines are zstd, that decompression is most of the cost
-of `text("timeout")`. So each block also carries a **word index** (block
-column 7, `talus_format::textindex`): every word of the block's lines, in
+of `text("timeout")`. So each block also carries a **word index**
+(`talus_format::textindex`): every word of the block's lines, in
 byte order, and the rows each word is in.
 
 A word is a maximal run of ASCII letters and bytes of 0x80 or more (UTF-8
@@ -612,18 +633,28 @@ digit, a space or punctuation, or shorter than 3) read lines as before.
 Matching stays exact and case-sensitive; the index never changes an
 answer, only how it is found.
 
+Words of the same messages share their rows, so the rows of a frequent word
+are not stored one by one. The rows are split into at most 256 **classes**,
+such that a frequent word is in all rows of a class or in none (in log data,
+about one class per message). Each row's class is stored once, as a byte that
+then compresses well, and a frequent word is a bitmap of classes. Rare words
+keep a list of rows, and words that would need too many classes a bitmap.
+
 ```text
-column:  n varint | lens intcol (n) | words byte column (n) | posting*
-posting: 0 u8 | bitmap of rows                     (frequent words)
-         1 u8 | count varint | intcol of row gaps   (rare words)
+column:  n varint | lens intcol (n) | words byte column (n)
+         form of each word intcol (classes, bitmap, list of k rows)
+         classes: class of each row, class set of each word (compressed)
+         gaps of all lists intcol | bitmaps
 ```
 
-Each posting takes whichever form is smaller. On the race data (10 M
-access-log rows) the index costs 2.4 bytes a row on recent data and 3.3 in
-the cold tier, and makes `text("timeout")` 4 to 6x faster. The index is written by
-compaction and, with `token_sets_on_flush`, at flush; `Options::word_index`
-(on by default) turns it off. Older readers skip column 7, and files
-without it are searched as before.
+On generated logs the index costs 1.0 byte a row, against 3.2 for the form
+before it (block column 7: a bitmap or list for every word), and is as fast or
+faster to search. In that form it cost 2.4 bytes a row on recent data and 3.3
+in the cold tier on the race data (10 M access-log rows), and made
+`text("timeout")` 4 to 6x faster. The index is written by compaction and, with
+`token_sets_on_flush`, at flush; `Options::word_index` (on by default) turns
+it off. It is block column 8. Older readers skip it and search the lines, new
+ones read both forms, and files without either are searched as before.
 
 ### 8.3 Filter language
 

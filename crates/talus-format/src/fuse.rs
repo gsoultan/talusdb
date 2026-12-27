@@ -26,6 +26,7 @@ pub const EXACT_MAX: usize = 16;
 pub const MAX_KEYS: usize = 1 << 26;
 const TRIES: u32 = 64;
 const GROW_EVERY: u32 = 4;
+const RECENT: usize = 1 << 10;
 
 #[inline]
 fn murmur(mut h: u64) -> u64 {
@@ -55,12 +56,19 @@ pub fn hash_bytes(b: &[u8]) -> u64 {
     for c in chunks {
         h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(K).rotate_left(31);
     }
-    let mut a = [0u8; 8];
-    if let Some(dst) = a.get_mut(..rest.len()) {
-        dst.copy_from_slice(rest);
-    }
-    h = (h ^ u64::from_le_bytes(a)).wrapping_mul(K);
+    h = (h ^ tail(rest)).wrapping_mul(K);
     murmur(h)
+}
+
+/// Up to 7 bytes as a little-endian number, without a byte loop.
+#[inline]
+fn tail(b: &[u8]) -> u64 {
+    if let (Some(lo), Some(hi)) = (b.first_chunk::<4>(), b.last_chunk::<4>()) {
+        let hi = u64::from(u32::from_le_bytes(*hi));
+        return u64::from(u32::from_le_bytes(*lo)) | hi << (8 * (b.len() - 4));
+    }
+    let at = |i: usize| b.get(i).map_or(0, |&x| u64::from(x) << (8 * i));
+    at(0) | at(1) | at(2)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -119,6 +127,9 @@ impl Shape {
 #[derive(Debug, Default)]
 pub struct FuseBuilder {
     keys: Vec<u64>,
+    /// Hashes added lately, by their low bits: log lines repeat the same
+    /// tokens, and leaving those out here saves sorting them later.
+    recent: Vec<u64>,
     order: Vec<u64>,
     count: Vec<u8>,
     xors: Vec<u64>,
@@ -137,10 +148,20 @@ impl FuseBuilder {
     /// Adds a hash. Duplicates are fine.
     #[inline]
     pub fn add(&mut self, h: u64) {
+        if self.recent.is_empty() {
+            self.recent.resize(RECENT, 0);
+        }
+        if let Some(r) = self.recent.get_mut(h as usize % RECENT) {
+            // 0 marks an empty place, so that hash is always kept.
+            if *r == h && h != 0 {
+                return;
+            }
+            *r = h;
+        }
         self.keys.push(h);
     }
 
-    /// Hashes added since the last build (with duplicates).
+    /// Hashes added since the last build (with some duplicates).
     pub fn len(&self) -> usize {
         self.keys.len()
     }
@@ -153,6 +174,7 @@ impl FuseBuilder {
     /// Drops the added hashes.
     pub fn clear(&mut self) {
         self.keys.clear();
+        self.recent.fill(0);
     }
 
     /// Distinct hashes added so far, sorted (dedups in place).
@@ -192,7 +214,7 @@ impl FuseBuilder {
             }
             Ok(())
         };
-        self.keys.clear();
+        self.clear();
         r
     }
 
@@ -203,7 +225,7 @@ impl FuseBuilder {
             return Err(Error::TooLarge("filter keys"));
         }
         let mut shape = Shape::of(size);
-        let Self { keys, order, count, xors, alone, found, starts, fps } = self;
+        let Self { keys, order, count, xors, alone, found, starts, fps, .. } = self;
         order.clear();
         order.resize(size + 1, 0);
         found.clear();

@@ -138,6 +138,31 @@ pub fn encode(lens: &[u64], data: &[u8], codec: Codec, codecs: &mut Codecs, out:
     Ok(())
 }
 
+/// Appends `data` alone, whose length the reader knows
+/// (see [`decode_bytes`]): `codec u8 | compressed_len varint | bytes`.
+pub(crate) fn encode_bytes(data: &[u8], codec: Codec, codecs: &mut Codecs, out: &mut Vec<u8>) -> Result<()> {
+    if data.len() > MAX_RAW_BYTES {
+        return Err(Error::TooLarge("byte column"));
+    }
+    out.push(codec.tag());
+    let comp = codecs.compress(codec, data)?;
+    varint::put_u64(out, comp.len() as u64);
+    out.extend_from_slice(comp);
+    Ok(())
+}
+
+/// Reads `len` bytes written by [`encode_bytes`] into `data`.
+pub(crate) fn decode_bytes(
+    cur: &mut Cursor<'_>,
+    len: usize,
+    codecs: &mut Codecs,
+    data: &mut Vec<u8>,
+) -> Result<()> {
+    let tag = cur.u8()?;
+    let comp_len = cur.varint_len(cur.remaining().len())?;
+    codecs.decompress(tag, cur.bytes(comp_len)?, len, data)
+}
+
 /// Decodes a byte column of `count` rows into `lens` and `data`.
 pub fn decode(
     cur: &mut Cursor<'_>,
