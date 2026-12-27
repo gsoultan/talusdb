@@ -5,9 +5,9 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use talus_env::{Env, File, OpenMode};
+use talus_env::{Env, File};
 use talus_format::DecodedBlock;
 use talus_format::block::{COL_FIELDS, COL_SEVERITY, COL_SOURCE, COL_TS, COL_WORDS, Columns};
 use talus_format::colmap::{self, ColRange, ColumnMap};
@@ -19,6 +19,7 @@ use talus_format::{BlockBuilder, Codec, Codecs, FileMeta, FileReader, FileTables
 use crate::arena::{Arena, SourceDict};
 use crate::db::lock;
 use crate::error::{Error, Result};
+use crate::handles::{Handle, Handles};
 
 /// Highest source or field key id a data file may use (bounds the
 /// id-to-name tables).
@@ -97,7 +98,8 @@ pub(crate) struct DataFile<E: Env> {
     pub no: u64,
     /// Size on disk.
     pub bytes: u64,
-    file: E::File,
+    handles: Arc<Handles<E>>,
+    handle: Arc<Handle<E::File>>,
     pub meta: FileMeta,
     entries: Vec<IndexEntry>,
     sources: Names,
@@ -137,10 +139,36 @@ struct Damage {
 /// Wanted column ranges closer than this are fetched in one read.
 const COLUMN_GAP: u32 = 8 << 10;
 
+impl<E: Env> Drop for DataFile<E> {
+    fn drop(&mut self) {
+        self.handles.forget(&self.handle);
+    }
+}
+
 impl<E: Env> DataFile<E> {
     /// Opens a data file, reading and verifying its tail.
-    pub fn open(env: &E, path: &Path, no: u64) -> Result<Self> {
-        let file = env.open(path, OpenMode::Read)?;
+    pub fn open(handles: &Arc<Handles<E>>, path: &Path, no: u64) -> Result<Self> {
+        let handle = handles.handle(path.to_path_buf());
+        // Not kept if the tail turns out to be damaged.
+        let file = handles.file(&handle)?;
+        Self::load(&file, handles, &handle, no).inspect_err(|_| handles.forget(&handle))
+    }
+
+    fn file(&self) -> Result<Arc<E::File>> {
+        self.handles.file(&self.handle)
+    }
+
+    /// Keeps the file readable for those still using it once it is deleted.
+    pub fn pin(&self) -> Result<()> {
+        self.handles.pin(&self.handle)
+    }
+
+    fn load(
+        file: &E::File,
+        handles: &Arc<Handles<E>>,
+        handle: &Arc<Handle<E::File>>,
+        no: u64,
+    ) -> Result<Self> {
         let len = file.len()?;
         let footer_at = len.checked_sub(FOOTER_LEN as u64).ok_or(Error::Corrupt("data file too short"))?;
         let mut footer = [0u8; FOOTER_LEN];
@@ -204,7 +232,8 @@ impl<E: Env> DataFile<E> {
             min_from,
             no,
             bytes: len,
-            file,
+            handles: Arc::clone(handles),
+            handle: Arc::clone(handle),
             meta,
             entries,
             sources,
@@ -349,7 +378,7 @@ impl<E: Env> DataFile<E> {
             let len = y.checked_sub(x).ok_or(Error::Corrupt("index entry"))? as usize;
             w.buf.clear();
             w.buf.resize(len, 0);
-            self.file.read_exact_at(&mut w.buf, self.field_start + u64::from(x))?;
+            self.file()?.read_exact_at(&mut w.buf, self.field_start + u64::from(x))?;
             (w.lo, w.hi, w.base) = (lo, hi, x);
         }
         let at = a.checked_sub(w.base).ok_or(Error::Corrupt("index entry"))? as usize;
@@ -415,7 +444,7 @@ impl<E: Env> DataFile<E> {
                 buf.resize(used, 0);
             }
             let dst = buf.get_mut(at..used).ok_or(Error::Corrupt("column read"))?;
-            self.file.read_exact_at(dst, e.offset + u64::from(first.off))?;
+            self.file()?.read_exact_at(dst, e.offset + u64::from(first.off))?;
             for (r, start) in got.get_mut(k..j).unwrap_or_default() {
                 *start = at + (r.off - first.off) as usize;
                 r.check(buf.get(*start..*start + r.len as usize).ok_or(Error::Corrupt("column read"))?)?;
@@ -497,7 +526,7 @@ impl<E: Env> DataFile<E> {
         let e = self.entries.get(i).ok_or(Error::Corrupt("block number"))?;
         buf.clear();
         buf.resize(e.len as usize, 0);
-        self.file.read_exact_at(buf, e.offset)?;
+        self.file()?.read_exact_at(buf, e.offset)?;
         Ok(())
     }
 
