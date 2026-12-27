@@ -676,8 +676,9 @@ would have loaded for 40 minutes. "Before" is the version before this test:
   rows and growing with them (234 ms at 10 M), as `text()` had to read every
   line. That is why it was left out at 1 B. `phrase()` (DESIGN.md 8.4.1)
   takes 4 ms.
-- Id filters left memory: after opening 1 billion rows the process holds 56 MB
-  instead of 294 MB. In return, an id that is nowhere now costs a read per
+- Id filters left memory: opening 1 billion rows takes 30 MB instead of 294 MB,
+  measured the same way right after the load (56 MB in a new process, which
+  was not measured before). In return, an id that is nowhere now costs a read per
   file.
 - Loading 900 M rows took 311 s (2.9 M rows/s) and 623 s with all merging
   (1.44 M rows/s), with at most 0.9 GB of memory. The version before took
