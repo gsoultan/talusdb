@@ -656,6 +656,9 @@ fn writer_process() {
         writeln!(out, "{line}").unwrap();
         out.flush().unwrap();
     };
+    // Ends the line the test harness has begun, or the first report is lost
+    // in it.
+    say(String::new());
     for round in 1..=u64::MAX {
         let mut b = WriteBatch::new();
         for _ in 0..=rng.below(80) {

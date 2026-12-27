@@ -46,6 +46,9 @@ fn kill_child() {
     let start: u64 = std::env::var("TALUS_KILL_START").unwrap().parse().unwrap();
     let db = Talus::open_with(RealEnv::new(), Path::new(&dir), opts()).unwrap();
     let out = std::io::stdout();
+    // The test harness has printed "test kill_child ... " without a newline:
+    // end that line, or the first report is lost in it.
+    writeln!(out.lock()).unwrap();
     let mut b = WriteBatch::new();
     let mut id = start;
     let mut rng = Rng::new(start);
