@@ -26,7 +26,7 @@ use talus_format::{Codecs, DecodedBlock};
 
 use crate::arena::{Chunk, Copies, SourceDict};
 use crate::datafile::{DataFile, IndexWindow};
-use crate::db::{Talus, lock};
+use crate::db::{Source, Talus};
 use crate::error::{Error, Result};
 use crate::filter::{BlockFacts, BlockRows, Filter, MemRow, Program, Tri, last_per_kind};
 use crate::scan::{Query, bit, range_bits};
@@ -1885,16 +1885,24 @@ impl<E: Env> Talus<E> {
     /// # Ok::<(), talus::Error>(())
     /// ```
     pub fn aggregate(&self, agg: &Aggregate<'_>, a: &mut Aggregator<E>) -> Result<AggStats> {
-        let res = self.aggregate_rows(agg, a);
+        a.run(&*self.inner, agg)
+    }
+}
+
+impl<E: Env> Aggregator<E> {
+    /// Aggregates the rows of `src`: see [`Talus::aggregate`].
+    pub(crate) fn run(&mut self, src: &impl Source<E>, agg: &Aggregate<'_>) -> Result<AggStats> {
+        let res = self.aggregate_rows(src, agg);
         // An idle aggregator keeps neither deleted files on disk nor memory
         // that writers could reuse.
-        a.files.clear();
-        a.chunks.clear();
-        a.copies.reset();
+        self.files.clear();
+        self.chunks.clear();
+        self.copies.reset();
         res
     }
 
-    fn aggregate_rows(&self, agg: &Aggregate<'_>, a: &mut Aggregator<E>) -> Result<AggStats> {
+    fn aggregate_rows(&mut self, src: &impl Source<E>, agg: &Aggregate<'_>) -> Result<AggStats> {
+        let a = self;
         a.main.reset();
         a.order.clear();
         a.files.clear();
@@ -1927,21 +1935,7 @@ impl<E: Env> Talus<E> {
             filter_meta: q.filter.is_some_and(Filter::has_meta),
         };
 
-        // Same snapshot rule as scans: files and buffers are captured while
-        // the file list is locked, so every row is counted exactly once.
-        let files = lock(&self.inner.files);
-        for file in files.iter() {
-            if file.meta.max_ts >= q.start && file.meta.min_ts < q.end {
-                a.files.push(Arc::clone(file));
-            }
-        }
-        for shard in &self.inner.shards {
-            let g = lock(&shard.state);
-            for buf in [&g.active].into_iter().chain(&g.pending) {
-                buf.snapshot(q.start, q.end, &mut a.chunks, &mut a.copies);
-            }
-        }
-        drop(files);
+        src.capture(q.start, q.end, &mut a.files, &mut a.chunks, &mut a.copies);
 
         let group_name = match agg.group {
             GroupBy::Field(k) => Some(k.as_bytes()),
@@ -2012,7 +2006,7 @@ impl<E: Env> Talus<E> {
             bounds: &a.bounds,
             stride,
             fkeys: &a.fkeys,
-            skip: self.inner.opts.skip_damaged,
+            skip: src.skip_damaged(),
         };
         let chunks = a.chunks.as_slice();
         let run = |w: &mut Worker| {

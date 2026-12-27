@@ -1031,6 +1031,52 @@ viewer stays instant over months of data.
 `reverse()` natively: blocks are visited from the end, and each block decodes
 to buffers that are walked backward. No full-range read is needed.
 
+### 9.1 Reading from another program
+
+`Reader` (`talus/src/reader.rs`) queries a database that another program may
+have open. It only ever opens files for reading: no lock, no `RESERVE` file,
+no manifest rewrite, no clean-up. The writer does not know it is there.
+
+What it can see is decided by the order in which a writer does things:
+
+1. A data file is complete under its final name before the manifest lists it.
+2. One manifest record both adds the file and moves the shard's replay
+   position past the file's rows; one record both adds a merged file and
+   removes its inputs.
+3. Only after that record are old files deleted and old log segments
+   released.
+
+So the files of one manifest state plus each shard's log from its replay
+position on hold every row exactly once. A refresh reads what is new in the
+manifest, opens the files that are new, and reads what is new in the logs
+(from the replay position, if it moved). If something is gone meanwhile, 3
+says the manifest has moved on:
+
+- A listed file does not exist: read the manifest again and start over. If
+  it is still listed, it really is missing and is reported as damage.
+- A log may have been released while it was read: segment numbers are not
+  consecutive (which also happens where a writer restarted), or the open
+  file has another segment's header, since files are used again. If the
+  manifest then has a new replay position for that shard, start over;
+  otherwise nothing was missed.
+
+Each time round there is only the writer's unflushed rows to read, which a
+reader does faster than writers write them. After 100 rounds a refresh gives
+up with an error and the last view stays. It also reads no further than the
+segment that was the newest when it began, so a fast writer cannot keep it
+busy for ever.
+
+A refresh builds the new view on the side and swaps a pointer; queries hold
+the view they started with. A half-written log record fails its checksum and
+is read next time, so part of a batch is never visible. After a power loss,
+a reader stops at the same record as recovery does (5.2).
+
+Files a view needs are kept open, so they stay readable after the writer
+deletes them, and their space is freed at the next refresh. With more files
+than `ReadOptions::max_open_files`, the largest ones are closed when not in
+use; if one of those is gone when a query needs it, the query fails with
+`Error::Stale` rather than leaving its rows out.
+
 ---
 
 ## 10. Zero allocation: what it means and how it is enforced
@@ -1381,7 +1427,7 @@ policy are not built yet.
   before it reads or writes anything: recovery rewrites the manifest and deletes
   files it does not list, which would destroy a database in use. The operating
   system releases the lock when the process ends, so a crash leaves nothing to
-  clean up.
+  clean up. Programs that only query use a `Reader` (9.1), which needs no lock.
 
 Scale note: with hourly partitions, 1 year is ~8,760 partitions and a few tens of
 thousands of files. The in-memory manifest is a few MB, and open time is

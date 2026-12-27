@@ -18,7 +18,7 @@ use talus_format::{Codecs, DecodedBlock};
 
 use crate::arena::{CHUNK_ROWS, Chunk, Copies};
 use crate::datafile::{DataFile, IndexWindow, Names};
-use crate::db::{Talus, lock};
+use crate::db::{Source, Talus};
 use crate::error::{Error, Result};
 use crate::filter::{BlockFacts, BlockRows, Filter, MemRow, Program, Resolve, Tri};
 
@@ -377,7 +377,7 @@ struct FileCursor {
 }
 
 /// Reusable scan state: keep one per thread and pass it to [`Talus::scan`]
-/// so repeated scans reuse their buffers and allocate nothing.
+/// (or [`crate::Reader::scan`]) so repeated scans reuse their buffers and allocate nothing.
 pub struct Scanner<E: Env> {
     files: Vec<Arc<DataFile<E>>>,
     cursors: Vec<FileCursor>,
@@ -869,19 +869,32 @@ impl<E: Env> Talus<E> {
         s: &mut Scanner<E>,
         f: impl FnMut(Row<'_>) -> bool,
     ) -> Result<ScanStats> {
+        s.run(&*self.inner, q, f)
+    }
+}
+
+impl<E: Env> Scanner<E> {
+    /// Scans the rows of `src`: see [`Talus::scan`].
+    pub(crate) fn run(
+        &mut self,
+        src: &impl Source<E>,
+        q: &Query<'_>,
+        f: impl FnMut(Row<'_>) -> bool,
+    ) -> Result<ScanStats> {
         // Also if the last scan ended in a panic of its callback.
-        s.release();
-        let res = self.scan_rows(q, s, f);
-        s.release();
+        self.release();
+        let res = self.scan_rows(src, q, f);
+        self.release();
         res
     }
 
     fn scan_rows(
-        &self,
+        &mut self,
+        src: &impl Source<E>,
         q: &Query<'_>,
-        s: &mut Scanner<E>,
         mut f: impl FnMut(Row<'_>) -> bool,
     ) -> Result<ScanStats> {
+        let s = self;
         let mut st = ScanStats::default();
         s.live = 0;
         if q.start >= q.end || q.limit == 0 {
@@ -890,21 +903,7 @@ impl<E: Env> Talus<E> {
         if let Some(flt) = q.filter {
             s.prog.prepare(flt)?;
         }
-        // Snapshot: files and buffers change only while both the file list
-        // and the shard are locked, so every row is seen exactly once.
-        let files = lock(&self.inner.files);
-        for file in files.iter() {
-            if file.meta.max_ts >= q.start && file.meta.min_ts < q.end {
-                s.files.push(Arc::clone(file));
-            }
-        }
-        for shard in &self.inner.shards {
-            let g = lock(&shard.state);
-            for a in [&g.active].into_iter().chain(&g.pending) {
-                a.snapshot(q.start, q.end, &mut s.chunks, &mut s.copies);
-            }
-        }
-        drop(files);
+        src.capture(q.start, q.end, &mut s.files, &mut s.chunks, &mut s.copies);
         st.files = s.files.len() as u64;
 
         let Scanner {
@@ -928,7 +927,7 @@ impl<E: Env> Talus<E> {
         let key = |ts: u64| if rev { !ts } else { ts };
 
         heap.clear();
-        let skip = self.inner.opts.skip_damaged;
+        let skip = src.skip_damaged();
         let mut sh = Shared { q, codecs, prog, index, summary, tmp, pool, st: &mut st, skip };
         // One cursor per lane of each file (series files have several).
         let named = q.source.or_else(|| q.filter.and_then(Filter::required_source));
