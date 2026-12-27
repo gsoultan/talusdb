@@ -82,7 +82,7 @@ pub struct Options {
     /// compacted files: every word of 3 letters or more and the rows it is
     /// in. A search for letters only (`text("timeout")`) then reads the
     /// index instead of decompressing the lines, and finds the same rows.
-    /// About 2.4 bytes a row (9%) on the race data. Default true.
+    /// About 1 byte a row (4%) on generated logs. Default true.
     pub word_index: bool,
     /// Also store token sets (and word indexes) in the small files flushes
     /// write. Costs flusher CPU on the write path; recent data is small, so

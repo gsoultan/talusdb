@@ -617,8 +617,8 @@ distinct value per level.
 Token filters (7.4) only say a block *may* hold a word; every row of a
 block that passes still has its line decompressed and searched. For
 recent data, where lines are zstd, that decompression is most of the cost
-of `text("timeout")`. So each block also carries a **word index** (block
-column 7, `talus_format::textindex`): every word of the block's lines, in
+of `text("timeout")`. So each block also carries a **word index**
+(`talus_format::textindex`): every word of the block's lines, in
 byte order, and the rows each word is in.
 
 A word is a maximal run of ASCII letters and bytes of 0x80 or more (UTF-8
@@ -633,18 +633,28 @@ digit, a space or punctuation, or shorter than 3) read lines as before.
 Matching stays exact and case-sensitive; the index never changes an
 answer, only how it is found.
 
+Words of the same messages share their rows, so the rows of a frequent word
+are not stored one by one. The rows are split into at most 256 **classes**,
+such that a frequent word is in all rows of a class or in none (in log data,
+about one class per message). Each row's class is stored once, as a byte that
+then compresses well, and a frequent word is a bitmap of classes. Rare words
+keep a list of rows, and words that would need too many classes a bitmap.
+
 ```text
-column:  n varint | lens intcol (n) | words byte column (n) | posting*
-posting: 0 u8 | bitmap of rows                     (frequent words)
-         1 u8 | count varint | intcol of row gaps   (rare words)
+column:  n varint | lens intcol (n) | words byte column (n)
+         form of each word intcol (classes, bitmap, list of k rows)
+         classes: class of each row, class set of each word (compressed)
+         gaps of all lists intcol | bitmaps
 ```
 
-Each posting takes whichever form is smaller. On the race data (10 M
-access-log rows) the index costs 2.4 bytes a row on recent data and 3.3 in
-the cold tier, and makes `text("timeout")` 4 to 6x faster. The index is written by
-compaction and, with `token_sets_on_flush`, at flush; `Options::word_index`
-(on by default) turns it off. Older readers skip column 7, and files
-without it are searched as before.
+On generated logs the index costs 1.0 byte a row, against 3.2 for the form
+before it (block column 7: a bitmap or list for every word), and is as fast or
+faster to search. In that form it cost 2.4 bytes a row on recent data and 3.3
+in the cold tier on the race data (10 M access-log rows), and made
+`text("timeout")` 4 to 6x faster. The index is written by compaction and, with
+`token_sets_on_flush`, at flush; `Options::word_index` (on by default) turns
+it off. It is block column 8. Older readers skip it and search the lines, new
+ones read both forms, and files without either are searched as before.
 
 ### 8.3 Filter language
 

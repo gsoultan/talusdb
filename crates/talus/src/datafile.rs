@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use talus_env::{Env, File};
 use talus_format::DecodedBlock;
-use talus_format::block::{COL_FIELDS, COL_SEVERITY, COL_SOURCE, COL_TS, COL_WORDS, Columns};
+use talus_format::block::{COL_FIELDS, COL_SEVERITY, COL_SOURCE, COL_TS, COL_WORDS, Columns, is_word_index};
 use talus_format::colmap::{self, ColRange, ColumnMap};
 use talus_format::fields::{BlockIndex, RawIter};
 use talus_format::file::{self, FOOTER_LEN};
@@ -454,12 +454,12 @@ impl<E: Env> DataFile<E> {
         Ok(true)
     }
 
-    /// Whether the column map says block `i` has column `col` (false
+    /// Whether the column map says block `i` has a word index (false
     /// without a map).
-    pub fn block_has(&self, i: usize, col: u8) -> bool {
+    pub fn has_word_index(&self, i: usize) -> bool {
         let Some(map) = &self.colmap else { return false };
         let mut found = false;
-        let _ = map.entry(i).map(|e| colmap::for_each_range(e, |r| found |= r.col == col));
+        let _ = map.entry(i).map(|e| colmap::for_each_range(e, |r| found |= is_word_index(r.col)));
         found
     }
 
@@ -486,7 +486,7 @@ impl<E: Env> DataFile<E> {
                 i,
                 |r| match r.col {
                     COL_FIELDS => fields && keep(r.key),
-                    COL_WORDS => cols.has(COL_WORDS),
+                    c if is_word_index(c) => cols.has(COL_WORDS),
                     c => cols.has(c),
                 },
                 buf,
