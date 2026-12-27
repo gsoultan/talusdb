@@ -48,9 +48,18 @@ pub const COL_TBODY: u8 = 5;
 /// Column id: structured fields (see [`crate::fields`]). Present only in
 /// blocks with fields.
 pub const COL_FIELDS: u8 = 6;
+/// Column id: word index of the log lines (see [`crate::textindex`]) as
+/// written before [`COL_WORD_CLASSES`]. Readers ask for either one with this
+/// id.
+pub const COL_WORDS: u8 = 7;
 /// Column id: word index of the log lines (see [`crate::textindex`]).
 /// Present only in blocks built with one.
-pub const COL_WORDS: u8 = 7;
+pub const COL_WORD_CLASSES: u8 = 8;
+
+/// Whether a column holds a word index.
+pub fn is_word_index(col: u8) -> bool {
+    col == COL_WORDS || col == COL_WORD_CLASSES
+}
 
 /// Which columns [`DecodedBlock::decode`] should decode (bit set of
 /// `1 << COL_*`).
@@ -319,7 +328,7 @@ impl BlockBuilder {
             patch(out, at)?;
         }
         if !self.words_col.is_empty() {
-            let at = col(out, COL_WORDS);
+            let at = col(out, COL_WORD_CLASSES);
             out.extend_from_slice(&self.words_col);
             patch(out, at)?;
         }
@@ -428,13 +437,16 @@ fn parts(block: &[u8]) -> Result<Parts<'_>> {
                 p.templated = true;
             }
             COL_FIELDS => p.fields = bytes,
-            COL_WORDS => p.words = bytes,
+            COL_WORDS | COL_WORD_CLASSES => {
+                p.words = bytes;
+                continue;
+            }
             _ => continue,
         }
         seen |= 1 << id;
     }
     let base = (1 << COL_TS) | (1 << COL_SOURCE) | (1 << COL_SEVERITY);
-    let seen = seen & !(1 << COL_FIELDS) & !(1 << COL_WORDS);
+    let seen = seen & !(1 << COL_FIELDS);
     if seen != base | (1 << COL_BODY) && seen != base | (1 << COL_TBODY) {
         return Err(Error::Corrupt("block is missing a column"));
     }

@@ -588,14 +588,15 @@ impl Program {
 
     /// Finds, for each text condition, the rows of a block with `rows` rows
     /// whose line contains its needle, from the block's word index column
-    /// `col`, without reading a line. Call only if
+    /// `col` (block column `id`), without reading a line. Call only if
     /// [`Program::texts_from_words`]; then evaluate with
     /// [`BlockRows::texts`] set.
-    pub fn texts_indexed(&mut self, col: &[u8], rows: usize, codecs: &mut Codecs) -> Result<()> {
+    pub fn texts_indexed(&mut self, id: u8, col: &[u8], rows: usize, codecs: &mut Codecs) -> Result<()> {
         let Program { finders, texts, text_hits, words, .. } = self;
         let outs = text_hits.get_mut(..*texts).ok_or(Error::Corrupt("text conditions"))?;
         let f: &[(Vec<u8>, Finder<'static>)] = finders;
         words.rows_containing(
+            id,
             col,
             rows,
             codecs,
