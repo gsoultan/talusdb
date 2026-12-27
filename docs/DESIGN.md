@@ -53,7 +53,7 @@ joins across tables. Use a general database such as Postgres for those.
 
 | Goal | Target (single node, NVMe, 8 cores) | Main mechanism |
 |---|---|---|
-| Scale | 10+ billion records per database, 100 TB+ raw | Size-based files with time ranges in an in-memory manifest, sparse indexes, retention by dropping whole files (6.1, 6.4) |
+| Scale | 10+ billion records per database, 100 TB+ raw (goal; measured to 1 billion, BENCHMARKS.md) | Size-based files with time ranges in an in-memory manifest, sparse indexes, retention by dropping whole files (6.1, 6.4) |
 | Ingest speed | ≥ 1M records/s per core, ≥ 5M/s per node with 200-byte lines | Append-only arenas, group commit, sharded writers |
 | Zero allocation | 0 heap allocations per record on the write path and scan path in steady state | Pooled arenas, reused buffers, borrowed views |
 | Low CPU | ≤ 1 µs of CPU per ingested record, all work included (WAL, flush, compaction) | Write amplification ~1.1–2x, no per-record syscalls, hardware CRC |

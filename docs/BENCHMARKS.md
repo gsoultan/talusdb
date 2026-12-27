@@ -595,6 +595,116 @@ All engines returned the same counts and sums.
 - **Load** is unchanged (0.6 to 0.8 s for 8.64 M samples with 4 writers);
   the series sort happens in background compaction.
 
+### Scale: 50 million to 1 billion rows
+
+Does it stay fast as data grows? `bench/scale` loads the same rows as the
+race above step by step, with `status`, `host`, `latency_ms` and `trace_id`
+fields, stops at each size, lets merging finish, and runs the same 15
+queries. Each row is worked out from its number alone, so there is no input
+file, and every answer is checked against totals counted separately. Every
+answer below was right, in all three engines.
+
+Same kind of machine as above (4 vCPU, 15 GiB of RAM). Times are in ms,
+**hot** (best of 3) and **cold** (page cache dropped first). Queries for one
+id are the median of 5 ids. ClickHouse 26.12 (chdb), with bloom filters on
+`trace_id` and the words of the line, merged into one part; VictoriaLogs
+1.56. Each size was loaded once, so differences of 10 to 20% mean little.
+
+**100 million rows**, hot / cold:
+
+| Query | TalusDB | ClickHouse | VictoriaLogs |
+|---|---|---|---|
+| Every row of one trace id | **2.7 / 8.2** | 19.3 / 50.2 | 17.7 / 19.5 |
+| A trace id that is nowhere | **0.04 / 1.8** | 19.3 / 50.5 | 18.6 / 17.5 |
+| The line with one `request_id=...` in its text | **3.5 / 9.6** | 286 / 404 | 21.0 / 24.3 |
+| Last 100 server errors of one host | **4.2 / 15.7** | 11.1 / 20.6 | 33.2 / 60.3 |
+| Slow requests in a stretch of 1 M rows | **0.9 / 5.2** | 6.7 / 13.6 | 19.4 / 38.4 |
+| Sum per host in the same stretch | **1.3 / 4.6** | 9.0 / 13.0 | 48.4 / 53.0 |
+| Count over a tenth of the time | **0.09 / 0.65** | 3.6 / 5.2 | 7.9 / 18.6 |
+| Rows per second | **74 / 235** | 102 / 257 | 501 / 709 |
+| Errors per minute and source | **13 / 21** | 165 / 511 | 465 / 507 |
+| Rows per minute and status | **104 / 153** | 276 / 472 | 1,561 / 1,506 |
+| Sum of latency per host | **112** / 250 | 130 / 251 | 2,329 / 2,598 |
+| 10 hosts with most server errors | 109 / 214 | **74 / 162** | 715 / 710 |
+| Lines with "timeout" | **143 / 392** | 1,216 / 2,571 | 2,537 / 2,984 |
+| The same by status | **197 / 509** | 1,292 / 2,679 | 2,982 / 2,987 |
+| Number in the line, per minute | **1,421 / 1,685** | 1,586 / 3,171 | 3,239 / 3,326 |
+
+| Loading 50 M more rows | TalusDB | ClickHouse | VictoriaLogs |
+|---|---|---|---|
+| Rows/s until all are written | 3.0 M | **3.9 M** | 0.46 M |
+| Rows/s until merging is done too | **1.5 M** | 0.69 M | 0.45 M |
+| Bytes per row on disk | **26.8** | 40.1 | 35.7 |
+| Peak memory, queries included | **0.7 GB** | 4.7 GB | 3.5 GB |
+
+**Where TalusDB is not the fastest:**
+
+- The 10 hosts with most errors: ClickHouse is 1.5x faster hot and 1.3x cold.
+- Taking in rows at full speed: ClickHouse is 1.3x faster. The numbers are not
+  quite alike: TalusDB's includes making the rows (about 30% of its time),
+  ClickHouse's excludes writing its input files. Kept up for long, merging
+  sets the pace, and TalusDB is 2.2x faster. ClickHouse was made to merge
+  everything into one part, which it would not do so eagerly by itself.
+- Sum of latency per host from disk: level.
+
+**1 billion rows** (105 GB raw, 26 GB on disk, more than memory), TalusDB only:
+merging ClickHouse's files needs more disk than there was, and VictoriaLogs
+would have loaded for 40 minutes. "Before" is the version before this test:
+
+| Query | 50 M hot | 100 M hot | 1 B hot | 1 B cold | 1 B hot, before | 1 B cold, before |
+|---|---|---|---|---|---|---|
+| Every row of one trace id | 2.9 | 2.7 | **4.2** | 15.0 | 6.3 | 15.6 |
+| A trace id that is nowhere | 0.02 | 0.04 | 3.3 | 12.0 | **0.02** | **0.63** |
+| The line with one `request_id=...` | 3.8 | 3.5 | **4.4** | 18.6 | not run | not run |
+| Last 100 server errors of one host | 4.8 | 4.2 | 5.0 | 15.3 | 4.5 | 17.2 |
+| Slow requests in a stretch of 1 M rows | 0.9 | 0.9 | 1.0 | 5.4 | 1.3 | 8.9 |
+| Sum per host in the same stretch | 1.2 | 1.3 | 1.3 | 4.7 | 1.3 | 6.7 |
+| Count over a tenth of the time | 0.06 | 0.09 | 0.60 | 0.89 | 0.11 | 0.52 |
+| Rows per second | 37 | 74 | 724 | 2,352 | 729 | 3,684 |
+| Errors per minute and source | 6 | 13 | 216 | 348 | 248 | 477 |
+| Rows per minute and status | 49 | 104 | 1,006 | 1,531 | 951 | 3,206 |
+| Sum of latency per host | 55 | 112 | 1,150 | 2,096 | 1,144 | 4,108 |
+| 10 hosts with most server errors | 55 | 109 | 1,135 | 2,017 | 1,137 | 4,223 |
+| Lines with "timeout" | 99 | 143 | 1,287 | 3,318 | 1,306 | 6,862 |
+| The same by status | 117 | 197 | 1,720 | 3,929 | not run | not run |
+| Number in the line, per minute | 637 | 1,421 | 17,387 | 17,367 | 29,608 | 31,394 |
+
+- Queries with small answers take about as long among 1 billion rows as among
+  50 million. Those that look at every row grow with the data. The last one
+  reads all lines, which do not fit in memory, so its hot runs are cold too.
+- Finding one request id in the text was the weak spot: 1,197 ms hot at 50 M
+  rows and growing with them (234 ms at 10 M), as `text()` had to read every
+  line. That is why it was left out at 1 B. `phrase()` (DESIGN.md 8.4.1)
+  takes 4 ms.
+- Id filters left memory: after opening 1 billion rows the process holds 56 MB
+  instead of 294 MB. In return, an id that is nowhere now costs a read per
+  file.
+- Loading 900 M rows took 311 s (2.9 M rows/s) and 623 s with all merging
+  (1.44 M rows/s), with at most 0.9 GB of memory. The version before took
+  276 s and 603 s: files now get word filters as soon as they are written.
+  Rows came in twice as fast as they could be merged, so there were up to
+  2,700 small files on the way; queries during such a load were not measured.
+
+**Not measured:** more than 1 billion rows. 10 billion rows (1 TB of
+these) and 100 TB of raw logs are goals. The same test runs them on a server with the disk for it, about 30
+bytes a row:
+
+```sh
+cd bench/scale && cargo build --release
+S=target/release/talus-scale
+mkdir -p /data/exp
+for n in 1000000000 10000000000; do $S expect $n /data/exp/$n.tsv; done
+sudo $S talus /data/db /data/exp 1B,10B      # root, to drop the page cache
+# The others, at sizes that fit (ClickHouse needs about 100 bytes a row free):
+pip install chdb
+for n in 100000000; do $S expect $n /data/exp/$n.tsv; done
+sudo python others.py clickhouse /data/ch /data/exp 100M
+sudo VLOGS=/path/to/victoria-logs python others.py victorialogs /data/vl /data/exp 100M
+```
+
+At the speed above, 10 billion rows would take this small machine about two
+hours. Raw output is in [bench/scale/results](../bench/scale/results).
+
 ## Caveats (read these)
 
 - **Compaction.** The first tables are from before step 5a, when TalusDB
@@ -610,8 +720,8 @@ All engines returned the same counts and sums.
   with 1 kept per shard: a rerun on the same data gave 342 to 392 MB in total,
   with ingest at 5.1 to 5.3 M rows/s (1 writer) and 11.5 to 12.1 M rows/s (4
   writers), no slower than above.
-- **Small machine, short runs.** 4 vCPU and 10 M rows. The 1 B and 10 B row
-  runs come with step 9.
+- **Small machine, short runs.** 4 vCPU, and 10 M rows but for the scale
+  section, which goes to 1 B. 10 B rows have not been run.
 - **Pebble compression.** Pebble has no LZ4; it used its default.
 - **ClickHouse and VictoriaLogs** run here on one small machine, on one
   data set, with default settings and no tuning for this workload. Their
