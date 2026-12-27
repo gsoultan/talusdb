@@ -52,10 +52,17 @@ impl<E: Env> Handles<E> {
                 Ok(f) => break Arc::new(f),
                 // The process is out of handles: give up some of ours.
                 Err(e) if out_of_handles(&e) && self.close_half() => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Error::Corrupt("data file is missing"));
+                Err(e) => {
+                    // Pinned and deleted since the look above: the handle
+                    // was opened before the file went.
+                    if let Some(f) = &*lock(&h.file) {
+                        return Ok(Arc::clone(f));
+                    }
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        return Err(Error::Corrupt("data file is missing"));
+                    }
+                    return Err(e.into());
                 }
-                Err(e) => return Err(e.into()),
             }
         };
         let mut open = lock(&self.open);
@@ -114,5 +121,85 @@ fn out_of_handles(e: &std::io::Error) -> bool {
         Some(23 | 24) => cfg!(unix),
         Some(4) => cfg!(windows),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::io;
+    use std::path::Path;
+
+    use talus_env::{File, SimEnv};
+
+    use super::*;
+
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    /// Runs `hook` once, just before a file is opened.
+    #[derive(Clone)]
+    struct Paused {
+        env: SimEnv,
+        hook: Arc<Mutex<Option<Hook>>>,
+    }
+
+    impl Env for Paused {
+        type File = <SimEnv as Env>::File;
+        type Lock = <SimEnv as Env>::Lock;
+
+        fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File> {
+            let hook = lock(&self.hook).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            self.env.open(path, mode)
+        }
+        fn lock(&self, path: &Path) -> io::Result<Self::Lock> {
+            self.env.lock(path)
+        }
+        fn remove(&self, path: &Path) -> io::Result<()> {
+            self.env.remove(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.env.rename(from, to)
+        }
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            self.env.create_dir_all(path)
+        }
+        fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            self.env.sync_dir(dir)
+        }
+        fn list(&self, dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+            self.env.list(dir, out)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.env.exists(path)
+        }
+        fn now_nanos(&self) -> u64 {
+            self.env.now_nanos()
+        }
+    }
+
+    #[test]
+    fn a_file_deleted_while_being_opened_stays_readable() {
+        let env = Paused { env: SimEnv::new(1), hook: Arc::default() };
+        env.create_dir_all(Path::new("/d")).unwrap();
+        let path = PathBuf::from("/d/a");
+        env.open(&path, OpenMode::CreateNew).unwrap().write_all_at(b"rows", 0).unwrap();
+        env.sync_dir(Path::new("/d")).unwrap();
+
+        let handles = Handles::new(env.clone(), 1);
+        let h = handles.handle(path.clone());
+        // A reader finds the handle closed; before it opens the file,
+        // compaction replaces and deletes that file.
+        let (hs, h2, e) = (Arc::clone(&handles), Arc::clone(&h), env.clone());
+        *lock(&env.hook) = Some(Box::new(move || {
+            hs.pin(&h2).unwrap();
+            e.remove(&path).unwrap();
+        }));
+        let f = handles.file(&h).unwrap();
+        let mut got = [0; 4];
+        f.read_exact_at(&mut got, 0).unwrap();
+        assert_eq!(&got, b"rows");
     }
 }
