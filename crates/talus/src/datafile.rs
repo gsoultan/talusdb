@@ -623,14 +623,14 @@ pub(crate) fn encode(
     builder.set_tokens(o.tokens);
     builder.set_word_index(o.words);
     order.clear();
-    order.extend(arena.timestamps().iter().enumerate().map(|(i, &ts)| (ts, i as u32)));
+    order.extend(arena.timestamps());
     // (ts, arrival) keys are unique, so the unstable sort is deterministic and
     // keeps arrival order for equal timestamps.
     order.sort_unstable();
     file.clear();
     let mut w = FileWriter::new(&mut *file);
     for &(_, i) in order.iter() {
-        let r = arena.row(i as usize).ok_or(Error::Corrupt("buffer row"))?;
+        let r = arena.row(i).ok_or(Error::Corrupt("buffer row"))?;
         builder.push(r.ts, r.source, r.severity, r.body)?;
         for (k, v) in RawIter::new(r.fields) {
             let id = intern_key(keys, id_keys, builder, o.id_fields, k)?;
