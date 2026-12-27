@@ -405,7 +405,7 @@ fn compaction_keeps_every_row_and_shrinks_storage() {
 #[test]
 fn background_compaction_runs_after_flushes() {
     let env = SimEnv::new(21);
-    let db = Talus::open_with(env, &dir(), compacting(1, 40_000)).unwrap();
+    let db = Talus::open_with(env, &dir(), compacting(1, 80_000)).unwrap();
     let rows = gen_rows(21, 5000);
     write_all(&db, &rows, 100);
     db.flush().unwrap();

@@ -5,7 +5,8 @@
 use std::path::{Path, PathBuf};
 
 use talus::{
-    Aggregate, Aggregator, Env, Filter, Options, Query, ScanStats, SimEnv, Talus, WriteBatch, field, text,
+    Aggregate, Aggregator, Env, Filter, Options, Query, ScanStats, SimEnv, Talus, WriteBatch, field, phrase,
+    text,
 };
 use talus_env::{File, OpenMode};
 
@@ -223,4 +224,48 @@ fn flips(from: u64, step: usize) -> (u64, u64) {
         db.compact().unwrap_or_else(|e| panic!("byte {at}: {e}"));
     }
     (unopened, lost)
+}
+
+/// Pages that say which words and ids a file holds are only a shortcut:
+/// damaged ones slow lookups down and lose nothing.
+#[test]
+fn damaged_lookup_pages_lose_no_row() {
+    let clean = build();
+    let paths = files(&clean);
+    let len = clean.open(&paths[1], OpenMode::Read).unwrap().len().unwrap();
+    // Every 7th byte of the file, so also bytes of the pages.
+    let mut kept_whole = 0;
+    std::thread::scope(|s| {
+        let lanes: Vec<_> = (0..4u64)
+            .map(|k| {
+                let paths = &paths;
+                s.spawn(move || {
+                    let mut kept_whole = 0;
+                    for at in (k * 7..len).step_by(4 * 7) {
+                        let env = build();
+                        flip(&env, &paths[1], at, (at % 8) as u8);
+                        let Ok(db) = open(&env, true) else { continue };
+                        let t = PER_FILE + at % PER_FILE;
+                        let f = phrase(format!("row {t} says"));
+                        let (rows, st) = scan(&db, Some(&f)).unwrap();
+                        if rows == [t] {
+                            kept_whole += 1;
+                        } else {
+                            // Lost with its block or file, and said so.
+                            let whole = db.health().damaged.iter().any(|d| d.rows.is_none());
+                            assert!(
+                                whole || st.damaged_blocks == 1,
+                                "byte {at}: row {t} lost without a word"
+                            );
+                        }
+                    }
+                    kept_whole
+                })
+            })
+            .collect();
+        for l in lanes {
+            kept_whole += l.join().unwrap();
+        }
+    });
+    assert!(kept_whole > 100);
 }

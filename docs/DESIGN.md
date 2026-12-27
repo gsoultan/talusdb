@@ -651,9 +651,9 @@ On generated logs the index costs 1.0 byte a row, against 3.2 for the form
 before it (block column 7: a bitmap or list for every word), and is as fast or
 faster to search. In that form it cost 2.4 bytes a row on recent data and 3.3
 in the cold tier on the race data (10 M access-log rows), and made
-`text("timeout")` 4 to 6x faster. The index is written by compaction and, with
-`token_sets_on_flush`, at flush; `Options::word_index` (on by default) turns
-it off. It is block column 8. Older readers skip it and search the lines, new
+`text("timeout")` 4 to 6x faster. The index is written by compaction, not at
+flush (there it cost another 10% of the peak write rate);
+`Options::word_index` (on by default) turns it off. It is block column 8. Older readers skip it and search the lines, new
 ones read both forms, and files without either are searched as before.
 
 ### 8.3 Filter language
@@ -667,7 +667,8 @@ Supported filter terms:
 | Range | `latency_ms >= 250`, `status in 500..599` | min / max |
 | Exists / missing | `exists(user_id)` | column presence per block |
 | Prefix | `path ^= "/api/v2"` | min / max on string, dictionary |
-| Contains token | `body ~ "timeout"`, `message ~ "req-8f3a"` | template dictionary (7.5), then token filter |
+| Contains | `body ~ "timeout"`, `message ~ "req-8f3a"` | word index, or token filters for the words inside it |
+| Contains as whole words | `phrase("req-8f3a")` | token filters of files and blocks |
 | Substring / regex | `body =~ "conn.*refused"` | none (scan), but runs after every other term has cut the rows down; literal parts of the regex are pulled out and checked against the token filter first |
 | Severity, source | `level >= warn`, `source = "api-7/nginx"` | severity mask, source set |
 | Combinators | `and`, `or`, `not`, parentheses | each branch pruned on its own |
@@ -710,6 +711,7 @@ term   = "*" | word | "string" | -word
        | key op value                         -- = != < <= > >= ^= (prefix) ~ (body only)
        | key "in" "(" value {"," value} ")" | key "in" lo..hi
        | "exists(" key ")" | "missing(" key ")"
+       | "phrase(" text ")"                      (text as whole words)
 stage  = "sort" ("-ts" | "ts") | ("limit" | "head") n | "fields" name {"," name}
        | ("count" | "histogram" duration) ["by" ("source" | "level")]
        | "match" "pattern"
@@ -783,27 +785,47 @@ What exists now (`talus-format/src/fields.rs`, `fuse.rs`,
   data file (format version 3): min / max of every integer and float
   column, the count of trues of a bool column, a binary fuse filter (or an
   exact list for 16 values or fewer) of the values of every string column,
-  and optionally a token filter of the log lines (on by default for
-  compacted files: `Options::token_sets`; `token_sets_on_flush` adds them
-  to flush files too). Tokens are runs of letters, digits, `_` and
+  and a token filter of the log lines (`Options::token_sets`, on by
+  default; `token_sets_on_flush`, also on, has it in flush files too, for
+  about 5% of the peak write rate). Tokens are runs of letters, digits, `_` and
   non-ASCII bytes of 3 bytes or more; tokens that start with a digit are
   indexed only from 8 bytes, since short numbers make most of the distinct
   tokens of a log block and are searched as fields, not text (this cut
   token filters about 4x on the race data).
-- **Id sets.** For the fields named in `Options::id_fields` (default
-  `trace_id`, `span_id`, `request_id`), each file also stores a filter of
-  every value in the file, so `trace_id = X` skips whole files and then
-  whole blocks: in the race, a trace lookup over 10 M rows opens 1 of 14
-  files and reads 4 of 821 blocks.
+- **Lookup pages.** For the fields named in `Options::id_fields` (default
+  `trace_id`, `span_id`, `request_id`), each file also stores filters of
+  every value in the file, and of every token of its log lines, so
+  `trace_id = X` skips whole files and then whole blocks: in the race, a
+  trace lookup over 10 M rows opens 1 of 14 files and reads 4 of 821 blocks.
+  These filters need 9 bits per distinct value. Held in memory for every
+  file, as they first were, that was about 280 MB per billion rows with a
+  trace id each. They are now cut into pages of 4,096 values (about 5 KB,
+  each with its own checksum) in a section of the file between the blocks
+  and the column map. The value's hash says which page would hold it, so
+  a lookup reads one page per file, on every core, and memory holds 4 bytes
+  per page. A page that cannot be read or fails its checksum rules nothing
+  out: the blocks are then checked one by one. Files written before still
+  open, with their filters in memory as before; versions before this one
+  read the new files, and check their blocks one by one.
+- **Substrings and phrases.** `text("time")` finds `timeout`, so the first and
+  last word of its needle may be parts of longer ones and can skip nothing:
+  `text("request_id=8f3a...")` reads every line there is.
+  `phrase("request_id=8f3a...")` asks for whole words: what touches the
+  needle at either end must not continue a word. Then every token of it is
+  looked up in the lookup pages and block token filters, and finding one id
+  in the lines costs about as much as finding a trace.
 - **Filters.** `field("status").ge(500) & field("host").eq("api-1")`,
   `ne`, `lt`, `le`, `gt`, `between`, `is_in`, `exists`, `missing`,
   `starts_with`, `text("timeout")` (substring of the log line),
+  `phrase("req-8f3a")` (the same, as whole words),
   `severity_at_least / at_most / is`, `source_is / source_in`, combined
   with `&`, `|`, `!` (or `and`, `or`, `not`). `Query::filter(&f)`.
 - **Pruning** returns none / some / all per block from the block summary
   (sources, severities) and the index entry (min / max, value filters,
   token filter), and per file from the name tables (a key or source the
-  file never saw) and the id sets.
+  file never saw) and the lookup pages. An aggregation whose filter learns
+  nothing from the index entries of 8 blocks in a row reads only every
+  eighth from then on, until one settles a block again.
 - **Evaluation** runs one filter node at a time over the whole block, into
   64-row bitmaps, with the rows still possible passed down so `and`
   branches look only at surviving rows. String equality on a dictionary
@@ -1021,9 +1043,11 @@ viewer stays instant over months of data.
 - **Block cache**: a fixed-capacity cache of decompressed blocks, CLOCK-Pro
   eviction, sharded by block id. Memory is allocated up front in slabs; entries
   are reference counted handles into the slabs, so cache hits do not allocate.
-- Readahead: sequential scans issue the next block read while the current block
-  is decoded (`posix_fadvise`, or io_uring through kinetio behind the `uring`
-  feature, 16.1).
+- Readahead: aggregations ask for the columns of the next blocks (4 per
+  thread) while the current ones are decoded (`posix_fadvise`, built; Linux only), so
+  the disk always has requests queued. On data not in memory this made full
+  scans about 2x faster. Scans read whole blocks and leave it to the system.
+  io_uring through kinetio behind the `uring` feature (16.1) may follow.
 
 ### Reverse scans
 
@@ -1612,7 +1636,7 @@ inside TalusDB.
    vectorized evaluation, reverse scans, block cache.
    Done in 6: everything in 8.4.1. Typed field columns, block index
    entries with min / max and value filters, token filters of log lines,
-   file-level id sets, filters with pruning per file and block and
+   file-level id sets (lookup pages since), filters with pruning per file and block and
    vectorized evaluation, newest-first scans with limits, and file format
    version 3 (version 2 files still open). The block cache is deferred
    (8.4.1). Raced on 10 M rows with four

@@ -174,6 +174,7 @@ db.aggregate_text(&q, &mut agg)?;
 | `timeout`, `"connection refused"`, `-debug` | the log line contains (or, with `-`, lacks) the text |
 | `status >= 500`, `env != dev`, `ok = true`, `latency < 2.5` | a field compared with a value (`=` `!=` `<` `<=` `>` `>=`) |
 | `host in (api-1, api-2)`, `status in 500..599` | one of a list, or a range with both ends included |
+| `phrase("request_id=8f3a")` | lines with these whole words; the fast way to find an id |
 | `path ^= /api/v2`, `exists(user_id)`, `missing(user_id)` | a string prefix, a field present or absent |
 | `level >= warn`, `level in (error, fatal)` | severity: `trace` `debug` `info` `warn` `error` `fatal` or 0 to 255 |
 | `source = "api-7/nginx"`, `source in (a, b)` | the row's source |

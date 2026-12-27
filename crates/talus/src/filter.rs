@@ -10,8 +10,10 @@
 
 use core::fmt;
 use core::ops;
+use std::sync::Arc;
 
 use bytehunt::Finder;
+use talus_env::Env;
 use talus_format::fields::{
     self, BlockIndex, DecodedFields, FieldCol, KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_STR, RawIter, Value,
 };
@@ -19,6 +21,7 @@ use talus_format::fuse::HashSet;
 use talus_format::textindex::{self, WordIndexReader};
 use talus_format::{Codecs, DecodedBlock};
 
+use crate::datafile::DataFile;
 use crate::error::{Error, Result};
 
 /// Deepest nesting of `and`, `or` and `not` a filter may have.
@@ -54,12 +57,32 @@ enum Node {
     And(u32, u32),
     Or(u32, u32),
     Not(u32),
-    Cmp { key: Span, op: Op, lit: Lit, hash: u64 },
-    Exists { key: Span },
-    Prefix { key: Span, prefix: Span },
-    Text { needle: Span, toks: Span },
-    Severity { lo: u8, hi: u8 },
-    Source { name: Span },
+    Cmp {
+        key: Span,
+        op: Op,
+        lit: Lit,
+        hash: u64,
+    },
+    Exists {
+        key: Span,
+    },
+    Prefix {
+        key: Span,
+        prefix: Span,
+    },
+    /// `whole`: the needle does not start or end inside a longer word.
+    Text {
+        needle: Span,
+        toks: Span,
+        whole: bool,
+    },
+    Severity {
+        lo: u8,
+        hi: u8,
+    },
+    Source {
+        name: Span,
+    },
 }
 
 /// A condition on rows. Build one with [`field`], [`text`],
@@ -127,8 +150,8 @@ impl Filter {
                 }
                 Node::Exists { key } => Node::Exists { key: s(key) },
                 Node::Prefix { key, prefix } => Node::Prefix { key: s(key), prefix: s(prefix) },
-                Node::Text { needle, toks } => {
-                    Node::Text { needle: s(needle), toks: Span { at: toks.at + hb, len: toks.len } }
+                Node::Text { needle, toks, whole } => {
+                    Node::Text { needle: s(needle), toks: Span { at: toks.at + hb, len: toks.len }, whole }
                 }
                 Node::Severity { lo, hi } => Node::Severity { lo, hi },
                 Node::Source { name } => Node::Source { name: s(name) },
@@ -177,6 +200,11 @@ impl Filter {
     /// Whether the filter has field conditions.
     pub(crate) fn has_fields(&self) -> bool {
         self.fields
+    }
+
+    /// Whether a block's index entry can say anything about the filter.
+    pub(crate) fn has_index_terms(&self) -> bool {
+        self.fields || self.text
     }
 
     /// The source every matching row must come from, if the filter
@@ -262,7 +290,8 @@ impl Filter {
             Node::Prefix { key, prefix } => {
                 write!(f, "{} ^= {:?}", txt(self.span(key)), txt(self.span(prefix)))
             }
-            Node::Text { needle, .. } => write!(f, "{:?}", txt(self.span(needle))),
+            Node::Text { needle, whole: false, .. } => write!(f, "{:?}", txt(self.span(needle))),
+            Node::Text { needle, .. } => write!(f, "phrase({:?})", txt(self.span(needle))),
             Node::Severity { lo, hi } => write!(f, "level in {lo}..={hi}"),
             Node::Source { name } => write!(f, "source = {:?}", txt(self.span(name))),
         }
@@ -385,14 +414,40 @@ impl FieldRef<'_> {
     }
 }
 
-/// Log lines containing `needle` (bytes, case-sensitive). Blocks whose
-/// token set lacks a whole word of the needle are skipped unread.
+/// Log lines containing `needle` (bytes, case-sensitive), wherever it is:
+/// `text("time")` finds `timeout`. Files and blocks that lack a word lying
+/// whole inside the needle are skipped unread, but its first and last word
+/// may be parts of longer ones and skip nothing. To find an id, use
+/// [`phrase`].
 pub fn text(needle: impl AsRef<[u8]>) -> Filter {
-    let n = needle.as_ref();
+    text_leaf(needle.as_ref(), false)
+}
+
+/// Log lines containing `needle` as whole words (bytes, case-sensitive): a
+/// letter, digit, `_` or non-ASCII byte at either end of it must not go on
+/// in the line. `phrase("request_id=8f3a")` finds `request_id=8f3a ok` but
+/// not `request_id=8f3a77`.
+///
+/// This is the way to find one id in any amount of data: every word of the
+/// needle of 3 bytes or more (8 if it starts with a digit) is looked up in
+/// the word sets of files and blocks, so only blocks that hold them all are
+/// read. For a common word `text` is faster, as it need not check what
+/// comes before and after.
+pub fn phrase(needle: impl AsRef<[u8]>) -> Filter {
+    text_leaf(needle.as_ref(), true)
+}
+
+fn text_leaf(n: &[u8], whole: bool) -> Filter {
     let mut hashes = Vec::new();
-    fields::for_each_inner_token(n, |t| hashes.push(fields::token_hash(t)));
+    let add = |t: &[u8]| hashes.push(fields::token_hash(t));
+    if whole {
+        fields::for_each_token(n, add)
+    } else {
+        fields::for_each_inner_token(n, add)
+    }
     let toks = Span { at: 0, len: hashes.len() as u32 };
-    Filter::leaf(Node::Text { needle: Span { at: 0, len: n.len() as u32 }, toks }, n.to_vec(), hashes)
+    let needle = Span { at: 0, len: n.len() as u32 };
+    Filter::leaf(Node::Text { needle, toks, whole }, n.to_vec(), hashes)
 }
 
 /// Rows with severity at least `level`.
@@ -515,6 +570,41 @@ pub(crate) struct BlockFacts<'a> {
     pub summary: Option<&'a [(u32, u8, u64)]>,
 }
 
+/// Searches log lines for the needle of a text condition.
+struct Needle {
+    bytes: Vec<u8>,
+    whole: bool,
+    finder: Finder<'static>,
+}
+
+impl Needle {
+    fn new(bytes: &[u8], whole: bool) -> Self {
+        Needle { bytes: bytes.to_vec(), whole, finder: Finder::new(bytes).into_owned() }
+    }
+
+    fn is_in(&self, line: &[u8]) -> bool {
+        if !self.whole {
+            return self.finder.find(line).is_some();
+        }
+        let mut from = 0;
+        while let Some(p) = line.get(from..).and_then(|l| self.finder.find(l)) {
+            if self.stands_alone(line, from + p) {
+                return true;
+            }
+            from += p + 1;
+        }
+        false
+    }
+
+    /// Whether the needle found at `at` is no part of a longer word.
+    fn stands_alone(&self, line: &[u8], at: usize) -> bool {
+        let word = |b: Option<&u8>| b.is_some_and(|&b| fields::is_token_byte(b));
+        let before = at.checked_sub(1).and_then(|i| line.get(i));
+        let after = line.get(at + self.bytes.len());
+        !(word(self.bytes.first()) && word(before) || word(self.bytes.last()) && word(after))
+    }
+}
+
 /// A filter's per-query state: bound key and source ids, text finders and
 /// bitmap buffers. Reuse one; binding the same filter again allocates
 /// nothing.
@@ -522,7 +612,7 @@ pub(crate) struct BlockFacts<'a> {
 pub(crate) struct Program {
     /// Per node: index into `finders` for text nodes.
     finder_of: Vec<u32>,
-    finders: Vec<(Vec<u8>, Finder<'static>)>,
+    finders: Vec<Needle>,
     /// Text nodes of the prepared filter (the first entries of `finders`).
     texts: usize,
     pool: Vec<Vec<u64>>,
@@ -556,12 +646,12 @@ impl Program {
         self.finder_of.resize(n, UNBOUND);
         let mut k = 0usize;
         for (i, node) in f.nodes.iter().enumerate() {
-            if let Node::Text { needle, .. } = *node {
+            if let Node::Text { needle, whole, .. } = *node {
                 let nb = f.span(needle);
                 match self.finders.get_mut(k) {
-                    Some((have, _)) if have.as_slice() == nb => {}
-                    Some(slot) => *slot = (nb.to_vec(), Finder::new(nb).into_owned()),
-                    None => self.finders.push((nb.to_vec(), Finder::new(nb).into_owned())),
+                    Some(have) if have.bytes == nb && have.whole == whole => {}
+                    Some(slot) => *slot = Needle::new(nb, whole),
+                    None => self.finders.push(Needle::new(nb, whole)),
                 }
                 if let Some(s) = self.finder_of.get_mut(i) {
                     *s = k as u32;
@@ -583,7 +673,8 @@ impl Program {
     /// Whether every text condition can be answered from a word index
     /// ([`talus_format::textindex::answers`]).
     pub fn texts_from_words(&self) -> bool {
-        self.texts > 0 && self.finders.iter().take(self.texts).all(|(n, _)| textindex::answers(n))
+        self.texts > 0
+            && self.finders.iter().take(self.texts).all(|n| !n.whole && textindex::answers(&n.bytes))
     }
 
     /// Finds, for each text condition, the rows of a block with `rows` rows
@@ -594,15 +685,8 @@ impl Program {
     pub fn texts_indexed(&mut self, id: u8, col: &[u8], rows: usize, codecs: &mut Codecs) -> Result<()> {
         let Program { finders, texts, text_hits, words, .. } = self;
         let outs = text_hits.get_mut(..*texts).ok_or(Error::Corrupt("text conditions"))?;
-        let f: &[(Vec<u8>, Finder<'static>)] = finders;
-        words.rows_containing(
-            id,
-            col,
-            rows,
-            codecs,
-            |k, w| f.get(k).is_some_and(|(_, fd)| fd.find(w).is_some()),
-            outs,
-        )?;
+        let f: &[Needle] = finders;
+        words.rows_containing(id, col, rows, codecs, |k, w| f.get(k).is_some_and(|n| n.is_in(w)), outs)?;
         Ok(())
     }
 
@@ -625,10 +709,17 @@ impl Program {
         let Program { finders, texts, text_hits, unsure, any_unsure, .. } = self;
         any_unsure.clear();
         any_unsure.resize(cand.len(), 0);
-        for ((needle, _), (hits, uns)) in
+        for (needle, (hits, uns)) in
             finders.iter().zip(text_hits.iter_mut().zip(unsure.iter_mut())).take(*texts)
         {
-            block.text_rows(needle, cand, hits, uns)?;
+            block.text_rows(&needle.bytes, cand, hits, uns)?;
+            if needle.whole {
+                // The template has the needle, but what is around it may
+                // be a variable: look at the lines.
+                for (h, u) in hits.iter_mut().zip(uns.iter_mut()) {
+                    *u |= core::mem::take(h);
+                }
+            }
             for (a, u) in any_unsure.iter_mut().zip(uns.iter()) {
                 *a |= u;
             }
@@ -639,7 +730,7 @@ impl Program {
         let au: &[u64] = any_unsure;
         block.decode_bodies_where(buf, |i| au.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1), codecs)?;
         let Some((body, offs)) = block.body_buffer() else { return Err(Error::Corrupt("bodies")) };
-        for ((_, fd), (hits, uns)) in finders.iter().zip(text_hits.iter_mut().zip(unsure.iter())).take(*texts)
+        for (needle, (hits, uns)) in finders.iter().zip(text_hits.iter_mut().zip(unsure.iter())).take(*texts)
         {
             for (w, &word) in uns.iter().enumerate() {
                 let mut bits = word;
@@ -649,7 +740,7 @@ impl Program {
                     let r = w * 64 + j;
                     let a = offs.get(r).copied().unwrap_or(0) as usize;
                     let b = offs.get(r + 1).copied().unwrap_or(0) as usize;
-                    if fd.find(body.get(a..b).unwrap_or_default()).is_some()
+                    if needle.is_in(body.get(a..b).unwrap_or_default())
                         && let Some(h) = hits.get_mut(w)
                     {
                         *h |= 1 << j;
@@ -691,10 +782,11 @@ impl Program {
     }
 
     /// Whether `f` can match rows of a file at all: fields and sources the
-    /// file lacks, and the file's id sets (`sets(key)`) for string
-    /// equality.
-    pub fn file_may_match<'s>(f: &Filter, bound: &[u32], sets: &impl Fn(u32) -> Option<HashSet<'s>>) -> bool {
-        Bound(bound).file_node(f, f.root, sets, 0) != Tri::None
+    /// file lacks, and values and words it lacks: `has(key, hash)` says
+    /// whether the file may hold a string value of field `key`, or (key
+    /// `None`) a word in its log lines.
+    pub fn file_may_match(f: &Filter, bound: &[u32], has: &mut impl FnMut(Option<u32>, u64) -> bool) -> bool {
+        Bound(bound).file_node(f, f.root, has, 0) != Tri::None
     }
 }
 
@@ -813,50 +905,100 @@ impl Bound<'_> {
         }
     }
 
-    fn file_node<'s>(
+    fn file_node(
         &self,
         f: &Filter,
         i: u32,
-        sets: &impl Fn(u32) -> Option<HashSet<'s>>,
+        has: &mut impl FnMut(Option<u32>, u64) -> bool,
         depth: usize,
     ) -> Tri {
         if depth > MAX_DEPTH {
             return Tri::Some;
         }
-        match f.node(i) {
+        let may = match f.node(i) {
             Node::And(x, y) => {
-                if self.file_node(f, x, sets, depth + 1) == Tri::None
-                    || self.file_node(f, y, sets, depth + 1) == Tri::None
-                {
-                    Tri::None
-                } else {
-                    Tri::Some
-                }
+                self.file_node(f, x, has, depth + 1) != Tri::None
+                    && self.file_node(f, y, has, depth + 1) != Tri::None
             }
             Node::Or(x, y) => {
-                if self.file_node(f, x, sets, depth + 1) == Tri::None
-                    && self.file_node(f, y, sets, depth + 1) == Tri::None
-                {
-                    Tri::None
-                } else {
-                    Tri::Some
-                }
+                self.file_node(f, x, has, depth + 1) != Tri::None
+                    || self.file_node(f, y, has, depth + 1) != Tri::None
             }
             Node::Cmp { op: Op::Eq, lit: Lit::Str(_), hash, .. } => {
                 let id = self.id(i);
-                if id == UNBOUND {
-                    return Tri::None;
-                }
-                match sets(id) {
-                    Some(set) if !set.contains(hash) => Tri::None,
-                    _ => Tri::Some,
-                }
+                id != UNBOUND && has(Some(id), hash)
             }
             Node::Cmp { .. } | Node::Exists { .. } | Node::Prefix { .. } | Node::Source { .. } => {
-                if self.id(i) == UNBOUND { Tri::None } else { Tri::Some }
+                self.id(i) != UNBOUND
             }
-            _ => Tri::Some,
+            Node::Text { toks, .. } => {
+                let hs = f.hashes.get(toks.at as usize..(toks.at + toks.len) as usize).unwrap_or_default();
+                hs.iter().all(|&h| has(None, h))
+            }
+            _ => true,
+        };
+        if may { Tri::Some } else { Tri::None }
+    }
+}
+
+/// Files checked by one thread at a time.
+const CHECK_FILES: usize = 16;
+
+/// Which of a query's files can hold matching rows, and the filter's ids in
+/// each. Checking a file may read a page of it, so files are checked on
+/// every core.
+#[derive(Debug, Default)]
+pub(crate) struct FileChecks {
+    groups: Vec<CheckGroup>,
+    /// Ids per file: one per filter node.
+    stride: usize,
+}
+
+#[derive(Debug, Default)]
+struct CheckGroup {
+    first: usize,
+    may: Vec<bool>,
+    bounds: Vec<u32>,
+    bound: Vec<u32>,
+    page: Vec<u8>,
+}
+
+impl FileChecks {
+    pub fn run<E: Env>(&mut self, files: &[Arc<DataFile<E>>], f: &Filter) {
+        self.stride = f.nodes.len();
+        let n = files.len().div_ceil(CHECK_FILES);
+        if self.groups.len() < n {
+            self.groups.resize_with(n, CheckGroup::default);
         }
+        let groups = self.groups.get_mut(..n).unwrap_or_default();
+        for (i, g) in groups.iter_mut().enumerate() {
+            g.first = i * CHECK_FILES;
+        }
+        let check = |g: &mut CheckGroup| {
+            g.may.clear();
+            g.bounds.clear();
+            for file in files.iter().skip(g.first).take(CHECK_FILES) {
+                Program::bind(f, &**file, &mut g.bound);
+                g.bounds.extend_from_slice(&g.bound);
+                let page = &mut g.page;
+                g.may.push(Program::file_may_match(f, &g.bound, &mut |key, h| file.may_hold(key, h, page)));
+            }
+        };
+        match groups {
+            [g] => check(g),
+            _ => looma::for_each_mut(groups, check),
+        }
+    }
+
+    /// Whether file `i` may hold matching rows.
+    pub fn may_match(&self, i: usize) -> bool {
+        self.groups.get(i / CHECK_FILES).and_then(|g| g.may.get(i % CHECK_FILES)).copied().unwrap_or(true)
+    }
+
+    /// The filter's ids bound to file `i` (see [`Program::bind`]).
+    pub fn bound(&self, i: usize) -> &[u32] {
+        let at = i % CHECK_FILES * self.stride;
+        self.groups.get(i / CHECK_FILES).and_then(|g| g.bounds.get(at..at + self.stride)).unwrap_or_default()
     }
 }
 
@@ -906,7 +1048,7 @@ impl Program {
             Node::Source { name } => r.source == f.span(name),
             Node::Text { .. } => {
                 let k = self.finder_of.get(i as usize).copied().unwrap_or(UNBOUND);
-                self.finders.get(k as usize).is_some_and(|(_, fd)| fd.find(r.body).is_some())
+                self.finders.get(k as usize).is_some_and(|n| n.is_in(r.body))
             }
             Node::Exists { key } => {
                 let key = f.span(key);
@@ -993,7 +1135,7 @@ pub(crate) struct BlockRows<'a> {
 struct Eval<'a, 'b> {
     f: &'a Filter,
     rows: &'a BlockRows<'b>,
-    finders: &'a [(Vec<u8>, Finder<'static>)],
+    finders: &'a [Needle],
     finder_of: &'a [u32],
     bound: &'a [u32],
     dict_hits: &'a mut Vec<u64>,
@@ -1188,12 +1330,11 @@ impl Eval<'_, '_> {
                     }
                     return Ok(());
                 }
-                let (Some((needle, fd)), Some((buf, offs))) =
-                    (self.finders.get(k as usize), self.rows.bodies)
+                let (Some(needle), Some((buf, offs))) = (self.finders.get(k as usize), self.rows.bodies)
                 else {
                     return Ok(());
                 };
-                text_mask(out, cand, fd, needle.len(), buf, offs, n);
+                text_mask(out, cand, needle, buf, offs, n);
                 Ok(())
             }
         }
@@ -1256,16 +1397,9 @@ fn str_mask(out: &mut [u64], c: &FieldCol, hits: &mut Vec<u64>, pred: impl Fn(&[
 }
 
 /// Rows (among `cand`) whose body contains the needle.
-fn text_mask(
-    out: &mut [u64],
-    cand: Option<&[u64]>,
-    fd: &Finder<'_>,
-    nlen: usize,
-    buf: &[u8],
-    offs: &[u64],
-    n: usize,
-) {
+fn text_mask(out: &mut [u64], cand: Option<&[u64]>, needle: &Needle, buf: &[u8], offs: &[u64], n: usize) {
     let cand_word = |w: usize| cand.map_or(u64::MAX, |c| c.get(w).copied().unwrap_or(0));
+    let nlen = needle.bytes.len();
     if nlen == 0 {
         // The empty needle is in every line.
         for (w, o) in out.iter_mut().enumerate() {
@@ -1291,7 +1425,7 @@ fn text_mask(
                 let j = b.trailing_zeros() as usize;
                 b &= b - 1;
                 let r = w * 64 + j;
-                if r < n && fd.find(body(r)).is_some() {
+                if r < n && needle.is_in(body(r)) {
                     *o |= 1 << j;
                 }
             }
@@ -1303,7 +1437,7 @@ fn text_mask(
     let hay = buf.get(..end).unwrap_or_default();
     let mut at = 0usize;
     let mut r = 0usize;
-    while let Some(p) = hay.get(at..).and_then(|h| fd.find(h)).map(|p| p + at) {
+    while let Some(p) = hay.get(at..).and_then(|h| needle.finder.find(h)).map(|p| p + at) {
         // The row holding byte p: the last row starting at or before it.
         // Matches come in order, so walk on from the last one.
         while offs.get(r + 1).is_some_and(|&o| o as usize <= p) {
@@ -1314,6 +1448,13 @@ fn text_mask(
             // The match runs into the next line: look again one byte on.
             at = p + 1;
             continue;
+        }
+        if needle.whole {
+            let start = offs.get(r).copied().unwrap_or(0) as usize;
+            if !needle.stands_alone(hay.get(start..row_end).unwrap_or_default(), p - start) {
+                at = p + 1;
+                continue;
+            }
         }
         if let Some(o) = out.get_mut(r / 64) {
             *o |= 1 << (r % 64);

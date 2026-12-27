@@ -249,8 +249,10 @@ pub fn raw_get<'a>(raw: &'a [u8], key: &[u8]) -> Option<Value<'a>> {
 // ---------------------------------------------------------------------------
 // Tokens
 
+/// Whether `b` is part of a token of a log line: a letter, digit, `_` or
+/// non-ASCII byte.
 #[inline]
-fn is_token_byte(b: u8) -> bool {
+pub fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
@@ -361,6 +363,7 @@ pub struct FieldsBuilder {
     scratch: Vec<u64>,
     ids: Vec<u32>,
     last_ids: Vec<(u32, u64)>,
+    last_tokens: Vec<u64>,
     bytes: u64,
 }
 
@@ -482,9 +485,11 @@ impl FieldsBuilder {
         index: &mut Vec<u8>,
     ) -> Result<()> {
         self.last_ids.clear();
+        self.last_tokens.clear();
         match &mut self.tokens {
             Some(t) if !t.is_empty() => {
                 index.push(1);
+                self.last_tokens.extend_from_slice(t.distinct());
                 t.finish(index)?;
             }
             _ => index.push(0),
@@ -632,6 +637,7 @@ impl FieldsBuilder {
         self.bytes = 0;
         self.values.clear();
         self.last_ids.clear();
+        self.last_tokens.clear();
         if let Some(t) = &mut self.tokens {
             t.clear();
         }
@@ -641,6 +647,12 @@ impl FieldsBuilder {
     /// distinct per key.
     pub fn ids(&self) -> &[(u32, u64)] {
         &self.last_ids
+    }
+
+    /// Distinct token hashes of the last finished block's log lines; empty
+    /// if it has no token set.
+    pub fn token_hashes(&self) -> &[u64] {
+        &self.last_tokens
     }
 }
 

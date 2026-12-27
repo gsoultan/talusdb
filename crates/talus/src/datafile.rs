@@ -13,7 +13,7 @@ use talus_format::block::{COL_FIELDS, COL_SEVERITY, COL_SOURCE, COL_TS, COL_WORD
 use talus_format::colmap::{self, ColRange, ColumnMap};
 use talus_format::fields::{BlockIndex, RawIter};
 use talus_format::file::{self, FOOTER_LEN};
-use talus_format::fuse::HashSet;
+use talus_format::lookup::{self, Lookup};
 use talus_format::{BlockBuilder, Codec, Codecs, FileMeta, FileReader, FileTables, FileWriter, IndexEntry};
 
 use crate::arena::{Arena, SourceDict};
@@ -105,10 +105,13 @@ pub(crate) struct DataFile<E: Env> {
     sources: Names,
     pub fields: Names,
     /// Fields section: its file offset, where each block's entry starts in
-    /// it (`blocks + 1` values), and the id sets.
+    /// it (`blocks + 1` values), and the id sets of files from before
+    /// lookup sections.
     field_start: u64,
     field_offs: Vec<u32>,
     ids: Vec<u8>,
+    /// Where the file's sets of id values and words are.
+    lookup: Option<Lookup>,
     /// Block summaries section (without its checksum) and each block's
     /// start in it, if the file has one.
     summaries: Vec<u8>,
@@ -138,6 +141,32 @@ struct Damage {
 
 /// Wanted column ranges closer than this are fetched in one read.
 const COLUMN_GAP: u32 = 8 << 10;
+
+/// The run of wanted columns with small gaps that starts at `got[k]`: its
+/// first column, where it ends in the block, and the index after it.
+fn column_run(got: &[(ColRange, usize)], k: usize) -> Option<(ColRange, u32, usize)> {
+    let &(first, _) = got.get(k)?;
+    let mut end = first.off + first.len;
+    let mut j = k + 1;
+    while let Some(&(r, _)) = got.get(j) {
+        if r.off.saturating_sub(end) > COLUMN_GAP {
+            break;
+        }
+        end = r.off + r.len;
+        j += 1;
+    }
+    Some((first, end, j))
+}
+
+/// Whether a query that reads `cols`, and the fields `keep` accepts, reads
+/// column `r`.
+fn wanted(r: &ColRange, cols: Columns, keep: Option<&impl Fn(u32) -> bool>) -> bool {
+    match r.col {
+        COL_FIELDS => keep.is_some_and(|keep| keep(r.key)),
+        c if is_word_index(c) => cols.has(COL_WORDS),
+        c => cols.has(c),
+    }
+}
 
 impl<E: Env> Drop for DataFile<E> {
     fn drop(&mut self) {
@@ -201,6 +230,7 @@ impl<E: Env> DataFile<E> {
             field_offs.extend(chunks.iter().map(|c| u32::from_le_bytes(*c)));
             ids.extend_from_slice(sec.ids());
         }
+        let mut lookup = None;
         let colmap = match meta.colmap {
             false => None,
             true => {
@@ -211,7 +241,19 @@ impl<E: Env> DataFile<E> {
                 let at = end.checked_sub(len).ok_or(Error::Corrupt("column map"))?;
                 let mut sec = vec![0u8; usize::try_from(len).map_err(|_| Error::Corrupt("column map"))?];
                 file.read_exact_at(&mut sec, at)?;
-                Some(r.open_column_map(&sec)?)
+                let map = r.open_column_map(&sec)?;
+                if meta.lookup {
+                    let bad = Error::Corrupt("lookup section");
+                    file.read_exact_at(&mut trailer, at.checked_sub(8).ok_or(bad)?)?;
+                    let len = lookup::directory_len(trailer);
+                    sec.clear();
+                    sec.resize(usize::try_from(len.min(at)).map_err(|_| bad)?, 0);
+                    file.read_exact_at(&mut sec, at.checked_sub(len).ok_or(bad)?)?;
+                    let l = Lookup::parse(&sec, at)?;
+                    r.check_lookup(&l)?;
+                    lookup = Some(l);
+                }
+                Some(map)
             }
         };
         let (mut summaries, mut summary_at) = (Vec::new(), Vec::new());
@@ -252,6 +294,7 @@ impl<E: Env> DataFile<E> {
             field_start,
             field_offs,
             ids,
+            lookup,
             summaries,
             summary_at,
             colmap,
@@ -402,15 +445,32 @@ impl<E: Env> DataFile<E> {
         Ok(true)
     }
 
-    /// Set of every value of id field `key` in the file, if stored.
-    pub fn id_set(&self, key: u32) -> Option<HashSet<'_>> {
-        let mut found = None;
-        let _ = file::for_each_id(&self.ids, |k, set| {
-            if k == key {
-                found = Some(set);
-            }
-        });
-        found
+    /// Asks the system to fetch block `i`'s index entry, without waiting.
+    pub fn will_read_index(&self, i: usize) {
+        if let (Some(&a), Some(&b), Ok(f)) = (self.field_offs.get(i), self.field_offs.get(i + 1), self.file())
+        {
+            f.will_read(self.field_start + u64::from(a), u64::from(b.saturating_sub(a)));
+        }
+    }
+
+    /// Whether the file may hold a string value with hash `h` in field
+    /// `key`, or (key `None`) a word with that hash in its log lines. False
+    /// only if it does not. Reads one page of the file, into `page`.
+    pub fn may_hold(&self, key: Option<u32>, h: u64, page: &mut Vec<u8>) -> bool {
+        let set = key.map_or(lookup::TOKENS, lookup::field_set);
+        if let Some((at, len)) = self.lookup.as_ref().and_then(|l| l.page(set, h)) {
+            page.clear();
+            page.resize(len, 0);
+            // A page that cannot be read rules nothing out: the blocks are
+            // then checked one by one.
+            let read = self.file().and_then(|f| Ok(f.read_exact_at(page, at)?));
+            return read.is_err() || lookup::page_has(page, h).unwrap_or(true);
+        }
+        let mut may = true;
+        if let Some(key) = key {
+            let _ = file::for_each_id(&self.ids, |k, set| may &= k != key || set.contains(h));
+        }
+        may
     }
 
     /// Reads the columns of block `i` that `want` accepts into `buf`
@@ -437,18 +497,7 @@ impl<E: Env> DataFile<E> {
             }
         })?;
         let mut k = 0;
-        while k < got.len() {
-            // A run of wanted columns with small gaps: one read.
-            let Some(&(first, _)) = got.get(k) else { break };
-            let mut end = first.off + first.len;
-            let mut j = k + 1;
-            while let Some(&(r, _)) = got.get(j) {
-                if r.off.saturating_sub(end) > COLUMN_GAP {
-                    break;
-                }
-                end = r.off + r.len;
-                j += 1;
-            }
+        while let Some((first, end, j)) = column_run(got, k) {
             let at = used;
             used += (end - first.off) as usize;
             if buf.len() < used {
@@ -463,6 +512,32 @@ impl<E: Env> DataFile<E> {
             k = j;
         }
         Ok(true)
+    }
+
+    /// Asks the system to fetch what [`DataFile::load_block`] will read for
+    /// the same arguments, without waiting for it.
+    pub fn will_load(
+        &self,
+        i: usize,
+        cols: Columns,
+        keep: Option<impl Fn(u32) -> bool>,
+        whole: bool,
+        got: &mut Vec<(ColRange, usize)>,
+    ) {
+        let (Some(e), Ok(f)) = (self.entries.get(i), self.file()) else { return };
+        got.clear();
+        let map = self.colmap.as_ref().filter(|_| !whole).and_then(|m| m.entry(i).ok());
+        let Some(map) = map else { return f.will_read(e.offset, u64::from(e.len)) };
+        let _ = colmap::for_each_range(map, |r| {
+            if wanted(&r, cols, keep.as_ref()) {
+                got.push((r, 0));
+            }
+        });
+        let mut k = 0;
+        while let Some((first, end, j)) = column_run(got, k) {
+            f.will_read(e.offset + u64::from(first.off), u64::from(end - first.off));
+            k = j;
+        }
     }
 
     /// Whether the column map says block `i` has a word index (false
@@ -492,17 +567,8 @@ impl<E: Env> DataFile<E> {
         block: &mut DecodedBlock,
         codecs: &mut Codecs,
     ) -> Result<bool> {
-        let partial = !whole
-            && self.read_columns(
-                i,
-                |r| match r.col {
-                    COL_FIELDS => fields && keep(r.key),
-                    c if is_word_index(c) => cols.has(COL_WORDS),
-                    c => cols.has(c),
-                },
-                buf,
-                got,
-            )?;
+        let partial =
+            !whole && self.read_columns(i, |r| wanted(r, cols, fields.then_some(&keep)), buf, got)?;
         if partial {
             let meta = self.block_meta(i).ok_or(Error::Corrupt("block number"))?;
             let b: &[u8] = buf;

@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use proptest::prelude::*;
 use talus::{
     Aggregate, Filter, GroupBy, Options, ParseError, Query, SimEnv, Talus, TextQuery, WriteBatch, field,
-    parse_query, parse_query_at, severity_at_least, severity_at_most, severity_is, source_in, source_is,
-    text,
+    parse_query, parse_query_at, phrase, severity_at_least, severity_at_most, severity_is, source_in,
+    source_is, text,
 };
 
 const MIN: u64 = 60_000_000_000;
@@ -52,6 +52,12 @@ fn terms_compile_to_builder_filters() {
         ("path ^= /api/v2", field("path").starts_with("/api/v2")),
         ("exists(user_id)", field("user_id").exists()),
         ("missing(user_id)", field("user_id").missing()),
+        (r#"phrase("request_id=8f3a")"#, phrase("request_id=8f3a")),
+        ("not phrase(timeout)", !phrase("timeout")),
+        ("-phrase(timeout)", !phrase("timeout")),
+        ("-exists(user_id)", !field("user_id").exists()),
+        // Only a word before `(` is the term.
+        ("phrase", text("phrase")),
         (r#"exists("level")"#, field("level").exists()),
         (r#""level" = 3"#, field("level").eq(3)),
         ("level >= warn", severity_at_least(4)),
