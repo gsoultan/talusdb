@@ -16,7 +16,7 @@ use talus_format::fields::{
 };
 use talus_format::{Codecs, DecodedBlock};
 
-use crate::arena::Arena;
+use crate::arena::{CHUNK_ROWS, Chunk, Copies};
 use crate::datafile::{DataFile, IndexWindow, Names};
 use crate::db::{Talus, lock};
 use crate::error::{Error, Result};
@@ -222,21 +222,75 @@ pub struct ScanStats {
     pub blocks: u64,
     /// Blocks in range skipped from their index entries without reading.
     pub blocks_skipped: u64,
-    /// In-memory rows that matched.
+    /// Rows passed to the callback that were still in memory.
     pub memory_rows: u64,
     /// Damaged blocks left out ([`crate::Options::skip_damaged`]): if this
     /// is not 0, matching rows may be missing.
     pub damaged_blocks: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct MemRef {
-    ts: u64,
-    severity: u8,
-    src: (usize, usize),
-    body: (usize, usize),
-    fields: (usize, usize),
+/// The rows a scan takes from one in-memory chunk.
+#[derive(Debug)]
+struct MemCursor {
+    /// Index of the chunk.
+    chunk: usize,
+    /// Sort key: no row comes before it in the scan's order.
+    bound: u64,
+    /// Selected rows, in the scan's order; filled when `loaded`.
+    rows: Vec<u32>,
+    at: usize,
+    loaded: bool,
 }
+
+impl MemCursor {
+    /// Selects the chunk's rows.
+    fn load(&mut self, c: &Chunk, q: &Query<'_>, prog: &Program) {
+        self.loaded = true;
+        let named = q.source.or_else(|| q.filter.and_then(Filter::required_source));
+        let source = match named {
+            Some(name) => match c.dict().find(name) {
+                Some(id) => Some(id),
+                None => return,
+            },
+            None => None,
+        };
+        for (i, &ts) in c.timestamps().iter().enumerate() {
+            if ts < q.start || ts >= q.end {
+                continue;
+            }
+            if source.is_some() || q.filter.is_some() {
+                let Some(r) = c.row(i) else { continue };
+                if source.is_some_and(|id| id != r.source) {
+                    continue;
+                }
+                if let Some(f) = q.filter {
+                    let source = c.dict().get(r.source).unwrap_or_default();
+                    let row = MemRow { severity: r.severity, source, body: r.body, fields: r.fields };
+                    if !prog.eval_row(f, &row) {
+                        continue;
+                    }
+                }
+            }
+            self.rows.push(i as u32);
+        }
+        if !c.is_sorted() {
+            let ts = c.timestamps();
+            self.rows.sort_unstable_by_key(|&i| (ts.get(i as usize).copied().unwrap_or(0), i));
+        }
+        if q.newest_first {
+            self.rows.reverse();
+        }
+    }
+
+    /// The current row and its timestamp.
+    fn row(&self, c: &Chunk) -> Option<(usize, u64)> {
+        let i = *self.rows.get(self.at)? as usize;
+        Some((i, *c.timestamps().get(i)?))
+    }
+}
+
+/// Most in-memory chunks filtered at once.
+const MEM_BATCH: usize = 64;
 
 /// One loaded block: its bytes, decoded columns and selected rows.
 #[derive(Debug, Default)]
@@ -328,8 +382,10 @@ pub struct Scanner<E: Env> {
     files: Vec<Arc<DataFile<E>>>,
     cursors: Vec<FileCursor>,
     live: usize,
-    mem: Vec<MemRef>,
-    mem_bytes: Vec<u8>,
+    /// In-memory chunks in the range, and a cursor for each.
+    chunks: Vec<Arc<Chunk>>,
+    copies: Copies,
+    mem: Vec<MemCursor>,
     heap: BinaryHeap<Reverse<(u64, usize)>>,
     codecs: Codecs,
     prog: Program,
@@ -351,8 +407,9 @@ impl<E: Env> Default for Scanner<E> {
             files: Vec::new(),
             cursors: Vec::new(),
             live: 0,
+            chunks: Vec::new(),
+            copies: Copies::default(),
             mem: Vec::new(),
-            mem_bytes: Vec::new(),
             heap: BinaryHeap::new(),
             codecs: Codecs::new(),
             prog: Program::default(),
@@ -424,48 +481,13 @@ impl<E: Env> Scanner<E> {
         Self::default()
     }
 
-    /// Copies the in-memory rows in the range (and of the source) out of a
-    /// buffer, under the shard lock; filters run later, without it.
-    fn copy_arena(&mut self, a: &Arena, q: &Query<'_>) {
-        let (lo, hi) = a.time_range();
-        if a.is_empty() || hi < q.start || lo >= q.end {
-            return;
-        }
-        let want = match q.source {
-            Some(name) => match a.dict().find(name) {
-                Some(id) => Some(id),
-                None => return,
-            },
-            None => None,
-        };
-        for (i, &ts) in a.timestamps().iter().enumerate() {
-            if ts < q.start || ts >= q.end {
-                continue;
-            }
-            let Some(r) = a.row(i) else { continue };
-            if want.is_some_and(|id| id != r.source) {
-                continue;
-            }
-            let name = a.dict().get(r.source).unwrap_or_default();
-            let s0 = self.mem_bytes.len();
-            self.mem_bytes.extend_from_slice(name);
-            let b0 = self.mem_bytes.len();
-            self.mem_bytes.extend_from_slice(r.body);
-            let f0 = self.mem_bytes.len();
-            self.mem_bytes.extend_from_slice(r.fields);
-            self.mem.push(MemRef {
-                ts,
-                severity: r.severity,
-                src: (s0, name.len()),
-                body: (b0, r.body.len()),
-                fields: (f0, r.fields.len()),
-            });
-        }
+    /// Lets go of files and in-memory rows, so an idle scanner keeps neither
+    /// deleted files on disk nor memory that writers could reuse.
+    fn release(&mut self) {
+        self.files.clear();
+        self.chunks.clear();
+        self.copies.reset();
     }
-}
-
-fn span(bytes: &[u8], (at, len): (usize, usize)) -> &[u8] {
-    bytes.get(at..at + len).unwrap_or_default()
 }
 
 /// Buffers shared by the cursors of one scan.
@@ -845,12 +867,22 @@ impl<E: Env> Talus<E> {
         &self,
         q: &Query<'_>,
         s: &mut Scanner<E>,
+        f: impl FnMut(Row<'_>) -> bool,
+    ) -> Result<ScanStats> {
+        // Also if the last scan ended in a panic of its callback.
+        s.release();
+        let res = self.scan_rows(q, s, f);
+        s.release();
+        res
+    }
+
+    fn scan_rows(
+        &self,
+        q: &Query<'_>,
+        s: &mut Scanner<E>,
         mut f: impl FnMut(Row<'_>) -> bool,
     ) -> Result<ScanStats> {
         let mut st = ScanStats::default();
-        s.files.clear();
-        s.mem.clear();
-        s.mem_bytes.clear();
         s.live = 0;
         if q.start >= q.end || q.limit == 0 {
             return Ok(st);
@@ -868,16 +900,16 @@ impl<E: Env> Talus<E> {
         }
         for shard in &self.inner.shards {
             let g = lock(&shard.state);
-            s.copy_arena(&g.active, q);
-            for a in &g.pending {
-                s.copy_arena(a, q);
+            for a in [&g.active].into_iter().chain(&g.pending) {
+                a.snapshot(q.start, q.end, &mut s.chunks, &mut s.copies);
             }
         }
         drop(files);
         st.files = s.files.len() as u64;
 
-        let Scanner { files, cursors, live, mem, mem_bytes, heap, codecs, prog, index, summary, tmp, pool } =
-            s;
+        let Scanner {
+            files, cursors, live, chunks, mem, heap, codecs, prog, index, summary, tmp, pool, ..
+        } = s;
         // Blocks load on the thread pool (see `Pool`).
         let threads = looma::current_num_threads();
         pool.per_cursor = threads;
@@ -892,20 +924,6 @@ impl<E: Env> Talus<E> {
                 slot.prog.prepare(flt)?;
             }
         }
-        if let Some(flt) = q.filter {
-            let bytes: &[u8] = mem_bytes;
-            mem.retain(|r| {
-                let row = MemRow {
-                    severity: r.severity,
-                    source: span(bytes, r.src),
-                    body: span(bytes, r.body),
-                    fields: span(bytes, r.fields),
-                };
-                prog.eval_row(flt, &row)
-            });
-        }
-        st.memory_rows = mem.len() as u64;
-        mem.sort_unstable_by_key(|r| r.ts);
         let rev = q.newest_first;
         let key = |ts: u64| if rev { !ts } else { ts };
 
@@ -990,12 +1008,29 @@ impl<E: Env> Talus<E> {
             heap.push(Reverse((key(bound), *live)));
             *live += 1;
         }
-        const MEM: usize = usize::MAX;
-        let mut mem_left = mem.len();
-        let mem_at = |left: usize| if rev { left.checked_sub(1) } else { mem.len().checked_sub(left) };
-        if let Some(r) = mem_at(mem_left).and_then(|i| mem.get(i)) {
-            heap.push(Reverse((key(r.ts), MEM)));
+        // In-memory chunks are cursors too, in the order the merge reaches
+        // them; `MEM | i` in the heap is cursor `i`.
+        const MEM: usize = !(usize::MAX >> 1);
+        let mem_live = chunks.len();
+        while mem.len() < mem_live {
+            mem.push(MemCursor {
+                chunk: 0,
+                bound: 0,
+                rows: Vec::with_capacity(CHUNK_ROWS),
+                at: 0,
+                loaded: false,
+            });
         }
+        let mem = mem.get_mut(..mem_live).unwrap_or_default();
+        for (i, (m, c)) in mem.iter_mut().zip(chunks.iter()).enumerate() {
+            let (lo, hi) = c.time_range();
+            let first = if rev { hi.min(q.end.saturating_sub(1)) } else { lo.max(q.start) };
+            (m.chunk, m.bound, m.at, m.loaded) = (i, key(first), 0, false);
+            m.rows.clear();
+        }
+        mem.sort_unstable_by_key(|m| (m.bound, m.chunk));
+        heap.extend(mem.iter().enumerate().map(|(i, m)| Reverse((m.bound, MEM | i))));
+        let mut mem_batch = 1;
 
         let mut emitted = 0u64;
         while let Some(Reverse((_, c))) = heap.pop() {
@@ -1007,24 +1042,55 @@ impl<E: Env> Talus<E> {
                 }
                 continue;
             }
+            if c & MEM != 0
+                && let Some(m) = mem.get(c ^ MEM)
+                && !m.loaded
+            {
+                // Everything before this one is loaded. Load a few more
+                // each time: a query with a small limit filters few rows.
+                let i = c ^ MEM;
+                let next = mem.get_mut(i..mem_live.min(i + mem_batch)).unwrap_or_default();
+                let prog = &*sh.prog;
+                let load = |m: &mut MemCursor| {
+                    if let Some(k) = chunks.get(m.chunk)
+                        && !m.loaded
+                    {
+                        m.load(k, q, prog);
+                    }
+                };
+                match next {
+                    [m] => load(m),
+                    _ => looma::for_each_mut(next, load),
+                }
+                mem_batch = (mem_batch * 2).min(MEM_BATCH);
+                if let Some(m) = mem.get(i)
+                    && let Some((_, ts)) = chunks.get(m.chunk).and_then(|k| m.row(k))
+                {
+                    heap.push(Reverse((key(ts), c)));
+                }
+                continue;
+            }
             // Emit from cursor `c` while it stays first.
             loop {
-                let next = if c == MEM {
-                    let Some(r) = mem_at(mem_left).and_then(|i| mem.get(i)) else { break };
+                let next = if c & MEM != 0 {
+                    let Some(m) = mem.get_mut(c ^ MEM) else { break };
+                    let Some(k) = chunks.get(m.chunk) else { break };
+                    let Some(r) = m.row(k).and_then(|(i, _)| k.row(i)) else { break };
                     let row = Row {
                         ts: r.ts,
-                        source: span(mem_bytes, r.src),
+                        source: k.dict().get(r.source).unwrap_or_default(),
                         severity: r.severity,
-                        body: span(mem_bytes, r.body),
-                        fields: Fields(FieldsInner::Raw(span(mem_bytes, r.fields))),
+                        body: r.body,
+                        fields: Fields(FieldsInner::Raw(r.fields)),
                     };
                     sh.st.rows += 1;
+                    sh.st.memory_rows += 1;
                     emitted += 1;
                     if !f(row) || emitted >= q.limit {
                         return Ok(st);
                     }
-                    mem_left -= 1;
-                    mem_at(mem_left).and_then(|i| mem.get(i)).map(|r| r.ts)
+                    m.at += 1;
+                    m.row(k).map(|(_, ts)| ts)
                 } else {
                     let Some(cur) = cursors.get_mut(c) else { break };
                     let Some(file) = files.get(cur.file) else { break };

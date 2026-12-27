@@ -82,7 +82,7 @@ pub struct Options {
     /// compacted files: every word of 3 letters or more and the rows it is
     /// in. A search for letters only (`text("timeout")`) then reads the
     /// index instead of decompressing the lines, and finds the same rows.
-    /// About 2.4 bytes a row (9%) on the race data. Default true.
+    /// About 1 byte a row (4%) on generated logs. Default true.
     pub word_index: bool,
     /// Also store token sets (and word indexes) in the small files flushes
     /// write. Costs flusher CPU on the write path; recent data is small, so
@@ -307,6 +307,8 @@ pub(crate) struct Inner<E: Env> {
     pub swap_lock: Mutex<()>,
     /// Retention thread wake-up and stop flag.
     retention: (Mutex<bool>, Condvar),
+    /// Log thread: (stop, work pending) and its wake-up.
+    log: (Mutex<(bool, bool)>, Condvar),
     /// Compaction thread: (stop, work pending) and its wake-up.
     compaction: (Mutex<(bool, bool)>, Condvar),
     compactions: AtomicU64,
@@ -522,6 +524,7 @@ impl<E: Env + Clone> Talus<E> {
             removed: AtomicU64::new(0),
             swap_lock: Mutex::new(()),
             retention: (Mutex::new(false), Condvar::new()),
+            log: (Mutex::new((false, false)), Condvar::new()),
             compaction: (Mutex::new((false, true)), Condvar::new()),
             compactions: AtomicU64::new(0),
             compaction_error: Mutex::new(None),
@@ -563,6 +566,12 @@ impl<E: Env + Clone> Talus<E> {
                 .map_err(Error::from)?;
             threads.push(t);
         }
+        let inner = Arc::clone(&db.inner);
+        let t = std::thread::Builder::new()
+            .name("talus-log".into())
+            .spawn(move || inner.log_loop())
+            .map_err(Error::from)?;
+        threads.push(t);
         if db.inner.opts.compaction_target_bytes > 0 && db.inner.opts.background_compaction {
             let inner = Arc::clone(&db.inner);
             let t = std::thread::Builder::new()
@@ -650,6 +659,10 @@ impl<E: Env> Talus<E> {
                 g.error = Some(e);
                 return Err(e);
             }
+        }
+        if shard.wal.wants_settle() {
+            lock(&inner.log.0).1 = true;
+            inner.log.1.notify_one();
         }
         match durability {
             Durability::Buffered => Ok(()),
@@ -794,6 +807,8 @@ impl<E: Env> Talus<E> {
         }
         *lock(&self.inner.retention.0) = true;
         self.inner.retention.1.notify_all();
+        lock(&self.inner.log.0).0 = true;
+        self.inner.log.1.notify_all();
         lock(&self.inner.compaction.0).0 = true;
         self.inner.compaction.1.notify_all();
         for shard in &self.inner.shards {
@@ -832,6 +847,29 @@ impl<E: Env> Inner<E> {
         if self.opts.compaction_target_bytes > 0 {
             lock(&self.compaction.0).1 = true;
             self.compaction.1.notify_one();
+        }
+    }
+
+    /// Syncs log segments as they fill up, so that writers do not have to
+    /// wait for it.
+    fn log_loop(&self) {
+        let (m, cv) = &self.log;
+        loop {
+            {
+                let mut g = lock(m);
+                while !g.0 && !g.1 {
+                    g = cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+                }
+                if g.0 {
+                    return;
+                }
+                g.1 = false;
+            }
+            for shard in &self.shards {
+                // An error stops the log, and the next write reports it; on
+                // a full disk the next write that needs this does it.
+                let _ = shard.wal.settle();
+            }
         }
     }
 

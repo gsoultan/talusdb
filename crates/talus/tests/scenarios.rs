@@ -568,7 +568,7 @@ fn night(seed: u64) {
     let o = Options { max_open_files: 2, ..opts() };
     let acked = Mutex::new(BTreeSet::new());
     let next = AtomicU64::new(0);
-    for _ in 0..5 {
+    for round in 0..5 {
         let db = Talus::open_with(env.clone(), dir, o).unwrap();
         assert_eq!(db.health(), talus::Health::default(), "seed {seed}");
         let have = found(&db, &Query::all());
@@ -612,7 +612,10 @@ fn night(seed: u64) {
         });
         // Power off: nothing the dying process still does reaches the disk.
         env.set_faults(Faults { read_error: 1.0, write_error: 1.0, sync_error: 1.0, ..Faults::default() });
-        env.crash();
+        match round % 2 {
+            0 => env.crash(),
+            _ => env.crash_keeping_names(),
+        }
         drop(db);
         env.set_faults(Faults::default());
     }
