@@ -158,6 +158,17 @@ impl<E: Env> DataFile<E> {
         self.handles.file(&self.handle)
     }
 
+    /// Whether the file has rows that may lie in `start..end`.
+    pub fn overlaps(&self, start: u64, end: u64) -> bool {
+        self.meta.max_ts >= start && self.meta.min_ts < end
+    }
+
+    /// Lets the file be closed when it has not been read for a while, after
+    /// [`DataFile::pin`].
+    pub fn unpin(&self) {
+        self.handles.unpin(&self.handle);
+    }
+
     /// Keeps the file readable for those still using it once it is deleted.
     pub fn pin(&self) -> Result<()> {
         self.handles.pin(&self.handle)

@@ -130,6 +130,29 @@ for b in agg.buckets() {
 }
 ```
 
+### Reading while another program writes
+
+Only one program at a time can open a database for writing. Any number of
+others can query it meanwhile with a `Reader`, for example a dashboard or a
+command line tool next to the running application:
+
+```rust
+use talus::{Query, Reader};
+
+let reader = Reader::open("/var/lib/myapp/logs")?;
+let mut scanner = reader.scanner();
+loop {
+    reader.refresh()?; // show everything written up to now
+    reader.scan(&Query::all().newest_first().limit(100), &mut scanner, |row| { println!("{}", row.ts); true })?;
+    std::thread::sleep(std::time::Duration::from_secs(1));
+}
+```
+
+A reader changes nothing on disk, takes no lock and never makes the writer
+wait; read permission on the folder is enough. Its queries see the database
+as of the last `refresh`. It also works on a database nobody has open, for
+example after a crash. See DESIGN.md 9.1.
+
 ### Typed queries
 
 The same queries can be typed, for a command line, a server or a search

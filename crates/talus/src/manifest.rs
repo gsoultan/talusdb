@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 
 use talus_env::Env;
 use talus_format::cursor::Cursor;
-use talus_wal::{Durability, Lsn, Wal};
+use talus_wal::{Durability, Lsn, Tail, Wal};
 
 use crate::error::{Error, Result};
 
@@ -178,6 +178,44 @@ pub(crate) fn load<E: Env>(env: &E, dir: &Path) -> Result<State> {
     })
     .map_err(|e| err.unwrap_or(Error::Wal(e)))?;
     Ok(state)
+}
+
+/// Reads the manifest while another program writes it.
+pub(crate) struct Follower<E: Env> {
+    tail: Tail<E>,
+    /// Segment of the last record read.
+    segment: u64,
+    pub state: State,
+}
+
+impl<E: Env> Follower<E> {
+    /// Nothing is read yet.
+    pub fn new(env: E, dir: &Path) -> Self {
+        Self { tail: Tail::new(env, dir, Lsn::default()), segment: 0, state: State::default() }
+    }
+
+    /// Brings `state` up to date. Returns whether there was anything new.
+    /// After an error, start over with a new follower.
+    pub fn update(&mut self) -> Result<bool> {
+        let Self { tail, segment, state } = self;
+        let mut err = None;
+        let read = tail.read(usize::MAX, |at, payload| {
+            // Where numbers are missing a writer opened the database, and
+            // began with a record of everything. What the segments between
+            // said is in it, but not that it said so.
+            if at.segment > *segment + 1 {
+                *state = State::default();
+            }
+            *segment = at.segment;
+            if let Err(e) = Record::decode_all(payload, |r| state.apply(r)) {
+                err.get_or_insert(e);
+            }
+        })?;
+        match err {
+            Some(e) => Err(e),
+            None => Ok(read.records > 0),
+        }
+    }
 }
 
 /// The open manifest log. Appends are serialized, so one that finds the disk

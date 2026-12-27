@@ -18,6 +18,9 @@
 //! # }
 //! ```
 //!
+//! While one program has the database open, others can query it with a
+//! [`Reader`].
+//!
 //! # How a write works (DESIGN.md 5)
 //!
 //! Each writing thread is mapped to a shard. Under the shard's lock the batch
@@ -47,6 +50,7 @@ mod filter;
 mod handles;
 mod manifest;
 mod ql;
+mod reader;
 mod scan;
 pub mod sync;
 
@@ -59,6 +63,7 @@ pub use filter::{
     source_is, text,
 };
 pub use ql::{MAX_QUERY_LEN, ParseError, TextAggregate, TextQuery, parse_query, parse_query_at};
+pub use reader::{ReadOptions, Reader};
 pub use scan::{FieldIter, Fields, Query, Row, ScanStats, Scanner};
 pub use talus_env::{Env, Faults, RealEnv, SimEnv};
 pub use talus_format::Codec;
