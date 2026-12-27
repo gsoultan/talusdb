@@ -20,7 +20,7 @@ use crate::arena::{CHUNK_ROWS, Chunk, Copies};
 use crate::datafile::{DataFile, IndexWindow, Names};
 use crate::db::{Source, Talus};
 use crate::error::{Error, Result};
-use crate::filter::{BlockFacts, BlockRows, Filter, MemRow, Program, Resolve, Tri};
+use crate::filter::{BlockFacts, BlockRows, FileChecks, Filter, MemRow, Program, Resolve, Tri};
 
 /// What to read.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -389,6 +389,7 @@ pub struct Scanner<E: Env> {
     heap: BinaryHeap<Reverse<(u64, usize)>>,
     codecs: Codecs,
     prog: Program,
+    checks: FileChecks,
     index: BlockIndex,
     summary: Vec<(u32, u8, u64)>,
     tmp: Vec<u64>,
@@ -413,6 +414,7 @@ impl<E: Env> Default for Scanner<E> {
             heap: BinaryHeap::new(),
             codecs: Codecs::new(),
             prog: Program::default(),
+            checks: FileChecks::default(),
             index: BlockIndex::new(),
             summary: Vec::new(),
             tmp: Vec::new(),
@@ -907,8 +909,24 @@ impl<E: Env> Scanner<E> {
         st.files = s.files.len() as u64;
 
         let Scanner {
-            files, cursors, live, chunks, mem, heap, codecs, prog, index, summary, tmp, pool, ..
+            files,
+            cursors,
+            live,
+            chunks,
+            mem,
+            heap,
+            codecs,
+            prog,
+            checks,
+            index,
+            summary,
+            tmp,
+            pool,
+            ..
         } = s;
+        if let Some(flt) = q.filter {
+            checks.run(files, flt);
+        }
         // Blocks load on the thread pool (see `Pool`).
         let threads = looma::current_num_threads();
         pool.per_cursor = threads;
@@ -949,13 +967,13 @@ impl<E: Env> Scanner<E> {
                 cursors.push(FileCursor::default());
             }
             let Some(c) = cursors.get_mut(*live) else { return Err(Error::Corrupt("cursor")) };
-            if let Some(flt) = q.filter {
-                Program::bind(flt, &**file, &mut c.bound);
-                let sets = |k: u32| file.id_set(k);
-                if !Program::file_may_match(flt, &c.bound, &sets) {
+            if q.filter.is_some() {
+                if !checks.may_match(i) {
                     sh.st.files_skipped += u64::from(lane == 0);
                     continue;
                 }
+                c.bound.clear();
+                c.bound.extend_from_slice(checks.bound(i));
             }
             c.id = *live;
             c.batch = 1;

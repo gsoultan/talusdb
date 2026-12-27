@@ -38,6 +38,14 @@ impl File for RealFile {
         std::os::windows::fs::FileExt::seek_read(&self.0, buf, offset)
     }
 
+    #[cfg(target_os = "linux")]
+    fn will_read(&self, offset: u64, len: u64) {
+        let len = std::num::NonZeroU64::new(len);
+        if len.is_some() {
+            let _ = rustix::fs::fadvise(&self.0, offset, len, rustix::fs::Advice::WillNeed);
+        }
+    }
+
     #[cfg(unix)]
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         std::os::unix::fs::FileExt::write_all_at(&self.0, buf, offset)
