@@ -78,13 +78,10 @@ fn run(seed: u64) {
         // A failed write can leave its row in the log, to appear after the
         // next crash; deletions are only checked while there was none.
         let mut clean = true;
+        let capacity = if faulty && rng.below(2) == 0 { Some(200 << 10) } else { None };
+        let may_fill = fills || capacity.is_some();
         if faulty {
-            env.set_faults(Faults {
-                write_error: 0.01,
-                sync_error: 0.01,
-                capacity: if rng.below(2) == 0 { Some(200 << 10) } else { None },
-                ..Faults::default()
-            });
+            env.set_faults(Faults { write_error: 0.01, sync_error: 0.01, capacity, ..Faults::default() });
         }
         let ops = 50 + rng.below(250);
         for _ in 0..ops {
@@ -109,8 +106,9 @@ fn run(seed: u64) {
                         clean = false;
                     }
                     let after = visible(&db);
-                    if fills && o.max_disk_bytes.is_some() {
-                        // The flusher may delete old files meanwhile (below).
+                    if may_fill && o.max_disk_bytes.is_some() {
+                        // A full disk may make the flusher delete old files
+                        // meanwhile (below).
                         assert!(after.is_subset(&before), "compaction added rows");
                     } else {
                         assert_eq!(after, before, "compaction changed the visible rows");
@@ -186,7 +184,7 @@ fn run(seed: u64) {
             }
             check(&db, &attempted, &must, &gone);
         }
-        if fills && o.max_disk_bytes.is_some() {
+        if may_fill && o.max_disk_bytes.is_some() {
             // With a size limit, a full disk also makes the flusher delete
             // the oldest files by itself. Let a pass under way finish (they
             // run one at a time) and see what is left.

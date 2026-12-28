@@ -656,6 +656,9 @@ fn writer_process() {
         writeln!(out, "{line}").unwrap();
         out.flush().unwrap();
     };
+    // Ends the line the test harness has begun, or the first report is lost
+    // in it.
+    say(String::new());
     for round in 1..=u64::MAX {
         let mut b = WriteBatch::new();
         for _ in 0..=rng.below(80) {
@@ -701,7 +704,11 @@ fn another_program_writes_and_is_killed() {
                         r = open(&RealEnv::new(), dir).unwrap();
                     }
                     let gone = said.lock().unwrap().1;
-                    let got = ids(&r);
+                    let got = match try_ids(&r) {
+                        // More files than may stay open, and one is gone.
+                        Err(Error::Stale) => continue,
+                        res => res.unwrap(),
+                    };
                     for &(a, b) in &runs {
                         let missing = (a..=b).find(|id| *id >= gone && !got.contains(id));
                         assert_eq!(missing, None, "acknowledged, of {a}..={b}");

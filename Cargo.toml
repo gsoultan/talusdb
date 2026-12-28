@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["bench/race", "fuzz"]
+exclude = ["bench/race", "bench/scale", "fuzz"]
 members = [
     "crates/talus",
     "crates/talus-format",
@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/gsoultan/talusdb"

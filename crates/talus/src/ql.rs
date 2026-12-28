@@ -25,6 +25,7 @@
 //!        | key "in" "(" value {"," value} ")"
 //!        | key "in" lo..hi                      -- both ends included
 //!        | "exists(" key ")" | "missing(" key ")"
+//!        | "phrase(" text ")"                   -- text as whole words
 //! stage  = "sort" ("-ts" | "ts") | "limit" n | "head" n
 //!        | "fields" name {"," name}            -- "-body" leaves out log lines
 //!        | "count" ["by" group] | "histogram" duration ["by" group]
@@ -50,7 +51,7 @@ use crate::agg::{AggStats, Aggregate, Aggregator, GroupBy};
 use crate::db::{Source, Talus};
 use crate::error::{Error, Result};
 use crate::filter::{
-    Filter, MAX_DEPTH, field, severity_at_least, severity_at_most, severity_is, source_is, text,
+    Filter, MAX_DEPTH, field, phrase, severity_at_least, severity_at_most, severity_is, source_is, text,
 };
 use crate::scan::{Query, Row, ScanStats, Scanner};
 use talus_format::fields::Value;
@@ -294,6 +295,7 @@ fn lex(src: &str) -> PResult<Vec<(Tok<'_>, usize)>> {
             b'!' => (Tok::Bang, 1),
             b'^' if at(i + 1) == Some(b'=') => (Tok::Op(Op::Prefix), 2),
             b'-' if matches!(at(i + 1), Some(b'(' | b'"' | b'\'')) => (Tok::Minus, 1),
+            b'-' if b.get(i + 1..).is_some_and(starts_call) => (Tok::Minus, 1),
             b'"' | b'\'' => {
                 let (s, n) = lex_string(b, i)?;
                 (Tok::Str(s), n)
@@ -315,6 +317,13 @@ fn lex(src: &str) -> PResult<Vec<(Tok<'_>, usize)>> {
     }
     out.push((Tok::End, b.len()));
     Ok(out)
+}
+
+/// Whether `b` starts with `exists(`, `missing(` or `phrase(`.
+fn starts_call(b: &[u8]) -> bool {
+    [&b"exists("[..], b"missing(", b"phrase("]
+        .iter()
+        .any(|w| b.get(..w.len()).is_some_and(|b| b.eq_ignore_ascii_case(w)))
 }
 
 /// A quoted string starting at `b[start]`; returns its bytes and length.
@@ -393,6 +402,7 @@ enum Expr {
     Or(Vec<Expr>),
     Not(Box<Expr>),
     Text(Vec<u8>),
+    Phrase(Vec<u8>),
     Field(Vec<u8>, Cond),
     Level(u8, u8),
     Source(Vec<u8>),
@@ -623,6 +633,12 @@ impl<'s> Parser<'s> {
             }
             Tok::Word(w) => {
                 let lower = w.to_ascii_lowercase();
+                if lower == "phrase" && self.peek_n(1) == &Tok::LParen {
+                    self.i += 2;
+                    let words = self.raw()?.bytes;
+                    self.expect(&Tok::RParen, "expected ')'")?;
+                    return Ok(Expr::Phrase(words));
+                }
                 if (lower == "exists" || lower == "missing") && self.peek_n(1) == &Tok::LParen {
                     self.i += 2;
                     let key_at = self.at();
@@ -1140,6 +1156,7 @@ fn compile(e: &Expr) -> Filter {
         Expr::Or(v) => balance(v.iter().map(compile).collect(), false),
         Expr::Not(e) => !compile(e),
         Expr::Text(t) => text(t),
+        Expr::Phrase(t) => phrase(t),
         Expr::Source(s) => source_is(s),
         Expr::Level(lo, hi) => match (*lo, *hi) {
             (lo, hi) if lo > hi => !Filter::all(),

@@ -91,13 +91,15 @@ pub struct Options {
     /// index instead of decompressing the lines, and finds the same rows.
     /// About 1 byte a row (4%) on generated logs. Default true.
     pub word_index: bool,
-    /// Also store token sets (and word indexes) in the small files flushes
-    /// write. Costs flusher CPU on the write path; recent data is small, so
-    /// scanning it is cheap. Default false.
+    /// Also store token sets in the small files flushes write (word indexes
+    /// wait for compaction). Finding one id in a line then skips the newest
+    /// files too, instead of reading up to
+    /// [`Options::compaction_max_small_files`] of them, for about 5% of the
+    /// peak write rate. Default true.
     pub token_sets_on_flush: bool,
-    /// String fields whose values go into a set per data file, kept in
-    /// memory (about 9 bits per distinct value per file), so a lookup like
-    /// `trace_id = X` opens only the files and blocks that can hold it.
+    /// String fields whose values go into a set per data file (about 9 bits
+    /// per distinct value, read from the file a page at a time), so a lookup
+    /// like `trace_id = X` opens only the files and blocks that can hold it.
     /// Every string field also gets a value set per block, read on demand.
     /// Default `trace_id`, `span_id` and `request_id`.
     pub id_fields: &'static [&'static str],
@@ -147,7 +149,7 @@ impl Default for Options {
             background_compaction: true,
             token_sets: true,
             word_index: true,
-            token_sets_on_flush: false,
+            token_sets_on_flush: true,
             id_fields: &["trace_id", "span_id", "request_id"],
             series_fields: None,
             max_open_files: 128,
@@ -1398,7 +1400,8 @@ impl<E: Env> Inner<E> {
             codec: self.opts.codec,
             block_rows: self.opts.block_rows,
             tokens: self.opts.token_sets && self.opts.token_sets_on_flush,
-            words: self.opts.word_index && self.opts.token_sets_on_flush,
+            // Costs more than it saves on files this small and short-lived.
+            words: false,
             id_fields: self.opts.id_fields,
             series: None,
         };
