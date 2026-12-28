@@ -1,0 +1,19 @@
+[package]
+name = "talus-scale"
+description = "Scale test: TalusDB, ClickHouse and VictoriaLogs on the same generated rows as the data grows."
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Not part of the main workspace: a benchmark, built on its own.
+[workspace]
+
+[dependencies]
+talus = { path = "../../crates/talus" }
+talus-testkit = { path = "../../crates/talus-testkit" }
+looma = "0.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = 1

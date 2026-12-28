@@ -57,6 +57,11 @@ pub trait File: Send + Sync {
         Ok(())
     }
 
+    /// Says that `len` bytes at `offset` will be read soon, so that the
+    /// system can fetch them meanwhile. Only a hint: does not wait, cannot
+    /// fail, and does nothing by default.
+    fn will_read(&self, _offset: u64, _len: u64) {}
+
     /// Writes all of `buf` at `offset`.
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()>;
 

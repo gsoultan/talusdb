@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use talus::{
-    Aggregate, Filter, Key, Options, Query, SimEnv, Talus, Value, WriteBatch, field, severity_at_least,
-    severity_is, source_in, source_is, text,
+    Aggregate, Filter, Key, Options, Query, SimEnv, Talus, Value, WriteBatch, field, phrase,
+    severity_at_least, severity_is, source_in, source_is, text,
 };
 use talus_testkit::LogGen;
 
@@ -129,6 +129,7 @@ enum M {
     Exists(&'static str),
     Prefix(&'static str, String),
     Text(String),
+    Phrase(String),
     Sev(u8, u8),
     Src(String),
     And(Box<M>, Box<M>),
@@ -158,6 +159,21 @@ fn cmp_vals(op: &str, a: &V, b: &V) -> bool {
     }
 }
 
+/// Whether `line` has `n` with no letter, digit, `_` or non-ASCII byte of the
+/// line going on at a like end of it.
+fn has_phrase(line: &[u8], n: &[u8]) -> bool {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    if n.is_empty() {
+        return true;
+    }
+    (0..line.len()).any(|a| {
+        let z = a + n.len();
+        line[a..].starts_with(n)
+            && !(a > 0 && word(line[a - 1]) && word(n[0]))
+            && !(z < line.len() && word(line[z]) && word(n[n.len() - 1]))
+    })
+}
+
 impl M {
     fn eval(&self, r: &Rec) -> bool {
         match self {
@@ -166,6 +182,7 @@ impl M {
             M::Exists(k) => r.fields.iter().any(|(kk, _)| kk == k),
             M::Prefix(k, p) => r.values(k).iter().any(|x| matches!(x, V::S(s) if s.starts_with(p.as_str()))),
             M::Text(t) => r.body.windows(t.len().max(1)).any(|w| w == t.as_bytes()) || t.is_empty(),
+            M::Phrase(t) => has_phrase(&r.body, t.as_bytes()),
             M::Sev(lo, hi) => (*lo..=*hi).contains(&r.sev),
             M::Src(s) => &r.src == s,
             M::And(a, b) => a.eval(r) && b.eval(r),
@@ -191,6 +208,7 @@ impl M {
             M::Exists(k) => field(k).exists(),
             M::Prefix(k, p) => field(k).starts_with(p),
             M::Text(t) => text(t),
+            M::Phrase(t) => phrase(t),
             M::Sev(lo, hi) if lo == hi => severity_is(*lo),
             M::Sev(lo, _) => severity_at_least(*lo),
             M::Src(s) => source_is(s),
@@ -229,7 +247,19 @@ fn leaf(rng: &mut Rng, rows: &[Rec]) -> M {
                 let b = &r.body;
                 let a = rng.below(b.len() as u64) as usize;
                 let len = 1 + rng.below(12) as usize;
-                M::Text(String::from_utf8_lossy(&b[a..(a + len).min(b.len())]).into_owned())
+                let s = String::from_utf8_lossy(&b[a..(a + len).min(b.len())]).into_owned();
+                if rng.below(2) == 0 {
+                    M::Text(s)
+                } else if rng.below(3) == 0 {
+                    M::Phrase(s)
+                } else {
+                    // Whole words of a line.
+                    let line = String::from_utf8_lossy(b);
+                    let words: Vec<&str> = line.split(' ').collect();
+                    let a = rng.below(words.len() as u64) as usize;
+                    let n = 1 + rng.below(3) as usize;
+                    M::Phrase(words[a..(a + n).min(words.len())].join(" "))
+                }
             }
         }
         10 => {
@@ -271,6 +301,14 @@ fn filters(rows: &[Rec]) -> Vec<M> {
         M::Cmp("nan", "<", V::F(1.0)),
         M::Not(Box::new(M::All)),
         M::Text(String::new()),
+        M::Phrase("timeout".into()),
+        M::Phrase("imeout".into()),
+        M::Phrase("connection refused".into()),
+        M::Phrase("connection".into()),
+        M::Phrase("=".into()),
+        M::Phrase("GET /api".into()),
+        M::Not(Box::new(M::Phrase("upstream".into()))),
+        M::Phrase(String::new()),
     ];
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     for _ in 0..60 {
@@ -529,6 +567,55 @@ fn id_lookups_skip_files_and_blocks() {
     let f = field("nope").eq(1) | source_in(["svc-99"]);
     let st = db.scan(&Query::all().filter(&f), &mut s, |_| true).unwrap();
     assert_eq!((st.rows, st.blocks), (0, 0));
+}
+
+#[test]
+fn phrases_find_one_line_reading_one_block() {
+    for (templates, compact) in [(false, false), (false, true), (true, true)] {
+        let env = SimEnv::new(46);
+        let o = Options { buffer_rows: 1000, ..opts(templates, true) };
+        let db = Talus::open_with(env.clone(), &PathBuf::from("/db"), o).unwrap();
+        let mut b = WriteBatch::new();
+        let id = |i: u64| format!("{:016x}", i.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 << 63);
+        for i in 0..12_000u64 {
+            b.push(i, b"api", 3, format!("GET /users request_id={} done in {} ms", id(i), i % 90).as_bytes())
+                .unwrap();
+            if b.len() == 100 {
+                db.write(&b).unwrap();
+                b.clear();
+            }
+        }
+        db.flush().unwrap();
+        if compact {
+            db.compact().unwrap();
+        }
+        db.close().unwrap();
+        let db = Talus::open_with(env, &PathBuf::from("/db"), o).unwrap();
+        let (mut s, mut a) = (db.scanner(), db.aggregator());
+        let (mut blocks, mut files, mut opened) = (0, 0, 0);
+        for i in (0..12_000).step_by(601) {
+            let f = phrase(format!("request_id={}", id(i)));
+            let mut got = Vec::new();
+            let st = db
+                .scan(&Query::all().filter(&f), &mut s, |r| {
+                    got.push(r.ts);
+                    true
+                })
+                .unwrap();
+            assert_eq!(got, [i], "templates {templates} compacted {compact}");
+            assert_eq!(db.aggregate(&Aggregate::count(Query::all().filter(&f)), &mut a).unwrap().rows, 1);
+            blocks += st.blocks;
+            files += st.files;
+            opened += st.files - st.files_skipped;
+            // Part of the id is no whole word.
+            let f = phrase(format!("request_id={}", &id(i)[..12]));
+            assert_eq!(db.scan(&Query::all().filter(&f), &mut s, |_| true).unwrap().rows, 0);
+        }
+        // 20 lookups of up to 188 blocks each; word sets are wrong about
+        // once in 256.
+        assert!(blocks <= 45, "{blocks} blocks read for 20 lines");
+        assert!(opened <= 22, "{opened} of {files} files opened for 20 lines");
+    }
 }
 
 #[test]
