@@ -60,6 +60,29 @@ pub fn hash_bytes(b: &[u8]) -> u64 {
     murmur(h)
 }
 
+/// Byte equality that compares short strings (source names, hosts, ids)
+/// with two overlapping word loads instead of a call to `memcmp`, which
+/// cost more than the hash table lookups around it.
+#[inline]
+pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a.len() >= 8 && a.len() <= 16 {
+        return match (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) {
+            (Some(a0), Some(b0), Some(a1), Some(b1)) => a0 == b0 && a1 == b1,
+            _ => a == b,
+        };
+    }
+    if a.len() >= 4 && a.len() < 8 {
+        return match (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) {
+            (Some(a0), Some(b0), Some(a1), Some(b1)) => a0 == b0 && a1 == b1,
+            _ => a == b,
+        };
+    }
+    a == b
+}
+
 /// Up to 7 bytes as a little-endian number, without a byte loop.
 #[inline]
 fn tail(b: &[u8]) -> u64 {

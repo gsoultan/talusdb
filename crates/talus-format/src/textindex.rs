@@ -90,16 +90,7 @@ fn for_each_word(line: &[u8], mut f: impl FnMut(&[u8])) {
 
 #[inline]
 fn hash(s: &[u8]) -> u64 {
-    const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut h = (s.len() as u64).wrapping_mul(K);
-    let (chunks, rest) = s.as_chunks::<8>();
-    for c in chunks {
-        h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(K).rotate_left(29);
-    }
-    for &b in rest {
-        h = (h ^ u64::from(b)).wrapping_mul(K);
-    }
-    h ^ (h >> 32)
+    crate::fuse::hash_bytes(s)
 }
 
 /// Builds the word index of one block at a time. Reuse it: `finish`
@@ -187,7 +178,7 @@ impl WordIndexBuilder {
                         }
                         break id;
                     }
-                    Some(id) if self.word(id) == w => break id,
+                    Some(id) if crate::fuse::bytes_eq(self.word(id), w) => break id,
                     Some(_) => slot = (slot + 1) & mask,
                 }
             };
