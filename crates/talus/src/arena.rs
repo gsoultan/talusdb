@@ -16,24 +16,24 @@ use crate::error::{Error, Result};
 pub(crate) struct SourceDict {
     bytes: Vec<u8>,
     ends: Vec<u32>,
-    /// 0 = empty, otherwise id + 1.
-    slots: Vec<u32>,
+    /// 0 = empty, otherwise the high half of the name's hash above
+    /// id + 1, so a probe compares names only when their hashes agree.
+    slots: Vec<u64>,
+}
+
+#[inline]
+fn slot_of(h: u64, id: u32) -> u64 {
+    (h & !0xFFFF_FFFF) | u64::from(id.wrapping_add(1))
+}
+
+#[inline]
+fn same_hash(slot: u64, h: u64) -> bool {
+    (slot ^ h) >> 32 == 0
 }
 
 #[inline]
 fn hash(b: &[u8]) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h = b.len() as u64;
-    let (chunks, rest) = b.as_chunks::<8>();
-    for c in chunks {
-        h = (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(K);
-    }
-    let mut a = [0u8; 8];
-    if let Some(dst) = a.get_mut(..rest.len()) {
-        dst.copy_from_slice(rest);
-    }
-    h = (h.rotate_left(5) ^ u64::from_le_bytes(a)).wrapping_mul(K);
-    h ^ (h >> 29)
+    talus_format::fuse::hash_bytes(b)
 }
 
 impl SourceDict {
@@ -53,11 +53,12 @@ impl SourceDict {
             return None;
         }
         let mask = self.slots.len() - 1;
-        let mut i = hash(name) as usize & mask;
+        let h = hash(name);
+        let mut i = h as usize & mask;
         loop {
             match self.slots.get(i).copied() {
                 Some(0) | None => return None,
-                Some(s) if self.get(s - 1) == Some(name) => return Some(s - 1),
+                Some(s) if same_hash(s, h) && self.is(s, name) => return Some((s as u32).wrapping_sub(1)),
                 Some(_) => i = (i + 1) & mask,
             }
         }
@@ -68,23 +69,34 @@ impl SourceDict {
             self.grow();
         }
         let mask = self.slots.len() - 1;
-        let mut i = hash(name) as usize & mask;
+        let h = hash(name);
+        let mut i = h as usize & mask;
         loop {
             match self.slots.get(i).copied() {
                 Some(0) => break,
-                Some(s) if self.get(s - 1) == Some(name) => return Ok(s - 1),
+                Some(s) if same_hash(s, h) && self.is(s, name) => return Ok((s as u32).wrapping_sub(1)),
                 Some(_) => i = (i + 1) & mask,
                 None => return Err(Error::Corrupt("source table")),
             }
         }
-        let id = u32::try_from(self.ends.len()).map_err(|_| Error::TooLarge("sources"))?;
+        // Ids stop one short of u32::MAX: a slot stores id + 1 in 32 bits.
+        let id = u32::try_from(self.ends.len())
+            .ok()
+            .filter(|&id| id < u32::MAX)
+            .ok_or(Error::TooLarge("sources"))?;
         self.bytes.extend_from_slice(name);
         let end = u32::try_from(self.bytes.len()).map_err(|_| Error::TooLarge("source names"))?;
         self.ends.push(end);
         if let Some(slot) = self.slots.get_mut(i) {
-            *slot = id + 1;
+            *slot = slot_of(h, id);
         }
         Ok(id)
+    }
+
+    /// Whether the entry in `slot` is `name`.
+    #[inline]
+    fn is(&self, slot: u64, name: &[u8]) -> bool {
+        self.get((slot as u32).wrapping_sub(1)).is_some_and(|n| talus_format::fuse::bytes_eq(n, name))
     }
 
     fn grow(&mut self) {
@@ -96,10 +108,11 @@ impl SourceDict {
         for (id, &end) in self.ends.iter().enumerate() {
             let name = self.bytes.get(start..end as usize).unwrap_or_default();
             start = end as usize;
-            let mut i = hash(name) as usize & mask;
+            let h = hash(name);
+            let mut i = h as usize & mask;
             while let Some(slot) = self.slots.get_mut(i) {
                 if *slot == 0 {
-                    *slot = id as u32 + 1;
+                    *slot = slot_of(h, id as u32);
                     break;
                 }
                 i = (i + 1) & mask;
@@ -448,6 +461,15 @@ impl Copies {
 mod tests {
     use super::*;
     use crate::WriteBatch;
+
+    /// Source names that differ only in their last bytes must spread over
+    /// the slots (the old hash put 50 `svc-NN` names in 5 of 128).
+    #[test]
+    fn similar_sources_spread_over_slots() {
+        let slots: std::collections::HashSet<u64> =
+            (0..50).map(|i| hash(format!("svc-{i:02}").as_bytes()) & 127).collect();
+        assert!(slots.len() >= 35, "50 names in {} of 128 slots", slots.len());
+    }
 
     #[test]
     fn dict_interns_and_finds() {

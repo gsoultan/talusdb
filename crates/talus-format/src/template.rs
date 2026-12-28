@@ -460,21 +460,10 @@ fn template_of(
     tokenize(line, tmpl, vals, widths, strs)
 }
 
-/// A fast hash of template bytes, 8 bytes at a time.
+/// Hash of template bytes (see [`crate::fuse::hash_bytes`]).
 #[inline]
 fn hash(bytes: &[u8]) -> u64 {
-    const K: u64 = 0x9e37_79b9_7f4a_7c15;
-    let mut h = bytes.len() as u64;
-    let (chunks, rest) = bytes.as_chunks::<8>();
-    for c in chunks {
-        h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(K).rotate_left(29);
-    }
-    let mut a = [0u8; 8];
-    for (d, s) in a.iter_mut().zip(rest) {
-        *d = *s;
-    }
-    h = (h ^ u64::from_le_bytes(a)).wrapping_mul(K);
-    h ^ (h >> 32)
+    crate::fuse::hash_bytes(bytes)
 }
 
 #[inline]
