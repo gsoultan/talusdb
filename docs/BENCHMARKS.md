@@ -595,6 +595,42 @@ All engines returned the same counts and sums.
 - **Load** is unchanged (0.6 to 0.8 s for 8.64 M samples with 4 writers);
   the series sort happens in background compaction.
 
+### Hash tables and compression level (2026-12-28)
+
+Profiling the race with fields found the field dictionary and the source
+table spending a tenth of all CPU in byte compares. Their hashes left the
+low bits (the ones a table takes) nearly unmixed for short keys that differ
+only at the end: 200 `host-NNN` values landed in 2 of 512 slots, so every
+row probed about 50 entries, and 50 `svc-NN` sources in 5 of 128. All four
+in-memory tables (sources, field dictionaries, word index, templates) now
+use the fully mixed hash the filters already used; lookups compare a stored
+hash before the bytes, and compare short keys without calling `memcmp`.
+Integer columns skip working out the size of run-length encoding when
+twice the run count already exceeds frame-of-reference (the bytes written
+are the same). Compacted plain files default to zstd level 1, which on the
+16 Loghub samples is 2% smaller than level 3 and takes 19% less encode CPU
+(templated files keep level 3, where it is 2% smaller than level 1).
+
+Same machine and data as the step 8 race (10 M rows with four fields),
+default options, before and after in one session; "after" is the mean of
+two rounds. Raw output in
+[2026-12-28-before.jsonl](../bench/race/results/2026-12-28-before.jsonl)
+and [2026-12-28-after.jsonl](../bench/race/results/2026-12-28-after.jsonl):
+
+| | Before | After | Change |
+|---|---|---|---|
+| Ingest, 1 writer | 1.47 M rows/s | 2.39 M rows/s | 1.6x |
+| Ingest, 4 writers | 3.63 M rows/s | 6.30 M rows/s | 1.7x |
+| Total CPU (ingest, flush, compaction), 1 / 4 writers | 19.0 / 18.1 s | 12.1 / 11.5 s | -37% |
+| Cold tier total CPU, 1 / 4 writers | 35.4 / 25.0 s | 30.5 / 18.9 s | -14% / -24% |
+| Disk per row, recent | 28.2 B | 27.6 B | -2.2% |
+| Disk per row, cold | 18.9 B | 18.9 B | same |
+| Full scan / latency aggregation, recent, 1 writer | 0.39 s / 163 ms | 0.35 s / 138 ms | faster |
+
+Encoding one 16 Ki-row block with those four fields
+(`cargo bench -p talus-format --bench format -- fields`) went from 8.3 ms to
+4.1 ms. Query times otherwise moved within the noise of this shared VM.
+
 ## Caveats (read these)
 
 - **Compaction.** The first tables are from before step 5a, when TalusDB
