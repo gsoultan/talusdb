@@ -65,28 +65,53 @@ fn rle_size(values: &[u64]) -> (usize, usize) {
     (size + varint::len_u64(runs as u64), runs)
 }
 
+/// Number of runs of equal values. A branch-free count the compiler
+/// vectorizes, unlike [`rle_size`], which sizes every run's varints.
+fn count_runs(values: &[u64]) -> usize {
+    let changes = values.iter().zip(values.iter().skip(1)).filter(|(a, b)| a != b).count();
+    if values.is_empty() { 0 } else { changes + 1 }
+}
+
+/// What [`encode`] picks: `None` for `CONST`, else the RLE size and run
+/// count when RLE is smaller than `FOR`.
+///
+/// Every run costs at least two bytes in RLE, so when twice the run count
+/// already reaches the `FOR` size, RLE cannot win and its exact size is not
+/// worth working out. Most columns of real data (latencies, offsets,
+/// ids) change on every row and stop there; the choice is the same as
+/// sizing both.
+fn choose(values: &[u64]) -> Option<Option<(usize, usize)>> {
+    let runs = count_runs(values);
+    if runs <= 1 {
+        return None;
+    }
+    let for_len = for_size(values);
+    if runs.saturating_mul(2) >= for_len {
+        return Some(None);
+    }
+    let (rle, runs) = rle_size(values);
+    Some((rle < for_len).then_some((rle, runs)))
+}
+
 /// Appends `values` to `out` using the smallest of the three encodings.
 pub fn encode(values: &[u64], out: &mut Vec<u8>) {
-    let (rle, runs) = rle_size(values);
-    if runs <= 1 {
-        out.push(TAG_CONST);
-        varint::put_u64(out, values.first().copied().unwrap_or(0));
-        return;
-    }
-    if rle < for_size(values) {
-        encode_rle(values, runs, out);
-    } else {
-        encode_for(values, out);
+    match choose(values) {
+        None => {
+            out.push(TAG_CONST);
+            varint::put_u64(out, values.first().copied().unwrap_or(0));
+        }
+        Some(Some((_, runs))) => encode_rle(values, runs, out),
+        Some(None) => encode_for(values, out),
     }
 }
 
 /// Bytes [`encode`] would append for `values`, without encoding them.
 pub fn encoded_len(values: &[u64]) -> usize {
-    let (rle, runs) = rle_size(values);
-    if runs <= 1 {
-        return 1 + varint::len_u64(values.first().copied().unwrap_or(0));
+    match choose(values) {
+        None => 1 + varint::len_u64(values.first().copied().unwrap_or(0)),
+        Some(Some((rle, _))) => 1 + rle,
+        Some(None) => 1 + for_size(values),
     }
-    1 + rle.min(for_size(values))
 }
 
 /// Appends `values` using the `FOR` encoding regardless of size. Used where
@@ -204,6 +229,36 @@ impl<'a> ForFrames<'a> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// The encoding picked by sizing RLE and `FOR` in full, as before the
+    /// run-count shortcut: the shortcut must never change the bytes.
+    fn encode_by_full_sizes(values: &[u64], out: &mut Vec<u8>) {
+        let (rle, runs) = rle_size(values);
+        if runs <= 1 {
+            out.push(TAG_CONST);
+            varint::put_u64(out, values.first().copied().unwrap_or(0));
+        } else if rle < for_size(values) {
+            encode_rle(values, runs, out);
+        } else {
+            encode_for(values, out);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn shortcut_picks_what_full_sizing_picks(
+            values in proptest::collection::vec(prop_oneof![0u64..4, 0u64..1000, any::<u64>()], 0..600),
+            runs in 1usize..40,
+        ) {
+            // Stretch values into runs so RLE wins some of the cases.
+            let values: Vec<u64> = values.iter().flat_map(|&v| std::iter::repeat_n(v, runs)).collect();
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            encode(&values, &mut a);
+            encode_by_full_sizes(&values, &mut b);
+            prop_assert_eq!(&a, &b);
+            prop_assert_eq!(encoded_len(&values), b.len());
+        }
+    }
 
     fn round_trip(values: &[u64]) -> Vec<u8> {
         let mut out = Vec::new();
