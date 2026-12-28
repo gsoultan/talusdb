@@ -364,6 +364,12 @@ impl BlockBuilder {
     pub fn ids(&self) -> &[(u32, u64)] {
         self.fields.ids()
     }
+
+    /// Distinct token hashes of the last finished block's log lines (empty
+    /// without a token set).
+    pub fn token_hashes(&self) -> &[u64] {
+        self.fields.token_hashes()
+    }
 }
 
 /// Column slices of a verified block.

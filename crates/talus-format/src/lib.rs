@@ -20,6 +20,7 @@ pub mod fields;
 pub mod file;
 pub mod fuse;
 pub mod intcol;
+pub mod lookup;
 mod runs;
 pub mod summary;
 pub mod tables;

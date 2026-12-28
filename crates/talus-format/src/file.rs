@@ -1,7 +1,7 @@
 //! Data files (`.tsst`): blocks in time order, a block index and a footer.
 //!
 //! ```text
-//! block 0 | ... | block n | [column map] | fields | summaries | tables | index (32 bytes per block) | footer (64 bytes)
+//! block 0 | ... | block n | [lookup] | [column map] | fields | summaries | tables | index (32 bytes per block) | footer (64 bytes)
 //!
 //! index entry: offset u64 | len u32 | rows u32 | min_ts u64 | max_ts u64
 //! footer:      magic "TSST" | version u8 | flags u8 | pad 2
@@ -17,8 +17,10 @@
 //!
 //! The fields section holds one index entry per block (field statistics and
 //! value sets, token set; see [`crate::fields`]), read on demand, then a
-//! tail that readers keep in memory: where each entry starts, and per id
-//! field a set of every value in the file.
+//! tail that readers keep in memory: where each entry starts, and, in older
+//! files, per id field a set of every value in the file. Files now keep
+//! those sets, and one of the words of log lines, in a lookup section
+//! ([`crate::lookup`]) that is read a page at a time.
 //!
 //! ```text
 //! fields: (entry | crc32c u32)* | offsets ((blocks + 1) u32, from the section start)
@@ -33,7 +35,8 @@
 //! found from the index offset. Bit 2 is set on files with a column map
 //! ([`crate::colmap`]) right after the last block, ending where the fields
 //! section (or else the summaries, or the tables) begins; its last 8 bytes
-//! give its length. Older readers never read those bytes.
+//! give its length. Older readers never read those bytes. Bit 3 is set on
+//! files with a lookup section, which ends where the column map begins.
 //!
 //! Blocks are sorted by time and do not overlap, so a time range maps to a
 //! contiguous run of blocks found by binary search.
@@ -50,7 +53,8 @@ use crate::block::{self, BlockBuilder, BlockMeta};
 use crate::colmap::ColumnMap;
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
-use crate::fuse::{FuseBuilder, HashSet};
+use crate::fuse::HashSet;
+use crate::lookup::{self, Lookup, LookupBuilder};
 use crate::tables::{self, FileTables, Tables};
 use crate::varint;
 
@@ -79,6 +83,8 @@ pub struct FileMeta {
     pub cold: bool,
     /// Has a column map ([`crate::colmap`]).
     pub colmap: bool,
+    /// Has a lookup section ([`crate::lookup`]).
+    pub lookup: bool,
     /// Its blocks are series-ordered ([`crate::block`]): rows grouped by
     /// series, in time order only within each group.
     pub series: bool,
@@ -87,6 +93,7 @@ pub struct FileMeta {
 const FLAG_COLD: u8 = 1;
 const FLAG_SUMMARY: u8 = 2;
 const FLAG_COLMAP: u8 = 4;
+const FLAG_LOOKUP: u8 = 8;
 
 /// One block index entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +118,7 @@ pub struct FileWriter<W: Write> {
     entries: Vec<u8>,
     entry_offs: Vec<u32>,
     has_fields: bool,
-    ids: Vec<(u32, FuseBuilder)>,
+    lookup: LookupBuilder,
     colmap: Vec<u8>,
     colmap_starts: Vec<u32>,
     scratch: Vec<u64>,
@@ -185,7 +192,7 @@ impl<W: Write> FileWriter<W> {
             entries: Vec::new(),
             entry_offs: Vec::new(),
             has_fields: false,
-            ids: Vec::new(),
+            lookup: LookupBuilder::default(),
             colmap: Vec::new(),
             colmap_starts: vec![0],
             scratch: Vec::new(),
@@ -217,8 +224,11 @@ impl<W: Write> FileWriter<W> {
     }
 
     /// Appends the block `b` just finished into `block`, with its summary,
-    /// index entry and id values.
+    /// index entry, id values and words.
     pub fn add_built(&mut self, block: &[u8], b: &BlockBuilder) -> Result<()> {
+        if !b.token_hashes().is_empty() {
+            self.lookup.set(lookup::TOKENS).extend_from_slice(b.token_hashes());
+        }
         self.add_block_full(block, b.summary(), b.index_entry(), b.ids())
     }
 
@@ -246,16 +256,7 @@ impl<W: Write> FileWriter<W> {
         self.entry_offs
             .push(u32::try_from(self.entries.len()).map_err(|_| Error::TooLarge("fields section"))?);
         for &(key, h) in ids {
-            let at = match self.ids.iter().position(|(k, _)| *k == key) {
-                Some(at) => at,
-                None => {
-                    self.ids.push((key, FuseBuilder::new()));
-                    self.ids.len() - 1
-                }
-            };
-            if let Some((_, f)) = self.ids.get_mut(at) {
-                f.add(h);
-            }
+            self.lookup.set(lookup::field_set(key)).push(h);
         }
         if summary.first().is_some_and(|&n| n != 0) {
             self.summaries.extend_from_slice(summary);
@@ -302,6 +303,13 @@ impl<W: Write> FileWriter<W> {
         tables::encode(t, &mut tb)?;
         let tables_len = u32::try_from(tb.len()).map_err(|_| Error::TooLarge("tables"))?;
         if self.meta.blocks > 0 {
+            if !self.lookup.is_empty() {
+                let mut sec = Vec::new();
+                self.lookup.finish(&mut sec)?;
+                self.w.write_all(&sec)?;
+                self.offset += sec.len() as u64;
+                self.meta.lookup = true;
+            }
             let mut sec = Vec::with_capacity(self.colmap.len() + self.colmap_starts.len() * 4 + 8);
             crate::colmap::finish(&self.colmap, &self.colmap_starts, &mut sec)?;
             self.w.write_all(&sec)?;
@@ -314,12 +322,8 @@ impl<W: Write> FileWriter<W> {
             for o in &self.entry_offs {
                 tail.extend_from_slice(&o.to_le_bytes());
             }
-            self.ids.sort_unstable_by_key(|(k, _)| *k);
-            varint::put_u64(&mut tail, self.ids.len() as u64);
-            for (key, f) in &mut self.ids {
-                varint::put_u64(&mut tail, u64::from(*key));
-                f.finish(&mut tail)?;
-            }
+            // No id sets here: they are in the lookup section.
+            varint::put_u64(&mut tail, 0);
             let crc = bytesum::crc32c(&tail);
             tail.extend_from_slice(&crc.to_le_bytes());
             fields_tail = u32::try_from(tail.len()).map_err(|_| Error::TooLarge("fields section"))?;
@@ -346,7 +350,8 @@ impl<W: Write> FileWriter<W> {
         f.push(
             if self.meta.cold { FLAG_COLD } else { 0 }
                 | if self.summarized { FLAG_SUMMARY } else { 0 }
-                | if self.meta.colmap { FLAG_COLMAP } else { 0 },
+                | if self.meta.colmap { FLAG_COLMAP } else { 0 }
+                | if self.meta.lookup { FLAG_LOOKUP } else { 0 },
         );
         f.extend_from_slice(&[0; 2]);
         let _ = index_at;
@@ -490,8 +495,10 @@ fn parse_footer(footer: &[u8]) -> Result<Footer> {
     let summaries_len = if flags & FLAG_SUMMARY != 0 { summaries_len } else { 0 };
     let cold = flags & FLAG_COLD != 0;
     let colmap = flags & FLAG_COLMAP != 0 && v != VERSION_V2;
+    let lookup = flags & FLAG_LOOKUP != 0 && colmap;
     let series = v == VERSION_SERIES;
-    let meta = FileMeta { blocks, rows: c.u64()?, min_ts: c.u64()?, max_ts: c.u64()?, cold, colmap, series };
+    let meta =
+        FileMeta { blocks, rows: c.u64()?, min_ts: c.u64()?, max_ts: c.u64()?, cold, colmap, lookup, series };
     Ok(Footer {
         version: v,
         index_at,
@@ -696,6 +703,16 @@ impl<'a> FileReader<'a> {
             .map(Some)
     }
 
+    /// Checks that a lookup section parsed from the bytes before the column
+    /// map lies after the last block.
+    pub fn check_lookup(&self, l: &Lookup) -> Result<()> {
+        let end = match self.meta.blocks {
+            0 => 0,
+            n => self.entry(n as usize - 1).map(|e| e.offset + u64::from(e.len))?,
+        };
+        if l.start() < end { Err(Error::Corrupt("lookup section overlaps a block")) } else { Ok(()) }
+    }
+
     /// Name tables and origin of the file.
     pub fn tables(&self) -> &Tables<'a> {
         &self.tables
@@ -848,15 +865,25 @@ mod tests {
         let tail = FileReader::open_tail(&file[base..], base as u64).unwrap();
         let full = FileReader::open(&file).unwrap();
         let sec = tail.fields().unwrap();
-        let mut ids = 0;
-        for_each_id(sec.ids(), |k, set| {
-            assert_eq!(k, 7);
-            assert!(set.contains(value_hash(b"trace-3-49")));
-            assert!(set.contains(value_hash(b"trace-0-0")));
-            ids += 1;
-        })
-        .unwrap();
-        assert_eq!(ids, 1);
+        // Ids and words are in the lookup section, none in the footer.
+        for_each_id(sec.ids(), |_, _| panic!("id set in the footer")).unwrap();
+        assert!(tail.meta().lookup);
+        let map_end = tail.blocks_end() as usize;
+        let end = map_end - crate::colmap::section_len(*file[..map_end].last_chunk().unwrap()) as usize;
+        let dir = lookup::directory_len(*file[..end].last_chunk().unwrap()) as usize;
+        let l = Lookup::parse(&file[end - dir..end], end as u64).unwrap();
+        tail.check_lookup(&l).unwrap();
+        let has = |set, h| {
+            let (at, len) = l.page(set, h).unwrap();
+            lookup::page_has(&file[at as usize..at as usize + len], h).unwrap()
+        };
+        for id in [&b"trace-3-49"[..], b"trace-0-0"] {
+            assert!(has(lookup::field_set(7), value_hash(id)));
+        }
+        assert!(!has(lookup::field_set(7), value_hash(b"trace-2-0")));
+        assert!(has(lookup::TOKENS, token_hash(b"request")));
+        assert!(!has(lookup::TOKENS, token_hash(b"response")));
+        assert!(l.page(lookup::field_set(1), 0).is_none());
         let mut bi = BlockIndex::new();
         for blk in 0..4 {
             let (at, len) = sec.entry(blk).unwrap();
