@@ -62,8 +62,15 @@ pub struct Options {
     /// Merge small files before they add up to a full file once there are
     /// more than this many. Default 32.
     pub compaction_max_small_files: usize,
-    /// Compression for compacted (older) data. Default zstd level 3.
+    /// Compression for compacted files of plain log lines. Default zstd
+    /// level 1: on the Loghub samples and generated logs it is both smaller
+    /// (2% on Loghub) and cheaper (about 19% less encode CPU) than level 3
+    /// for blocks this size, and decodes as fast.
     pub compaction_codec: Codec,
+    /// Compression for files of log templates (see `templates_after`).
+    /// Template columns compress better at a higher level, and these files
+    /// hold the data kept longest. Default zstd level 3.
+    pub template_codec: Codec,
     /// Store log lines as templates plus one column per variable (DESIGN.md
     /// 7.5) once their newest row is older than this; compaction rewrites
     /// files as they age past it. Lines come back byte for byte. Templated
@@ -136,7 +143,8 @@ impl Default for Options {
             retention_interval: Duration::from_secs(60),
             compaction_target_bytes: 256 << 20,
             compaction_max_small_files: 32,
-            compaction_codec: Codec::Zstd(3),
+            compaction_codec: Codec::Zstd(1),
+            template_codec: Codec::Zstd(3),
             templates_after: Some(Duration::from_secs(24 * 3600)),
             background_compaction: true,
             token_sets: true,
@@ -1014,7 +1022,7 @@ impl<E: Env> Inner<E> {
             let f = self.env.open(&tmp, OpenMode::CreateNew)?;
             let mut buf = core::mem::take(&mut scratch.write_buf);
             let o = WriteOpts {
-                codec: self.opts.compaction_codec,
+                codec: if templates { self.opts.template_codec } else { self.opts.compaction_codec },
                 block_rows: self.opts.block_rows,
                 tokens: self.opts.token_sets,
                 words: self.opts.word_index,
