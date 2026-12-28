@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "talus"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytehunt",
  "looma",
@@ -351,11 +351,11 @@ dependencies = [
 
 [[package]]
 name = "talus-env"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "talus-format"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytehunt",
  "bytesum",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "talus-ship"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytesum",
  "lz4",
@@ -384,11 +384,11 @@ dependencies = [
 
 [[package]]
 name = "talus-testkit"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "talus-wal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytesum",
  "talus-env",

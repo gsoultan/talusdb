@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use talus_env::Env;
 use talus_format::block::{COL_SEVERITY, COL_SOURCE, COL_WORDS, Columns, is_word_index};
@@ -28,7 +29,7 @@ use crate::arena::{Chunk, Copies, SourceDict};
 use crate::datafile::{DataFile, IndexWindow};
 use crate::db::{Source, Talus};
 use crate::error::{Error, Result};
-use crate::filter::{BlockFacts, BlockRows, Filter, MemRow, Program, Tri, last_per_kind};
+use crate::filter::{BlockFacts, BlockRows, FileChecks, Filter, MemRow, Program, Tri, last_per_kind};
 use crate::scan::{Query, bit, range_bits};
 
 /// Most buckets one aggregation may produce (windows times groups); more
@@ -506,6 +507,10 @@ const SOURCE_KEY: u32 = 1 << 16;
 const MISSING: u32 = SOURCE_KEY - 1;
 /// Blocks a thread takes from the shared list at a time.
 const CHUNK: usize = 4;
+/// After this many index entries in a row that neither ruled a block out
+/// nor in, only one of [`USELESS_STEP`] blocks has its entry read.
+const USELESS: u32 = 8;
+const USELESS_STEP: usize = 8;
 
 /// What rows are grouped by, without the field name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -850,12 +855,17 @@ struct Worker {
     summary: Vec<(u32, u8, u64)>,
     /// Key ids of the current file to decode, sorted.
     need: Vec<u32>,
-    /// Blocks of the current file in the range (for index reads ahead).
+    /// Blocks to read index entries of at once.
     range: Range<usize>,
     keys: GroupKeys,
     local: Local,
     /// Columns read on their own, and where they are in `buf`.
     got: Vec<(ColRange, usize)>,
+    /// What was read of the last block: columns, fields too, or all of it.
+    /// Tells what to fetch ahead of the next blocks.
+    loaded: Option<(Columns, bool, bool)>,
+    /// Blocks in a row whose index entry was read and settled nothing.
+    useless: u32,
 }
 
 impl Default for Worker {
@@ -885,6 +895,8 @@ impl Default for Worker {
             keys: GroupKeys::default(),
             local: Local::default(),
             got: Vec::new(),
+            loaded: None,
+            useless: 0,
         }
     }
 }
@@ -895,9 +907,8 @@ pub struct Aggregator<E: Env> {
     files: Vec<Arc<DataFile<E>>>,
     /// Per file: the id of the query's source in it, if the query has one.
     file_src: Vec<Option<u32>>,
-    /// Per file: the filter's ids bound to it, `stride` per file.
-    bounds: Vec<u32>,
-    bound_tmp: Vec<u32>,
+    /// Per file: whether the filter can match it, and its ids there.
+    checks: FileChecks,
     /// Per file: key ids of the field grouped by and the field measured.
     fkeys: Vec<[u32; 2]>,
     /// Blocks to read: (index in `files`, block).
@@ -923,8 +934,7 @@ impl<E: Env> Default for Aggregator<E> {
         Self {
             files: Vec::new(),
             file_src: Vec::new(),
-            bounds: Vec::new(),
-            bound_tmp: Vec::new(),
+            checks: FileChecks::default(),
             fkeys: Vec::new(),
             units: Vec::new(),
             chunks: Vec::new(),
@@ -975,26 +985,37 @@ impl Plan {
     }
 }
 
+/// A block to read: index of its file, and its number there.
+type Unit = (u32, u32);
+
 /// What every thread reads.
 struct Ctx<'a, E: Env> {
     files: &'a [Arc<DataFile<E>>],
     file_src: &'a [Option<u32>],
-    units: &'a [(u32, u32)],
+    units: &'a [Unit],
     plan: Plan,
-    /// Number of threads: thread `k` reads chunks `k`, `k + threads`, ...
     threads: usize,
+    /// First unit no thread has taken yet.
+    next: AtomicUsize,
     filter: Option<&'a Filter>,
-    bounds: &'a [u32],
-    stride: usize,
+    checks: &'a FileChecks,
     fkeys: &'a [[u32; 2]],
     /// [`crate::Options::skip_damaged`].
     skip: bool,
 }
 
 impl<E: Env> Ctx<'_, E> {
+    /// The next units for one thread to work on, none when all are taken;
+    /// and units that some thread gets to about when these are done.
+    fn take(&self) -> (&[Unit], &[Unit]) {
+        let at = self.next.fetch_add(CHUNK, Relaxed);
+        let chunk = |at: usize| self.units.get(at..self.units.len().min(at + CHUNK)).unwrap_or_default();
+        (chunk(at), chunk(at + self.threads * CHUNK))
+    }
+
     /// The filter's ids bound to file `fi`.
     fn bound(&self, fi: usize) -> &[u32] {
-        self.bounds.get(fi * self.stride..(fi + 1) * self.stride).unwrap_or_default()
+        self.checks.bound(fi)
     }
 }
 
@@ -1094,6 +1115,8 @@ impl Worker {
         self.remap_file = usize::MAX;
         self.st = AggStats::default();
         self.err = None;
+        self.loaded = None;
+        self.useless = 0;
     }
 
     /// Adds this thread's share of the in-memory rows.
@@ -1176,14 +1199,15 @@ impl Worker {
     /// `id`, `id + threads`, ...), not taken from a shared counter, so a
     /// repeated aggregation gives each thread the same blocks and its
     /// buffers, sized by the first run, never grow again.
-    fn run<E: Env>(&mut self, id: usize, ctx: &Ctx<'_, E>) -> Result<()> {
-        let mut at = id * CHUNK;
+    fn run<E: Env>(&mut self, ctx: &Ctx<'_, E>) -> Result<()> {
         loop {
-            let Some(units) = ctx.units.get(at..ctx.units.len().min(at + CHUNK)) else { return Ok(()) };
+            let (units, later) = ctx.take();
             if units.is_empty() {
                 return Ok(());
             }
-            at += ctx.threads * CHUNK;
+            self.fetch(later, ctx);
+            let read = self.st.blocks_read;
+            let last = units.last().copied().unwrap_or_default();
             for &(fi, b) in units {
                 let fi = fi as usize;
                 let f = ctx.files.get(fi).ok_or(Error::Corrupt("file number"))?;
@@ -1201,8 +1225,11 @@ impl Worker {
                     self.need.sort_unstable();
                     self.need.dedup();
                     self.window.reset();
-                    self.range = f.blocks_in_range(ctx.plan.start, ctx.plan.end);
                 }
+                // Index entries are read for this thread's blocks only: the
+                // ones after them are another thread's.
+                let end = if last.0 as usize == fi { last.1 as usize } else { usize::MAX };
+                self.range = b as usize..end.min(b as usize + CHUNK - 1) + 1;
                 // Both read and check a block before counting any of it.
                 let res = if ctx.plan.rows_needed() {
                     self.rows_unit(f, fi, source, b as usize, ctx)
@@ -1213,6 +1240,33 @@ impl Worker {
                     f.damaged(b as usize, e, true, ctx.skip)?;
                     self.st.damaged_blocks += 1;
                 }
+            }
+            // Blocks mostly skipped unread are not worth fetching ahead.
+            if (self.st.blocks_read - read) * 2 < units.len() as u64 {
+                self.loaded = None;
+            }
+        }
+    }
+
+    /// Has the system fetch what will be read of `units`, going by what the
+    /// last block needed, while the blocks before them are worked on. On
+    /// data not in memory this keeps the disk busy.
+    fn fetch<E: Env>(&mut self, units: &[Unit], ctx: &Ctx<'_, E>) {
+        // Another file may number its fields differently.
+        let units = units.iter().filter(|u| u.0 as usize == self.remap_file);
+        if self.useless < USELESS && ctx.filter.is_some_and(Filter::has_index_terms) {
+            for &(fi, b) in units.clone() {
+                if let Some(f) = ctx.files.get(fi as usize) {
+                    f.will_read_index(b as usize);
+                }
+            }
+        }
+        let Some((cols, fields, whole)) = self.loaded else { return };
+        let Self { need, got, .. } = self;
+        let keep = fields.then_some(|k: u32| need.binary_search(&k).is_ok());
+        for &(fi, b) in units {
+            if let Some(f) = ctx.files.get(fi as usize) {
+                f.will_load(b as usize, cols, keep, whole, got);
             }
         }
     }
@@ -1230,6 +1284,7 @@ impl Worker {
             }
             // Otherwise count runs of timestamps per window.
             let Self { buf, got, block, codecs, .. } = self;
+            self.loaded = Some((Columns::TS, false, false));
             f.load_block(b, Columns::TS, false, |_| false, false, buf, got, block, codecs)?;
             self.st.blocks_read += 1;
             let all = self.block.timestamps();
@@ -1266,6 +1321,7 @@ impl Worker {
         }
         // Bodies only for a message pattern; otherwise just the columns.
         let Self { buf, got, block, codecs, .. } = self;
+        self.loaded = Some((Columns::NO_BODY, false, p.message));
         f.load_block(b, Columns::NO_BODY, false, |_| false, p.message, buf, got, block, codecs)?;
         self.st.blocks_read += 1;
         let ts = self.block.timestamps();
@@ -1357,7 +1413,14 @@ impl Worker {
                 return Ok(());
             }
             if let Some(flt) = ctx.filter {
-                let has_index = (flt.has_fields() || flt.has_text())
+                // Entries that settled nothing for many blocks are looked at
+                // only now and then: they can be bigger than the columns.
+                let now_and_then = self.useless >= USELESS;
+                if now_and_then {
+                    *range = b..b + 1;
+                }
+                let has_index = flt.has_index_terms()
+                    && (!now_and_then || b.is_multiple_of(USELESS_STEP))
                     && match f.read_index_in(b, range.clone(), false, window, index) {
                         Ok(has) => has,
                         // The rows may still be fine: read them.
@@ -1373,6 +1436,11 @@ impl Worker {
                     summary: has_summary.then_some(summary.as_slice()),
                 };
                 tri = Program::prune(flt, bound, &facts);
+                match tri {
+                    Tri::Some if has_index => self.useless = self.useless.saturating_add(1),
+                    Tri::Some => {}
+                    _ => self.useless = 0,
+                }
                 if tri == Tri::None {
                     self.st.blocks_skipped += 1;
                     return Ok(());
@@ -1413,6 +1481,7 @@ impl Worker {
         }
         let Self { buf, got, block, codecs, need, .. } = self;
         let keep = |k: u32| need.binary_search(&k).is_ok();
+        self.loaded = Some((cols, !need.is_empty(), bodies_needed));
         f.load_block(b, cols, !need.is_empty(), keep, bodies_needed, buf, got, block, codecs)?;
         self.st.blocks_read += 1;
         let n = self.block.rows();
@@ -1907,7 +1976,6 @@ impl<E: Env> Aggregator<E> {
         a.order.clear();
         a.files.clear();
         a.file_src.clear();
-        a.bounds.clear();
         a.fkeys.clear();
         a.units.clear();
         a.group = agg.group.into();
@@ -1941,18 +2009,13 @@ impl<E: Env> Aggregator<E> {
             GroupBy::Field(k) => Some(k.as_bytes()),
             _ => None,
         };
-        let mut stride = 0;
+        if let Some(flt) = q.filter {
+            a.checks.run(&a.files, flt);
+        }
         for (fi, f) in a.files.iter().enumerate() {
             let find = |name: Option<&[u8]>| name.and_then(|n| f.fields.find(n)).unwrap_or(UNBOUND);
             a.fkeys.push([find(group_name), find(agg.measure.map(str::as_bytes))]);
-            let mut may_match = true;
-            if let Some(flt) = q.filter {
-                Program::bind(flt, &**f, &mut a.bound_tmp);
-                stride = a.bound_tmp.len();
-                a.bounds.extend_from_slice(&a.bound_tmp);
-                let sets = |k: u32| f.id_set(k);
-                may_match = Program::file_may_match(flt, &a.bound_tmp, &sets);
-            }
+            let may_match = q.filter.is_none() || a.checks.may_match(fi);
             // A filter that requires one source narrows like a query source.
             let named = q.source.or_else(|| q.filter.and_then(Filter::required_source));
             let source = match named {
@@ -2002,15 +2065,15 @@ impl<E: Env> Aggregator<E> {
             units: &a.units,
             plan,
             threads,
+            next: AtomicUsize::new(0),
             filter: q.filter,
-            bounds: &a.bounds,
-            stride,
+            checks: &a.checks,
             fkeys: &a.fkeys,
             skip: src.skip_damaged(),
         };
         let chunks = a.chunks.as_slice();
         let run = |w: &mut Worker| {
-            w.err = w.memory(chunks, threads, &plan, agg).and_then(|()| w.run(w.id, &ctx)).err();
+            w.err = w.memory(chunks, threads, &plan, agg).and_then(|()| w.run(&ctx)).err();
         };
         match workers {
             [w] => run(w),
