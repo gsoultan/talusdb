@@ -18,16 +18,7 @@ const EMPTY: u32 = u32::MAX;
 
 #[inline]
 fn hash(s: &[u8]) -> u64 {
-    const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut h = (s.len() as u64).wrapping_mul(K);
-    let (chunks, rest) = s.as_chunks::<8>();
-    for c in chunks {
-        h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(K).rotate_left(29);
-    }
-    for &b in rest {
-        h = (h ^ u64::from(b)).wrapping_mul(K);
-    }
-    h ^ (h >> 32)
+    crate::fuse::hash_bytes(s)
 }
 
 /// Builds a dictionary column. Reuse it across blocks: `clear` keeps every
@@ -35,6 +26,9 @@ fn hash(s: &[u8]) -> u64 {
 #[derive(Debug, Default)]
 pub struct DictBuilder {
     table: Vec<u32>,
+    /// High half of each entry's hash: a probe compares bytes only when
+    /// these agree.
+    entry_tags: Vec<u32>,
     entry_off: Vec<u64>,
     entry_lens: Vec<u64>,
     bytes: Vec<u8>,
@@ -65,6 +59,7 @@ impl DictBuilder {
     /// Empties the builder, keeping its memory.
     pub fn clear(&mut self) {
         self.table.fill(EMPTY);
+        self.entry_tags.clear();
         self.entry_off.clear();
         self.entry_lens.clear();
         self.bytes.clear();
@@ -101,12 +96,15 @@ impl DictBuilder {
             self.grow();
         }
         let mask = self.table.len() - 1;
-        let mut slot = (hash(value) as usize) & mask;
+        let h = hash(value);
+        let tag = (h >> 32) as u32;
+        let mut slot = (h as usize) & mask;
         let id = loop {
             match self.table.get(slot).copied() {
                 Some(EMPTY) | None => {
                     let id =
                         u32::try_from(self.entry_lens.len()).map_err(|_| Error::TooLarge("dictionary"))?;
+                    self.entry_tags.push(tag);
                     self.entry_off.push(self.bytes.len() as u64);
                     self.entry_lens.push(value.len() as u64);
                     self.bytes.extend_from_slice(value);
@@ -115,7 +113,12 @@ impl DictBuilder {
                     }
                     break id;
                 }
-                Some(id) if self.entry(id) == value => break id,
+                Some(id)
+                    if self.entry_tags.get(id as usize) == Some(&tag)
+                        && crate::fuse::bytes_eq(self.entry(id), value) =>
+                {
+                    break id;
+                }
                 Some(_) => slot = (slot + 1) & mask,
             }
         };
@@ -268,6 +271,16 @@ impl DictColumn {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// Names that differ only in their last bytes must spread over the
+    /// table, which takes the low bits of the hash. The old hash put 200
+    /// host names in 2 of 512 slots, so every push compared ~50 entries.
+    #[test]
+    fn similar_names_spread_over_slots() {
+        let slots: std::collections::HashSet<u64> =
+            (0..200).map(|i| hash(format!("host-{i:03}").as_bytes()) & 511).collect();
+        assert!(slots.len() >= 150, "200 names in {} of 512 slots", slots.len());
+    }
 
     proptest! {
         #[test]
