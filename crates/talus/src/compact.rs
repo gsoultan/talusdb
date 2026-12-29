@@ -503,7 +503,7 @@ impl SeriesBuf {
                 builder.field(k, v)?;
             }
             *drained += 1;
-            if builder.rows() >= block_rows || builder.body_bytes() >= BLOCK_BODY_BYTES {
+            if builder.is_full(block_rows, BLOCK_BODY_BYTES) {
                 outs.at += 1;
             }
         }
@@ -661,7 +661,7 @@ impl<E: Env> Merge<'_, E> {
                 for (k, v) in row_fields {
                     builder.field(k, v)?;
                 }
-                if builder.rows() >= o.block_rows || builder.body_bytes() >= BLOCK_BODY_BYTES {
+                if builder.is_full(o.block_rows, BLOCK_BODY_BYTES) {
                     outs.at += 1;
                 }
             }

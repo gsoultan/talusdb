@@ -75,6 +75,9 @@ const INT_DICT: u8 = 1;
 pub const MIN_TOKEN: usize = 3;
 /// Most field columns one block may have.
 pub const MAX_COLUMNS: usize = 4096;
+/// Most fields one row may have. Well under [`MAX_COLUMNS`], so a block can
+/// always be closed before a row whose names would not fit in it.
+pub const MAX_ROW_FIELDS: usize = 1024;
 
 /// A field value, borrowed.
 #[derive(Debug, Clone, Copy, PartialEq)]
