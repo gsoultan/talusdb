@@ -712,7 +712,7 @@ pub(crate) fn encode(
             let id = intern_key(keys, id_keys, o.id_fields, k)?;
             builder.field(id, v)?;
         }
-        if builder.rows() >= block_rows || builder.body_bytes() >= (1 << 20) {
+        if builder.is_full(block_rows, 1 << 20) {
             block.clear();
             builder.set_id_keys(id_keys);
             builder.finish(codec, codecs, block)?;

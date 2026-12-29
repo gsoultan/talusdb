@@ -18,7 +18,7 @@
 use crate::bytescol::{self, Codec, Codecs};
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
-use crate::fields::{DecodedFields, FieldsBuilder, Value};
+use crate::fields::{DecodedFields, FieldsBuilder, MAX_COLUMNS, MAX_ROW_FIELDS, Value};
 use crate::intcol;
 use crate::summary::SummaryBuilder;
 use crate::template::{Pattern, TemplateDecoder, TemplateEncoder};
@@ -213,6 +213,15 @@ impl BlockBuilder {
     /// Uncompressed body and field bytes added so far.
     pub fn body_bytes(&self) -> usize {
         self.body.len() + self.fields.bytes() as usize
+    }
+
+    /// True once the block should be finished before another row is added:
+    /// it has `rows` rows or `bytes` bytes ([`BlockBuilder::body_bytes`]),
+    /// or so many field names that those of one more row may not fit.
+    pub fn is_full(&self, rows: usize, bytes: usize) -> bool {
+        self.rows() >= rows
+            || self.body_bytes() >= bytes
+            || self.fields.columns() + MAX_ROW_FIELDS > MAX_COLUMNS
     }
 
     /// Adds a field to the last row added. Same key and kind twice in a row:

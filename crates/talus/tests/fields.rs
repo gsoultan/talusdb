@@ -918,3 +918,56 @@ fn group_by_field_orders_values_and_counts_text() {
         assert_eq!(got, vec![(Key::Value(Value::Str(b"api-1")), 3)]);
     }
 }
+
+/// Whoever writes the rows may name fields freely: a log shipper passes on
+/// names from requests, say. More names than one block can hold must split
+/// the rows over blocks, not stop the database.
+#[test]
+fn more_field_names_than_a_block_holds() {
+    const ROWS: u64 = 12_000;
+    let env = SimEnv::new(7);
+    let dir = PathBuf::from("/db");
+    let opts = || Options {
+        shards: 1,
+        compaction_max_small_files: 1,
+        background_compaction: false,
+        ..Options::default()
+    };
+    let check = |db: &Talus<SimEnv>| {
+        let mut n = 0;
+        db.scan(&Query::all(), &mut db.scanner(), |row| {
+            assert_eq!(row.fields.get(format!("name-{}", row.ts)), Some(Value::Int(row.ts as i64)));
+            n += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(n, ROWS);
+        let last = field("name-11999").exists();
+        let st = db.scan(&Query::all().filter(&last), &mut db.scanner(), |_| true).unwrap();
+        assert_eq!(st.rows, 1);
+    };
+    let db = Talus::open_with(env.clone(), &dir, opts()).unwrap();
+    let mut b = WriteBatch::new();
+    // Two files, so that compaction meets the names of both.
+    for half in 0..2 {
+        b.clear();
+        for ts in half * ROWS / 2..(half + 1) * ROWS / 2 {
+            b.push(ts, b"s", 3, b"line").unwrap();
+            b.field(format!("name-{ts}"), ts as i64).unwrap();
+        }
+        db.write(&b).unwrap();
+        db.flush().unwrap();
+    }
+    check(&db);
+    assert!(db.compact().unwrap() > 0);
+    check(&db);
+    db.close().unwrap();
+    check(&Talus::open_with(env, &dir, opts()).unwrap());
+
+    // One row cannot be split, so what a row may hold is checked as it is
+    // built.
+    b.clear();
+    b.push(1, b"s", 3, b"line").unwrap();
+    let taken = (0..10_000).take_while(|i| b.field(format!("f{i}"), 1).is_ok()).count();
+    assert_eq!(taken, talus::MAX_FIELDS);
+}

@@ -55,7 +55,7 @@ mod scan;
 pub mod sync;
 
 pub use agg::{AggStats, Aggregate, Aggregator, Bucket, GroupBy, Key, MAX_BUCKETS};
-pub use batch::{MAX_BODY, MAX_FIELDS_BYTES, MAX_SOURCE, WriteBatch};
+pub use batch::{MAX_BODY, MAX_FIELDS, MAX_FIELDS_BYTES, MAX_SOURCE, WriteBatch};
 pub use db::{DamagedFile, DropStats, Health, Options, Stats, Talus};
 pub use error::{Error, Result};
 pub use filter::{
