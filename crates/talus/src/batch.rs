@@ -14,6 +14,9 @@ pub const MAX_BODY: usize = 16 << 20;
 /// Longest run of fields of one row, in bytes.
 pub const MAX_FIELDS_BYTES: usize = 1 << 20;
 
+/// Most fields of one row.
+pub const MAX_FIELDS: usize = fields::MAX_ROW_FIELDS;
+
 /// Row layout: ts u64 | severity u8 | source len u16 | body len u32 | source
 /// | body | [fields len u32 | fields]. Bit 31 of the body length says the
 /// row has fields (raw encoding in [`talus_format::fields`]); rows written
@@ -31,6 +34,8 @@ pub struct WriteBatch {
     /// Offset of the last row's header, and of its fields length if it has
     /// fields.
     last: Option<(usize, Option<usize>)>,
+    /// How many fields the last row has.
+    last_fields: usize,
 }
 
 impl WriteBatch {
@@ -41,7 +46,7 @@ impl WriteBatch {
 
     /// Creates an empty batch with room for `bytes` bytes of rows.
     pub fn with_capacity(bytes: usize) -> Self {
-        Self { buf: Vec::with_capacity(bytes), rows: 0, body_bytes: 0, last: None }
+        Self { buf: Vec::with_capacity(bytes), rows: 0, body_bytes: 0, last: None, last_fields: 0 }
     }
 
     /// Adds a row: timestamp (nanoseconds since the Unix epoch), source name
@@ -55,6 +60,7 @@ impl WriteBatch {
         let rows = self.rows.checked_add(1).ok_or(Error::TooLarge("rows per batch"))?;
         self.buf.reserve(ROW_HEADER + source.len() + body.len());
         self.last = Some((self.buf.len(), None));
+        self.last_fields = 0;
         self.buf.extend_from_slice(&ts.to_le_bytes());
         self.buf.push(severity);
         self.buf.extend_from_slice(&src_len.to_le_bytes());
@@ -71,7 +77,8 @@ impl WriteBatch {
     /// string). Fields are stored as columns and can be filtered on (see
     /// [`crate::Filter`]). The same key may have values of different kinds
     /// in different rows; within one row, the last value of a key and kind
-    /// wins.
+    /// wins. A row has at most [`MAX_FIELDS`] fields, those replaced
+    /// included.
     ///
     /// ```
     /// # fn main() -> talus::Result<()> {
@@ -86,6 +93,9 @@ impl WriteBatch {
         let Some((row, fields_at)) = self.last else {
             return Err(Error::InvalidQuery("field added before any row"));
         };
+        if self.last_fields >= MAX_FIELDS {
+            return Err(Error::TooLarge("fields per row"));
+        }
         let key = key.as_ref();
         let value = value.into();
         let at = match fields_at {
@@ -112,6 +122,7 @@ impl WriteBatch {
             self.buf.truncate(before);
             return Err(Error::TooLarge("fields of one row"));
         }
+        self.last_fields += 1;
         self.body_bytes += (self.buf.len() - before) as u64;
         let len = self.buf.get_mut(at..at + 4).ok_or(Error::Corrupt("batch row"))?;
         len.copy_from_slice(&(total as u32).to_le_bytes());
@@ -139,6 +150,7 @@ impl WriteBatch {
         self.rows = 0;
         self.body_bytes = 0;
         self.last = None;
+        self.last_fields = 0;
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
