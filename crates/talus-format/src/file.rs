@@ -227,7 +227,7 @@ impl<W: Write> FileWriter<W> {
     /// index entry, id values and words.
     pub fn add_built(&mut self, block: &[u8], b: &BlockBuilder) -> Result<()> {
         if !b.token_hashes().is_empty() {
-            self.lookup.set(lookup::TOKENS).extend_from_slice(b.token_hashes());
+            self.lookup.add(lookup::TOKENS, b.token_hashes());
         }
         self.add_block_full(block, b.summary(), b.index_entry(), b.ids())
     }
@@ -256,7 +256,7 @@ impl<W: Write> FileWriter<W> {
         self.entry_offs
             .push(u32::try_from(self.entries.len()).map_err(|_| Error::TooLarge("fields section"))?);
         for &(key, h) in ids {
-            self.lookup.set(lookup::field_set(key)).push(h);
+            self.lookup.add(lookup::field_set(key), &[h]);
         }
         if summary.first().is_some_and(|&n| n != 0) {
             self.summaries.extend_from_slice(summary);

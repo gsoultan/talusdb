@@ -49,72 +49,79 @@ fn page_of(h: u64, pages: usize) -> usize {
     ((u128::from(h) * pages as u128) >> 64) as usize
 }
 
+/// A set drops its duplicates once it holds this many hashes (512 KiB), and
+/// again each time it has doubled since.
+const FIRST_DEDUP: usize = 64 << 10;
+
 /// Hashes collected for one file, by set.
+///
+/// Each block brings the hashes of its own words, so a word of every block
+/// comes once per block. Kept like that, the sets of a merged file took more
+/// memory than all else of the merge; without duplicates they take 8 bytes,
+/// at most 16, per distinct value.
 #[derive(Debug, Default)]
 pub struct LookupBuilder {
-    sets: Vec<(u64, Vec<u64>)>,
+    sets: Vec<(u64, Set)>,
+}
+
+#[derive(Debug, Default)]
+struct Set {
+    hashes: Vec<u64>,
+    /// How many were left when duplicates were last dropped.
+    distinct: usize,
+}
+
+impl Set {
+    fn dedup(&mut self) {
+        self.hashes.sort_unstable();
+        self.hashes.dedup();
+        self.distinct = self.hashes.len();
+    }
 }
 
 impl LookupBuilder {
-    /// The hashes of set `id`, to add to. Duplicates are fine.
-    pub fn set(&mut self, id: u64) -> &mut Vec<u64> {
+    /// Adds `hashes` to set `id`. Duplicates are fine.
+    pub fn add(&mut self, id: u64, hashes: &[u64]) {
         let at = match self.sets.iter().position(|(k, _)| *k == id) {
             Some(at) => at,
             None => {
-                self.sets.push((id, Vec::new()));
+                self.sets.push((id, Set::default()));
                 self.sets.len() - 1
             }
         };
-        // `at` was just found or pushed.
-        #[allow(clippy::indexing_slicing)]
-        &mut self.sets[at].1
+        if let Some((_, set)) = self.sets.get_mut(at) {
+            set.hashes.extend_from_slice(hashes);
+            if set.hashes.len() >= (2 * set.distinct).max(FIRST_DEDUP) {
+                set.dedup();
+            }
+        }
     }
 
     /// Whether no hash was added.
     pub fn is_empty(&self) -> bool {
-        self.sets.iter().all(|(_, h)| h.is_empty())
+        self.sets.iter().all(|(_, s)| s.hashes.is_empty())
     }
 
     /// Encodes the section into `out` (appended).
     pub fn finish(&mut self, out: &mut Vec<u8>) -> Result<()> {
-        self.sets.retain(|(_, h)| !h.is_empty());
+        self.sets.retain(|(_, s)| !s.hashes.is_empty());
         self.sets.sort_unstable_by_key(|(id, _)| *id);
         let mut dir = Vec::new();
         varint::put_u64(&mut dir, self.sets.len() as u64);
         let mut fuse = FuseBuilder::new();
-        let (mut ends, mut sorted) = (Vec::new(), Vec::new());
-        for (id, hashes) in &self.sets {
-            let pages = hashes.len().div_ceil(PAGE_KEYS);
+        for (id, set) in &mut self.sets {
+            set.dedup();
+            let pages = set.hashes.len().div_ceil(PAGE_KEYS);
             varint::put_u64(&mut dir, *id);
             varint::put_u64(&mut dir, pages as u64);
-            // Distribute the hashes to their pages (a counting sort).
-            ends.clear();
-            ends.resize(pages, 0usize);
-            for &h in hashes {
-                if let Some(n) = ends.get_mut(page_of(h, pages)) {
-                    *n += 1;
-                }
-            }
-            let mut sum = 0;
-            for n in &mut ends {
-                (sum, *n) = (sum + *n, sum);
-            }
-            sorted.clear();
-            sorted.resize(hashes.len(), 0u64);
-            for &h in hashes {
-                if let Some(at) = ends.get_mut(page_of(h, pages)) {
-                    if let Some(s) = sorted.get_mut(*at) {
-                        *s = h;
-                    }
-                    *at += 1;
-                }
-            }
-            let mut from = 0;
-            for &end in &ends {
-                for &h in sorted.get(from..end).unwrap_or_default() {
-                    fuse.add(h);
-                }
-                from = end;
+            // A larger hash never belongs to an earlier page, so those of a
+            // page follow each other.
+            let mut rest = set.hashes.as_slice();
+            for page in 0..pages {
+                let n = rest.partition_point(|&h| page_of(h, pages) <= page);
+                let (its, after) = rest.split_at_checked(n).unwrap_or((rest, &[]));
+                rest = after;
+                its.iter().for_each(|&h| fuse.add(h));
                 let at = out.len();
                 fuse.finish(out)?;
                 let crc = bytesum::crc32c(out.get(at..).unwrap_or_default());
@@ -220,7 +227,7 @@ mod tests {
     fn build(sets: &[(u64, Vec<u64>)]) -> Vec<u8> {
         let mut b = LookupBuilder::default();
         for (id, hs) in sets {
-            b.set(*id).extend_from_slice(hs);
+            b.add(*id, hs);
         }
         let mut out = Vec::new();
         b.finish(&mut out).unwrap();
@@ -256,6 +263,29 @@ mod tests {
             assert_eq!(has(&l, &sec, field_set(3), 8), Some(false));
             assert_eq!(has(&l, &sec, field_set(4), 9), None);
         }
+    }
+
+    /// The words of every block are added, and most blocks have the same.
+    #[test]
+    fn a_hash_added_often_is_kept_once() {
+        let hash = |i: u64| hash_bytes(&i.to_le_bytes());
+        let (mut often, mut once) = (LookupBuilder::default(), LookupBuilder::default());
+        for block in 0..2000u64 {
+            // 5000 that all share, and 40 of its own.
+            let mut words: Vec<u64> = (0..5000).map(hash).collect();
+            words.extend((0..40).map(|i| hash(5000 + block * 40 + i)));
+            often.add(TOKENS, &words);
+            let new = if block == 0 { 0 } else { 5000 };
+            once.add(TOKENS, &words[new..]);
+        }
+        let held: usize = often.sets.iter().map(|(_, s)| s.hashes.capacity()).sum();
+        assert!(held < 400_000, "{held} held of 85,000");
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        often.finish(&mut a).unwrap();
+        once.finish(&mut b).unwrap();
+        assert!(a == b, "the section is another one");
+        let l = open(&a);
+        assert!((0..85_000).all(|i| has(&l, &a, TOKENS, hash(i)) == Some(true)));
     }
 
     #[test]
