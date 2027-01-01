@@ -75,7 +75,8 @@ const SERIES_BODY_BYTES: usize = 32 << 20;
 /// Most output blocks compressed at once, however many cores there are.
 const MAX_WIDTH: usize = 8;
 
-/// Most files merged at once on the size-tier path.
+/// Most files merged at once. A merge holds a block of each, and after it
+/// fell behind there may be hundreds.
 const MAX_MERGE: usize = 32;
 
 /// Size tier: files within a factor of 4 of each other share a tier.
@@ -93,24 +94,30 @@ fn tier(bytes: u64) -> u32 {
 ///   least 4 (or `max_small`, if lower) are merged. Merging only files of
 ///   similar size keeps the rewrites per row logarithmic; merging a big
 ///   output with each new small file would rewrite it over and over.
+/// * At most twice `max_small` files, and never more than [`MAX_MERGE`], are
+///   merged at once. A run that needs more to add up to `target` is merged
+///   like the second case, in steps.
 pub(crate) fn pick(files: &[FileInfo], target: u64, max_small: usize) -> Vec<u64> {
     let mut small: Vec<&FileInfo> = files.iter().filter(|f| f.bytes < target / 2).collect();
     if small.len() < 2 {
         return Vec::new();
     }
     small.sort_unstable_by_key(|f| (f.min_ts, f.no));
+    let most = max_small.saturating_mul(2).clamp(4, MAX_MERGE);
     let mut run = Vec::new();
     let mut sum = 0u64;
-    for f in &small {
+    for f in small.iter().take(most) {
         run.push(f.no);
         sum += f.bytes;
         if sum >= target {
             return if run.len() >= 2 { run } else { Vec::new() };
         }
     }
-    if small.len() <= max_small {
+    let fills = small.iter().map(|f| f.bytes).sum::<u64>() >= target;
+    if !fills && small.len() <= max_small {
         return Vec::new();
     }
+    let oldest = run;
     let need = max_small.clamp(2, 4);
     let mut tiers: Vec<u32> = small.iter().map(|f| tier(f.bytes)).collect();
     tiers.sort_unstable();
@@ -120,10 +127,10 @@ pub(crate) fn pick(files: &[FileInfo], target: u64, max_small: usize) -> Vec<u64
         if same.len() < need {
             continue;
         }
-        run.clear();
+        let mut run = Vec::new();
         sum = 0;
         for f in same {
-            if run.len() >= MAX_MERGE || (run.len() >= 2 && sum + f.bytes > target) {
+            if run.len() >= most || (run.len() >= 2 && sum + f.bytes > target) {
                 break;
             }
             run.push(f.no);
@@ -131,7 +138,7 @@ pub(crate) fn pick(files: &[FileInfo], target: u64, max_small: usize) -> Vec<u64
         }
         return run;
     }
-    Vec::new()
+    if fills { oldest } else { Vec::new() }
 }
 
 /// Blocks of one input file that follow each other in time: one lane.
@@ -825,6 +832,20 @@ mod tests {
         assert_eq!(pick(&files, 1000, 3), vec![2, 3, 1, 5]);
         assert_eq!(pick(&files, 90, 3), vec![2, 3, 1]);
         assert!(pick(&[info(1, 0, 10)], 100, 0).is_empty());
+    }
+
+    #[test]
+    fn however_far_it_is_behind_only_so_many_files_are_merged_at_once() {
+        // What a flush writes, 200 times while one merge ran: together they
+        // fill a file, and each that is merged takes memory for a block.
+        let files: Vec<FileInfo> = (0..200).map(|i| info(i, i * 10, 360 << 10)).collect();
+        assert_eq!(pick(&files, 64 << 20, 8), (0..16).collect::<Vec<_>>());
+        assert_eq!(pick(&files, 64 << 20, 32), (0..32).collect::<Vec<_>>());
+        // Nor are they left until there are more of them.
+        assert_eq!(pick(&files, 64 << 20, 500), (0..32).collect::<Vec<_>>());
+        // Too few of any one size: the oldest, so that it never stops.
+        let files: Vec<FileInfo> = (0..39).map(|i| info(i, i, 1 << (i / 3 * 2))).collect();
+        assert_eq!(pick(&files, 60 << 20, 8), (0..16).collect::<Vec<_>>());
     }
 
     #[test]

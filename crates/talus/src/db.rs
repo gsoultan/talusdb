@@ -60,7 +60,9 @@ pub struct Options {
     /// write; 0 turns compaction off. Default 256 MiB.
     pub compaction_target_bytes: u64,
     /// Merge small files before they add up to a full file once there are
-    /// more than this many. Default 32.
+    /// more than this many. At most twice as many are merged at once, and
+    /// never more than 32: a merge holds a block of each in memory.
+    /// Default 32.
     pub compaction_max_small_files: usize,
     /// Compression for compacted files of plain log lines. Default zstd
     /// level 1: on the Loghub samples and generated logs it is both smaller
