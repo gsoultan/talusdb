@@ -464,9 +464,9 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "looma"
-version = "0.3.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a47855f5ca6c158eea9c7be7c41401f76a210ef65ce892563b5089fbccd21d5"
+checksum = "aaaddeea98c98415778ecd08886b1a28079d5446334d6d9ca57078dfbcf9bf36"
 
 [[package]]
 name = "lz4"

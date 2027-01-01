@@ -153,9 +153,9 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "looma"
-version = "0.3.1"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28b053ed01a61f463500fce2aab058b05a908c4cb4d2d364ccc39a74d7c2a1a7"
+checksum = "aaaddeea98c98415778ecd08886b1a28079d5446334d6d9ca57078dfbcf9bf36"
 
 [[package]]
 name = "lz4"
@@ -317,7 +317,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "talus"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytehunt",
  "looma",
@@ -329,14 +329,14 @@ dependencies = [
 
 [[package]]
 name = "talus-env"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustix",
 ]
 
 [[package]]
 name = "talus-format"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytehunt",
  "bytesum",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "talus-ship"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytesum",
  "lz4",
@@ -366,11 +366,11 @@ dependencies = [
 
 [[package]]
 name = "talus-testkit"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "talus-wal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytesum",
  "talus-env",

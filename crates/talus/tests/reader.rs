@@ -731,12 +731,12 @@ fn another_program_writes_and_is_killed() {
                 .env("TALUS_READER_START", start.to_string())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
                 .spawn()
                 .unwrap();
             let stdout = child.stdout.take().unwrap();
             let mut answer = child.stdin.take().unwrap();
             let heard = Arc::clone(&said);
+            let (started, going) = std::sync::mpsc::channel();
             let ears = std::thread::spawn(move || {
                 let mut first = true;
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -747,6 +747,7 @@ fn another_program_writes_and_is_killed() {
                         "A" if first => {
                             g.0.push((start, v));
                             first = false;
+                            let _ = started.send(());
                         }
                         "A" => g.0.last_mut().unwrap().1 = v,
                         "D" => {
@@ -758,10 +759,19 @@ fn another_program_writes_and_is_killed() {
                     }
                 }
             });
+            // Two runs may be killed while they still open the database. The
+            // others are first given the time they need to write something,
+            // which is long on a machine with a slow disk.
+            let wrote = run % 4 == 0 || going.recv_timeout(Duration::from_secs(60)).is_ok();
             std::thread::sleep(Duration::from_millis(200 + rng.below(500)));
             child.kill().unwrap();
             child.wait().unwrap();
             ears.join().unwrap();
+            if !wrote {
+                // The readers stop only when told to.
+                done.store(true, Ordering::SeqCst);
+                panic!("run {run} of the program wrote nothing");
+            }
         }
         done.store(true, Ordering::SeqCst);
     });
